@@ -34,6 +34,12 @@
 #include "slider.h"
 #include "trackball.h"
 
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+#include "analog_scan.h"
+#include "hardware/rgb_api.h"
+#include "mochiko22.h"
+#endif
+
 // HMK_ENABLE_* flags are defined in micro_scheduler.h
 // They can be overridden to 0 before that header is included.
 
@@ -134,6 +140,111 @@ static void main_apply_analog_scan_runtime_config(void) {
   }
 }
 
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+static m22_power main_m22_power;
+static const uint8_t main_m22_off_frame[NUM_LEDS * 3u] = {0};
+static bool main_runtime_initialized = false;
+
+static bool main_m22_allowed(void) {
+  return tud_mounted() && !tud_suspended();
+}
+
+static void main_m22_pump(void) {
+  tud_task();
+  usb_runtime_task();
+  rgb_driver_task();
+}
+
+static void main_m22_apply_stage(enum m22_stage previous,
+                                 enum m22_stage stage) {
+  if (stage == previous) {
+    return;
+  }
+
+  switch (stage) {
+  case M22_OFF:
+    if (previous == M22_DISCHARGE || previous == M22_RIGHT) {
+      analog_scan_stop();
+      board_mochiko22_right_disable();
+    }
+    break;
+  case M22_RIGHT:
+    board_mochiko22_right_enable();
+    break;
+  case M22_BOTH:
+    board_mochiko22_left_enable();
+    break;
+  case M22_DISCHARGE:
+    analog_scan_stop();
+    board_mochiko22_left_disable();
+    rgb_driver_write(main_m22_off_frame,
+                     (uint16_t)sizeof(main_m22_off_frame));
+    break;
+  case M22_READY:
+  default:
+    break;
+  }
+}
+
+static enum m22_stage main_m22_step(bool allowed) {
+  const enum m22_stage previous = main_m22_power.state;
+  const enum m22_stage stage =
+      m22_tick(&main_m22_power, allowed, timer_read(),
+               !rgb_driver_is_busy());
+  main_m22_apply_stage(previous, stage);
+  return stage;
+}
+
+static void main_m22_wait_ready(void) {
+  while (main_m22_power.state != M22_READY) {
+    main_m22_pump();
+    (void)main_m22_step(main_m22_allowed());
+  }
+}
+
+static void main_m22_power_down(void) {
+  if (main_m22_power.state != M22_OFF &&
+      main_m22_power.state != M22_DISCHARGE) {
+    (void)main_m22_step(false);
+  }
+
+  while (main_m22_power.state != M22_OFF) {
+    main_m22_pump();
+    (void)main_m22_step(main_m22_allowed());
+  }
+}
+
+static bool main_m22_start_analog(void) {
+  analog_init();
+  main_apply_analog_scan_runtime_config();
+
+  while (analog_scan_get_full_scan_generation() < 2u) {
+    main_m22_pump();
+    if (!main_m22_allowed()) {
+      return false;
+    }
+  }
+
+  return main_m22_allowed();
+}
+
+static void main_m22_start_analog_confirmed(void) {
+  while (!main_m22_start_analog()) {
+    main_m22_power_down();
+    main_m22_wait_ready();
+  }
+}
+
+static void main_m22_reset_key_state(void) {
+  if (!main_runtime_initialized) {
+    return;
+  }
+
+  matrix_reset_runtime_state();
+  layout_reset_runtime_state();
+}
+#endif
+
 int main(void) {
 #if defined(USB_ENUM_DIAGNOSTIC)
   board_init();
@@ -186,9 +297,21 @@ int main(void) {
   // even if a later hardware block fails to initialize.
   tud_init(BOARD_TUD_RHPORT);
 
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+  board_mochiko22_sensor_power_init();
+  rgb_driver_init();
+  rgb_driver_write(main_m22_off_frame,
+                   (uint16_t)sizeof(main_m22_off_frame));
+  main_m22_wait_ready();
+#endif
+
   // Initialize the core modules
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+  main_m22_start_analog_confirmed();
+#else
   analog_init();
   main_apply_analog_scan_runtime_config();
+#endif
   matrix_init();
 #if defined(RGB_ENABLED)
   rgb_init();
@@ -208,6 +331,10 @@ int main(void) {
   diagnostic_mode_init();
   micro_scheduler_init();
 
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+  main_runtime_initialized = true;
+#endif
+
   while (1) {
     static uint32_t loop_count = 0;
 
@@ -215,6 +342,17 @@ int main(void) {
       tud_task();
       usb_runtime_task();
     }
+
+#if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
+    if (!main_m22_allowed()) {
+      main_m22_power_down();
+      main_m22_reset_key_state();
+      main_m22_wait_ready();
+      main_m22_start_analog_confirmed();
+      rgb_apply_config();
+      continue;
+    }
+#endif
 
     analog_task();
     matrix_task();

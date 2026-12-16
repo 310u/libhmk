@@ -80,3 +80,11 @@ uint32_t board_serial(char *buf);
  * @return Current cycle count
  */
 uint32_t board_cycle_count(void);
+
+#if defined(MOCHIKO_R22)
+void board_mochiko22_sensor_power_init(void);
+void board_mochiko22_right_enable(void);
+void board_mochiko22_left_enable(void);
+void board_mochiko22_left_disable(void);
+void board_mochiko22_right_disable(void);
+#endif

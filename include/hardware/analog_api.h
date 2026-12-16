@@ -261,3 +261,7 @@ uint16_t analog_debug_frame_count(void);
  * @return Raw backend-specific frame data
  */
 uint16_t analog_read_debug_frame(uint8_t index);
+
+#if defined(MOCHIKO_R22)
+void analog_scan_stop(void);
+#endif

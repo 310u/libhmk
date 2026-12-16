@@ -12,11 +12,11 @@ The source tree is shared across multiple keyboard definitions under `keyboards/
 
 ## Changes from Upstream / フォーク元からの変更点
 
-This fork extends [peppapighs/libhmk](https://github.com/peppapighs/libhmk) from a Hall-effect keyboard firmware library into complete, production-ready firmware for self-built keyboards. It adds major feature sets (RGB lighting, input devices, advanced keys), architectural improvements (cooperative microsecond scheduler, queue-based event pipeline, centralized profile runtime), a Unity native test suite with CI verification, and 6 fork-only keyboard definitions.
+This fork extends [peppapighs/libhmk](https://github.com/peppapighs/libhmk) from a Hall-effect keyboard firmware library into complete, production-ready firmware for self-built keyboards. It adds major feature sets (RGB lighting, input devices, advanced keys), architectural improvements (cooperative microsecond scheduler, queue-based event pipeline, centralized profile runtime), a Unity native test suite with CI verification, and 7 fork-only keyboard definitions.
 
 All changes are built on the existing driver interfaces and the schema-validated `keyboard.json` configuration system, so upstream keyboard definitions and the shared source tree keep working unchanged. The additions are summarized below.
 
-本フォークは upstream の libhmk を、ホール効果キーボードのライブラリ群から、自作キーボード向けの完成品ファームウェアへ拡張しています。大規模な機能追加（RGB バックライト、入力デバイス、高度なキー）、アーキテクチャ改善（マイクロ秒単位の協調スケジューラ、キューベースのイベントパイプライン、プロファイルランタイムの集中化）、CI 検証付きの Unity ネイティブテストスイート、フォーク独自のキーボード定義 6 機種を追加しました。
+本フォークは upstream の libhmk を、ホール効果キーボードのライブラリ群から、自作キーボード向けの完成品ファームウェアへ拡張しています。大規模な機能追加（RGB バックライト、入力デバイス、高度なキー）、アーキテクチャ改善（マイクロ秒単位の協調スケジューラ、キューベースのイベントパイプライン、プロファイルランタイムの集中化）、CI 検証付きの Unity ネイティブテストスイート、フォーク独自のキーボード定義 7 機種を追加しました。
 
 変更はすべて既存のドライバインタフェースと、schema で検証される `keyboard.json` の設定体系の上に構築されており、upstream 由来のキーボード定義と共有ソースツリーはそのまま動作します。追加内容は以下のとおりです。
 
@@ -28,9 +28,9 @@ All changes are built on the existing driver interfaces and the schema-validated
 | **Matrix / マトリクス** | Kalman position/velocity tracking, bottom-out collision fix, idle-key fast path, 16kHz target, predictive rapid trigger, per-key distance curve (9-point, log default) / カルマンフィルタによる位置・速度追跡、ボトムアウト衝突修正、待機キー高速パス、16kHz 目標、予測型ラピッドトリガー、キーごとの距離カーブ（9点、対数既定） |
 | **Architecture / アーキテクチャ** | Queue-based HID commands, cooperative microsecond scheduler, extracted analog scan layer, centralized profile runtime, USB suspend/resume recovery, input routing boundary / キューベースの HID コマンド、協調的マイクロ秒スケジューラ、アナログスキャン層の分離、プロファイルランタイムの集中化、USB サスペンド/レジューム復旧、入力ルーティング境界 |
 | **Diagnostics / 診断** | Integrated runtime diagnostic mode (channel identity + raw-by-step), scan rate diag, USB polling rate measurement / 統合ランタイム診断モード（チャンネル識別 + ステップ生値）、スキャンレート診断、USB ポーリングレート計測 |
-| **Keyboard Defs / キーボード定義** | 6 fork-only keyboards: mochiko39he, mochiko40he, mochiko40he-rev2, mochiko40he-tb, mochiko40he-tb2, ads7953_ref / フォーク独自の6機種: mochiko39he、mochiko40he、mochiko40he-rev2、mochiko40he-tb、mochiko40he-tb2、ads7953_ref |
+| **Keyboard Defs / キーボード定義** | 7 fork-only keyboards: mochiko39he, mochiko40he, mochiko40he-rev2, mochiko40he-rev22, mochiko40he-tb, mochiko40he-tb2, ads7953_ref / フォーク独自の7機種: mochiko39he、mochiko40he、mochiko40he-rev2、mochiko40he-rev22、mochiko40he-tb、mochiko40he-tb2、ads7953_ref |
 | **MCU Peripherals / MCU周辺機能** | SPI, I2C, timer HAL drivers for both AT32F405xx and STM32F446xx / AT32F405xx・STM32F446xx 両方の SPI・I2C・タイマー HAL ドライバ |
-| **Testing / テスト** | Unity-based native test suite (18 suites, 25 native test environments), memory budget validation, stack usage analysis, regression runner / Unity ベースのネイティブテストスイート（18スイート、25環境）、メモリ予算検証、スタック使用量解析、リグレッションランナー |
+| **Testing / テスト** | Unity-based native test suite (19 suites, 26 native test environments), memory budget validation, stack usage analysis, regression runner / Unity ベースのネイティブテストスイート（19スイート、26環境）、メモリ予算検証、スタック使用量解析、リグレッションランナー |
 | **Documentation / ドキュメント** | 12 docs files: protocol spec, architecture notes, keyboard.json reference, keyboard setup guide, SPI ADC design, etc. / ドキュメント12ファイル: プロトコル仕様、アーキテクチャノート、keyboard.json リファレンス、キーボード設定ガイド、SPI ADC 設計など |
 | **Bug Fixes / バグ修正** | Stuck-key USB race condition, XInput/HID gamepad conflict, event chronological sorting, hold-tap input buffering, upstream STM32 timer + EEPROM wear reduction port / キー固着の USB 競合状態、XInput/HID ゲームパッド競合、イベント時系列ソート、Hold-Tap 入力バッファリング、upstream の STM32 タイマー調整と EEPROM 摩耗軽減の移植 |
 
@@ -66,7 +66,7 @@ The keyboard definitions in [`keyboards/`](keyboards/) are examples created by t
 [`keyboards/`](keyboards/) 配下のキーボード定義はリポジトリ作成者（および upstream）による一例であり、本ファームウェアで駆動できる機種はこれに限られません。
 
 - Upstream 由来: `he16`, `he60`, `he60-v2`, `m256-whe`
-- Fork 独自 (6): `mochiko39he`, `mochiko40he` (主要開発ターゲット / primary dev target), `mochiko40he-rev2`, `mochiko40he-tb` (trackball / トラックボール), `mochiko40he-tb2` (trackball / トラックボール), `ads7953_ref` (SPI ADC reference / SPI ADC リファレンス)
+- Fork 独自 (7): `mochiko39he`, `mochiko40he` (主要開発ターゲット / primary dev target), `mochiko40he-rev2`, `mochiko40he-rev22`, `mochiko40he-tb` (trackball / トラックボール), `mochiko40he-tb2` (trackball / トラックボール), `ads7953_ref` (SPI ADC reference / SPI ADC リファレンス)
 
 ---
 
@@ -377,7 +377,7 @@ For runtime architecture overview: [Runtime Architecture Notes / ランタイム
 
 ### Testing / テスト
 
-This fork includes a Unity-based native test suite: 18 test suites across 25 `native_test_*` environments. 本フォークは Unity ベースのネイティブテストスイート（18スイート、`native_test_*` 環境25）を含みます。
+This fork includes a Unity-based native test suite: 19 test suites across 26 `native_test_*` environments. 本フォークは Unity ベースのネイティブテストスイート（19スイート、`native_test_*` 環境26）を含みます。
 
 ```bash
 # Run all tests / 全テスト実行

@@ -166,6 +166,8 @@ void rgb_driver_init(void) {
 
 void rgb_driver_task(void) {}
 
+bool rgb_driver_is_busy(void) { return false; }
+
 void rgb_driver_write(const uint8_t *grb_data, uint16_t byte_count) {
   uint32_t primask;
 

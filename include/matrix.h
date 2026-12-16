@@ -356,6 +356,16 @@ void matrix_init(void);
 void matrix_recalibrate(bool reset_bottom_out_threshold);
 
 /**
+ * @brief Reset transient per-key runtime state
+ *
+ * Clears pressed state and motion tracking while preserving ADC rest and
+ * bottom-out calibration values.
+ *
+ * @return None
+ */
+void matrix_reset_runtime_state(void);
+
+/**
  * @brief Update the key matrix to reflect the current state of the keys
  *
  * Legacy/manual scan entry point. Do not call this from the high-rate

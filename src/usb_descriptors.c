@@ -384,11 +384,12 @@ _Static_assert(M_ARRAY_SIZE(desc_ms_os_20) == MS_OS_20_DESC_LEN,
  * configuration
  *
  * @param dst Buffer to write to
+ * @param high_speed Whether the descriptor represents High Speed
  *
  * @return None
  */
 #if !defined(USB_ENUM_DIAGNOSTIC)
-static void generate_desc_configuration(uint8_t *dst) {
+static void generate_desc_configuration(uint8_t *dst, bool high_speed) {
   uint8_t num_interfaces = USB_ITF_COUNT;
   uint16_t total_length = CONFIG_TOTAL_LEN;
 
@@ -408,17 +409,28 @@ static void generate_desc_configuration(uint8_t *dst) {
   }
 
   uint8_t polling_interval = 1;
+#if defined(MOCHIKO_R22)
+  if (high_speed && !eeconfig->options.high_polling_rate_enabled) {
+    polling_interval = 4;
+  }
+#else
+  (void)high_speed;
 #if defined(BOARD_USB_HS)
   if (!eeconfig->options.high_polling_rate_enabled)
     // If high polling rate is not enabled, use 1kHz polling rate = 8 frames for
     // USB HS instead.
     polling_interval = 8;
 #endif
+#endif
 
   const uint8_t src[] = {
       // Configuration descriptor header. Request maximum 500mA for the device
+#ifdef MOCHIKO_R22
+      TUD_CONFIG_DESCRIPTOR(1, num_interfaces, 0, total_length, 0x00, 500),
+#else
       TUD_CONFIG_DESCRIPTOR(1, num_interfaces, 0, total_length,
                             TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 500),
+#endif
       // Keyboard interface descriptor
       TUD_HID_DESCRIPTOR(USB_ITF_KEYBOARD, 0, HID_ITF_PROTOCOL_KEYBOARD,
                          sizeof(desc_keyboard_report), EP_IN_ADDR_KEYBOARD,
@@ -490,7 +502,8 @@ const uint8_t *tud_descriptor_configuration_cb(uint8_t index) {
   return desc_configuration_diag;
 #else
   (void)index;
-  generate_desc_configuration(desc_configuration);
+  generate_desc_configuration(desc_configuration,
+                              tud_speed_get() == TUSB_SPEED_HIGH);
   return desc_configuration;
 #endif
 }
@@ -506,7 +519,8 @@ const uint8_t *tud_descriptor_other_speed_configuration_cb(uint8_t index) {
   return NULL;
 #else
   (void)index;
-  generate_desc_configuration(desc_other_speed_config);
+  generate_desc_configuration(desc_other_speed_config,
+                              tud_speed_get() != TUSB_SPEED_HIGH);
   desc_other_speed_config[1] = TUSB_DESC_OTHER_SPEED_CONFIG;
 
   return desc_other_speed_config;

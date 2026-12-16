@@ -355,6 +355,14 @@ void rgb_driver_task(void) {
 #endif
 }
 
+bool rgb_driver_is_busy(void) {
+#if defined(RGB_USE_BITBANG_DRIVER)
+  return false;
+#else
+  return rgb_driver_initialized && rgb_dma_state != RGB_DMA_STATE_IDLE;
+#endif
+}
+
 void rgb_driver_write(const uint8_t *grb_data, uint16_t byte_count) {
 #if defined(RGB_USE_BITBANG_DRIVER)
   uint32_t primask;

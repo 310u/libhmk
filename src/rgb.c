@@ -1,3 +1,6 @@
+#ifdef MOCHIKO_R22
+#include "mochiko22.h"
+#endif
 #include "rgb.h"
 
 #if defined(RGB_ENABLED)
@@ -127,6 +130,9 @@ static void rgb_transmit_dma(void) {
         rgb_grb_data[offset++] = current_colors[i].b;
     }
 
+#ifdef MOCHIKO_R22
+    m22_limit(rgb_grb_data, offset);
+#endif
     rgb_driver_write(rgb_grb_data, offset);
     rgb_driver_task();
 }

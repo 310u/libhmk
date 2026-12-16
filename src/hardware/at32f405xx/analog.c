@@ -190,6 +190,12 @@ static gpio_init_type gpio_init_struct;
 
 // Set to true when `adc_values` is filled for the first time
 static volatile bool adc_initialized = false;
+#if defined(MOCHIKO_R22)
+static bool analog_initialized = false;
+#if ADC_NUM_MUX_INPUTS > 0
+static uint8_t current_mux_channel = 0u;
+#endif
+#endif
 // Buffer for DMA transfer
 __attribute__((aligned(8))) static volatile uint16_t
     adc_buffer[ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS];
@@ -296,7 +302,55 @@ static void analog_update_mux_scan_delay_in_diagnostics(void) {
 }
 #endif
 
+#if defined(MOCHIKO_R22)
+void analog_scan_stop(void) {
+  if (!analog_initialized) {
+    return;
+  }
+
+  NVIC_DisableIRQ(ADC1_IRQn);
+  NVIC_DisableIRQ(DMA1_Channel1_IRQn);
+#if ADC_NUM_MUX_INPUTS > 0
+  NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
+#endif
+
+#if ADC_NUM_MUX_INPUTS > 0
+  tmr_counter_enable(TMR6, FALSE);
+#endif
+  dma_channel_enable(DMA1_CHANNEL1, FALSE);
+  adc_enable(ADC1, FALSE);
+
+#if ADC_NUM_MUX_INPUTS > 0
+  tmr_interrupt_enable(TMR6, TMR_OVF_INT, FALSE);
+  tmr_flag_clear(TMR6, TMR_OVF_FLAG);
+#endif
+  dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, FALSE);
+  dma_flag_clear(DMA1_FDT1_FLAG);
+  dma_flag_clear(DMA1_GL1_FLAG);
+
+  NVIC_ClearPendingIRQ(ADC1_IRQn);
+  NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+#if ADC_NUM_MUX_INPUTS > 0
+  NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
+  for (uint32_t i = 0; i < ADC_NUM_MUX_SELECT_PINS; ++i) {
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
+  }
+  current_mux_channel = 0u;
+#endif
+
+  adc_initialized = false;
+  analog_initialized = false;
+}
+#endif
+
 void analog_init(void) {
+#if defined(MOCHIKO_R22)
+  analog_initialized = false;
+  adc_initialized = false;
+#if ADC_NUM_MUX_INPUTS > 0
+  current_mux_channel = 0u;
+#endif
+#endif
   // Enable peripheral clocks
   crm_periph_clock_enable(CRM_ADC1_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
@@ -350,9 +404,14 @@ void analog_init(void) {
     gpio_init_struct.gpio_mode = GPIO_MODE_OUTPUT;
     gpio_init_struct.gpio_pull = GPIO_PULL_NONE;
     gpio_init_struct.gpio_drive_strength = GPIO_DRIVE_STRENGTH_STRONGER;
+#if defined(MOCHIKO_R22)
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
     gpio_init(mux_select_ports[i], &gpio_init_struct);
-
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
+#else
+    gpio_init(mux_select_ports[i], &gpio_init_struct);
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], TRUE);
+#endif
   }
 #endif
 
@@ -438,6 +497,10 @@ void analog_init(void) {
   while (!adc_initialized) {
     usb_bootstrap_pump();
   }
+
+#if defined(MOCHIKO_R22)
+  analog_initialized = true;
+#endif
 }
 
 void analog_task(void) {}
@@ -516,7 +579,9 @@ uint16_t analog_read_debug_frame(uint8_t index) {
 
 void DMA1_Channel1_IRQHandler(void) {
 #if ADC_NUM_MUX_INPUTS > 0
+#if !defined(MOCHIKO_R22)
   static uint8_t current_mux_channel = 0;
+#endif
 #endif
 
   if (dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET) {

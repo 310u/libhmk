@@ -56,6 +56,53 @@
 #define BOARD_APB1_DIV CRM_APB1_DIV_2
 #endif
 
+#if defined(MOCHIKO_R22)
+static bool board_mochiko22_right_on = false;
+
+void board_mochiko22_sensor_power_init(void) {
+  crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
+  crm_periph_clock_enable(CRM_GPIOD_PERIPH_CLOCK, TRUE);
+
+  gpio_bits_write(GPIOB, GPIO_PINS_5, FALSE);
+  gpio_bits_write(GPIOD, GPIO_PINS_2, FALSE);
+
+  gpio_init_type gpio_init_struct;
+  gpio_default_para_init(&gpio_init_struct);
+  gpio_init_struct.gpio_mode = GPIO_MODE_OUTPUT;
+  gpio_init_struct.gpio_out_type = GPIO_OUTPUT_PUSH_PULL;
+  gpio_init_struct.gpio_pull = GPIO_PULL_NONE;
+  gpio_init_struct.gpio_pins = GPIO_PINS_5;
+  gpio_init(GPIOB, &gpio_init_struct);
+  gpio_init_struct.gpio_pins = GPIO_PINS_2;
+  gpio_init(GPIOD, &gpio_init_struct);
+
+  board_mochiko22_right_on = false;
+}
+
+void board_mochiko22_right_enable(void) {
+  gpio_bits_write(GPIOD, GPIO_PINS_2, TRUE);
+  board_mochiko22_right_on = true;
+}
+
+void board_mochiko22_left_enable(void) {
+  if (!board_mochiko22_right_on) {
+    return;
+  }
+
+  gpio_bits_write(GPIOB, GPIO_PINS_5, TRUE);
+}
+
+void board_mochiko22_left_disable(void) {
+  gpio_bits_write(GPIOB, GPIO_PINS_5, FALSE);
+}
+
+void board_mochiko22_right_disable(void) {
+  board_mochiko22_left_disable();
+  gpio_bits_write(GPIOD, GPIO_PINS_2, FALSE);
+  board_mochiko22_right_on = false;
+}
+#endif
+
 /**
  * @brief Initialize the clock
  *
@@ -64,6 +111,9 @@
 static void board_clock_init(void) {
   // Reset the CRM
   crm_reset();
+#if defined(MOCHIKO_R22)
+  board_mochiko22_sensor_power_init();
+#endif
   // Configure flash PSR register for the selected system clock
   flash_psr_set(BOARD_FLASH_WAIT_CYCLES);
   // Enable PWC peripheral clock
@@ -74,8 +124,22 @@ static void board_clock_init(void) {
   crm_clock_source_enable(CRM_CLOCK_SOURCE_HEXT, TRUE);
 
   // Wait for HSE to stabilize
+#if defined(MOCHIKO_R22)
+  system_core_clock_update();
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  const uint32_t hext_start_cycles = DWT->CYCCNT;
+  const uint32_t hext_timeout_cycles = (system_core_clock / 1000u) * 20u;
+  while (crm_flag_get(CRM_HEXT_STABLE_FLAG) != SET) {
+    if ((uint32_t)(DWT->CYCCNT - hext_start_cycles) >=
+        hext_timeout_cycles) {
+      board_error_handler();
+    }
+  }
+#else
   while (crm_hext_stable_wait() == ERROR)
     ;
+#endif
 
   // Configure PLL
   crm_pll_config(CRM_PLL_SOURCE_HEXT, BOARD_PLL_NS, BOARD_PLL_MS, BOARD_PLL_FP);

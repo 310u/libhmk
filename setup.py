@@ -53,6 +53,8 @@ if __name__ == "__main__":
     stack_usage_enabled = env_flag_enabled("LIBHMK_STACK_USAGE")
 
     build_flags = ["${env.build_flags}"]
+    if keyboard == "mochiko40he-rev22":
+        build_flags.append("-DMOCHIKO_R22=1")
     build_src_flags = [
         "${env.build_src_flags}",
         "-Werror",
@@ -763,6 +765,11 @@ if __name__ == "__main__":
         "test_usb_runtime",
         "+<usb_runtime.c>",
         ["-I test/test_usb_runtime"],
+    )
+    pio_config["env:native_test_mochiko22"] = native_test_env(
+        "test_mochiko22",
+        "-<*>",
+        ["-I src"],
     )
     pio_config["env:native_test_dummy"] = {
         "platform": "native",

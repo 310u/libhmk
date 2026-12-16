@@ -530,6 +530,17 @@ void matrix_recalibrate(bool reset_bottom_out_threshold) {
   matrix_recalibrate_internal(reset_bottom_out_threshold, false);
 }
 
+void matrix_reset_runtime_state(void) {
+  for (uint32_t i = 0; i < NUM_KEYS; i++) {
+    key_matrix[i].pos = 0.0f;
+    key_matrix[i].velocity = 0.0f;
+    key_matrix[i].extremum = 0u;
+    key_matrix[i].key_dir = KEY_DIR_INACTIVE;
+    key_matrix[i].is_pressed = false;
+    key_matrix[i].bottom_out_hold = 0u;
+  }
+}
+
 void matrix_scan_fast(void) {
   const uint32_t scan_time = timer_read();
   const uint32_t scan_cycle_start = board_cycle_count();
