@@ -1,0 +1,6 @@
+constParameterPointer:src/joystick.c:295
+knownConditionTrueFalse:src/joystick.c:595
+knownConditionTrueFalse:src/joystick.c:599
+knownConditionTrueFalse:src/joystick.c:635
+knownConditionTrueFalse:src/joystick.c:639
+constParameterPointer:src/trackball.c:1183
