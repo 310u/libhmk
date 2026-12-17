@@ -142,8 +142,14 @@ static void main_apply_analog_scan_runtime_config(void) {
 
 #if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
 static m22_power main_m22_power;
+static m22_off_deadline main_m22_off_deadline;
 static const uint8_t main_m22_off_frame[NUM_LEDS * 3u] = {0};
 static bool main_runtime_initialized = false;
+static m22_adc_policy main_m22_adc_policy;
+static volatile m22_diagnostics main_m22_diagnostics;
+static bool main_m22_prev_mounted;
+
+static void main_m22_reset_key_state(void);
 
 static bool main_m22_allowed(void) {
   return tud_mounted() && !tud_suspended();
@@ -153,6 +159,12 @@ static void main_m22_pump(void) {
   tud_task();
   usb_runtime_task();
   rgb_driver_task();
+
+  const bool mounted = tud_mounted();
+  if (!main_m22_prev_mounted && mounted) {
+    m22_adc_policy_reset(&main_m22_adc_policy);
+  }
+  main_m22_prev_mounted = mounted;
 }
 
 static void main_m22_apply_stage(enum m22_stage previous,
@@ -163,6 +175,7 @@ static void main_m22_apply_stage(enum m22_stage previous,
 
   switch (stage) {
   case M22_OFF:
+    m22_off_deadline_clear(&main_m22_off_deadline);
     if (previous == M22_DISCHARGE || previous == M22_RIGHT) {
       analog_scan_stop();
       board_mochiko22_right_disable();
@@ -179,6 +192,7 @@ static void main_m22_apply_stage(enum m22_stage previous,
     board_mochiko22_left_disable();
     rgb_driver_write(main_m22_off_frame,
                      (uint16_t)sizeof(main_m22_off_frame));
+    m22_off_deadline_start(&main_m22_off_deadline, timer_read());
     break;
   case M22_READY:
   default:
@@ -188,9 +202,17 @@ static void main_m22_apply_stage(enum m22_stage previous,
 
 static enum m22_stage main_m22_step(bool allowed) {
   const enum m22_stage previous = main_m22_power.state;
+  const uint32_t now = timer_read();
+  const bool off_expired =
+      m22_off_deadline_expired(&main_m22_off_deadline, now);
+
+  if (off_expired && rgb_driver_is_busy()) {
+    rgb_driver_m22_abort_off_timeout();
+  }
+
+  const bool stop_ready = !rgb_driver_is_busy() || off_expired;
   const enum m22_stage stage =
-      m22_tick(&main_m22_power, allowed, timer_read(),
-               !rgb_driver_is_busy());
+      m22_tick(&main_m22_power, allowed, now, stop_ready);
   main_m22_apply_stage(previous, stage);
   return stage;
 }
@@ -214,23 +236,97 @@ static void main_m22_power_down(void) {
   }
 }
 
-static bool main_m22_start_analog(void) {
-  analog_init();
-  main_apply_analog_scan_runtime_config();
+static void main_m22_record_adc(enum m22_fault_stage stage, uint8_t result) {
+  m22_diagnostics diagnostics = main_m22_diagnostics;
+  m22_diag_record_adc(&diagnostics, stage, result);
+  main_m22_diagnostics = diagnostics;
+}
 
-  while (analog_scan_get_full_scan_generation() < 2u) {
-    main_m22_pump();
-    if (!main_m22_allowed()) {
-      return false;
-    }
+static enum m22_adc_init_result
+main_m22_map_wait_result(enum m22_wait_result wait) {
+  switch (wait) {
+  case M22_WAIT_USB_ABORT:
+    return M22_ADC_INIT_USB_ABORT;
+  case M22_WAIT_TIMEOUT:
+    return M22_ADC_INIT_TIMEOUT;
+  case M22_WAIT_ERROR:
+    return M22_ADC_INIT_DMA_ERROR;
+  case M22_WAIT_PENDING:
+  case M22_WAIT_DONE:
+  default:
+    return M22_ADC_INIT_OK;
+  }
+}
+
+static enum m22_adc_init_result main_m22_start_analog(void) {
+  uint8_t stage = (uint8_t)M22_FAULT_NONE;
+  const enum m22_adc_init_result init_result =
+      analog_init_m22(main_m22_allowed, main_m22_pump, &stage);
+  if (init_result != M22_ADC_INIT_OK) {
+    return init_result;
   }
 
-  return main_m22_allowed();
+  main_apply_analog_scan_runtime_config();
+
+  const uint32_t start = timer_read();
+  for (;;) {
+    main_m22_pump();
+    const enum m22_wait_result wait = m22_wait_decide(
+        analog_scan_get_full_scan_generation() >= 2u, false,
+        main_m22_allowed(), timer_read(), start, M22_ADC_SCAN2_TIMEOUT_MS);
+    if (wait == M22_WAIT_PENDING) {
+      continue;
+    }
+    if (wait == M22_WAIT_DONE) {
+      m22_adc_policy_on_success(&main_m22_adc_policy);
+      return M22_ADC_INIT_OK;
+    }
+
+    if (wait == M22_WAIT_USB_ABORT) {
+      m22_diagnostics diagnostics = main_m22_diagnostics;
+      diagnostics.last_stage = (uint8_t)M22_FAULT_ADC_SCAN2;
+      diagnostics.last_result = (uint8_t)wait;
+      main_m22_diagnostics = diagnostics;
+    } else {
+      main_m22_record_adc(M22_FAULT_ADC_SCAN2, (uint8_t)wait);
+    }
+    return main_m22_map_wait_result(wait);
+  }
 }
 
 static void main_m22_start_analog_confirmed(void) {
-  while (!main_m22_start_analog()) {
+  for (;;) {
+    const enum m22_adc_init_result result = main_m22_start_analog();
+    if (result == M22_ADC_INIT_OK) {
+      return;
+    }
+
+    if (result == M22_ADC_INIT_USB_ABORT) {
+      main_m22_power_down();
+      main_m22_wait_ready();
+      continue;
+    }
+
+    const enum m22_adc_action action =
+        m22_adc_policy_on_fault(&main_m22_adc_policy);
     main_m22_power_down();
+
+    if (action == M22_ADC_RETRY) {
+      const uint32_t start = timer_read();
+      while ((uint32_t)(timer_read() - start) < M22_ADC_RETRY_DELAY_MS) {
+        main_m22_pump();
+        if (!main_m22_allowed()) {
+          break;
+        }
+      }
+      main_m22_wait_ready();
+      continue;
+    }
+
+    main_m22_reset_key_state();
+    while (main_m22_adc_policy.latched || !main_m22_allowed()) {
+      main_m22_pump();
+    }
     main_m22_wait_ready();
   }
 }
@@ -349,6 +445,7 @@ int main(void) {
       main_m22_reset_key_state();
       main_m22_wait_ready();
       main_m22_start_analog_confirmed();
+      rgb_driver_m22_recover();
       rgb_apply_config();
       continue;
     }

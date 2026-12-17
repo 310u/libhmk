@@ -193,7 +193,9 @@ void command_process(const uint8_t *buf) {
 
     for (uint32_t i = 0;
          i < M_ARRAY_SIZE(out->analog_info) && i + p->offset < NUM_KEYS; i++) {
+      // cppcheck-suppress arrayIndexOutOfBoundsCond ; loop bounds i+offset
       o[i].adc_value = key_matrix[i + p->offset].adc_filtered;
+      // cppcheck-suppress arrayIndexOutOfBoundsCond ; loop bounds i+offset
       o[i].distance = key_matrix[i + p->offset].distance;
     }
     break;
@@ -206,7 +208,9 @@ void command_process(const uint8_t *buf) {
 
     for (uint32_t i = 0;
          i < M_ARRAY_SIZE(out->analog_info) && i + p->offset < NUM_KEYS; i++) {
+      // cppcheck-suppress arrayIndexOutOfBoundsCond ; loop bounds i+offset
       o[i].adc_value = key_matrix[i + p->offset].adc_raw;
+      // cppcheck-suppress arrayIndexOutOfBoundsCond ; loop bounds i+offset
       o[i].distance = key_matrix[i + p->offset].distance;
     }
     break;

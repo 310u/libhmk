@@ -21,6 +21,10 @@
 
 #include "at32f402_405.h"
 
+#if defined(MOCHIKO_R22)
+#include "mochiko22.h"
+#endif
+
 #if !defined(RGB_DATA_PIN) || !defined(RGB_DATA_PORT)
 #error "RGB_DATA_PIN and RGB_DATA_PORT must be defined for RGB support"
 #endif
@@ -100,6 +104,13 @@ static uint8_t rgb_dma_pending_buffer = 1;
 static bool rgb_dma_pending = false;
 static uint32_t rgb_dma_state_start = 0;
 static uint32_t rgb_dma_repeats_remaining = 0;
+#if defined(MOCHIKO_R22)
+#define RGB_M22_CYCLES_PER_MS ((uint32_t)(F_CPU / 1000u))
+static uint32_t rgb_dma_active_start = 0;
+static volatile m22_diagnostics rgb_m22_diagnostics;
+static bool rgb_m22_suppressed = false;
+static const uint8_t rgb_m22_off_frame[NUM_LEDS * 3u] = {0};
+#endif
 #endif
 static bool rgb_driver_initialized = false;
 
@@ -257,6 +268,11 @@ static uint16_t rgb_driver_encode_dma_buffer(uint32_t *dst, const uint8_t *grb_d
 
 static void rgb_driver_stop_dma_transfer(void) {
   dma_channel_enable(RGB_DMA_CHANNEL, FALSE);
+#if defined(MOCHIKO_R22)
+  dma_flag_clear(RGB_DMA_TRANSFER_FLAG);
+  // MOCHIKO_R22 routes RGB DMA through DMA1 channel 2.
+  dma_flag_clear(DMA1_DTERR2_FLAG);
+#endif
   dma_flag_clear(RGB_DMA_CLEAR_FLAG);
 
   tmr_counter_enable(RGB_TIMER, FALSE);
@@ -278,15 +294,84 @@ static void rgb_driver_start_dma_transfer(void) {
   rgb_driver_stop_dma_transfer();
   rgb_driver_gpio_mux_init();
 
+#if defined(MOCHIKO_R22)
+  if (total_slots == 0u) {
+    rgb_driver_stop_dma_transfer();
+    rgb_driver_gpio_output_init();
+    rgb_dma_pending = false;
+    rgb_dma_repeats_remaining = 0u;
+    rgb_dma_state = RGB_DMA_STATE_IDLE;
+    return;
+  }
+#endif
+
   if (total_slots > 0u) {
     RGB_DMA_CHANNEL->maddr = (uint32_t)rgb_dma_buffers[rgb_dma_active_buffer];
     dma_data_number_set(RGB_DMA_CHANNEL, total_slots);
     dma_channel_enable(RGB_DMA_CHANNEL, TRUE);
+#if defined(MOCHIKO_R22)
+    rgb_dma_active_start = board_cycle_count();
+#endif
   }
 
   tmr_counter_enable(RGB_TIMER, TRUE);
   rgb_dma_state = RGB_DMA_STATE_ACTIVE;
 }
+
+#if defined(MOCHIKO_R22)
+static void rgb_m22_record_fault(enum m22_fault_stage stage,
+                                 enum m22_wait_result result) {
+  m22_diagnostics diagnostics = rgb_m22_diagnostics;
+  m22_diag_record_rgb(&diagnostics, stage, (uint8_t)result);
+  rgb_m22_diagnostics = diagnostics;
+}
+
+static void rgb_driver_m22_abort_internal(enum m22_wait_result wait_result) {
+  tmr_dma_request_enable(RGB_TIMER, RGB_TIMER_DMA_REQUEST, FALSE);
+  dma_channel_enable(RGB_DMA_CHANNEL, FALSE);
+  dma_flag_clear(RGB_DMA_TRANSFER_FLAG);
+  // MOCHIKO_R22 routes RGB DMA through DMA1 channel 2.
+  dma_flag_clear(DMA1_DTERR2_FLAG);
+  dma_flag_clear(RGB_DMA_CLEAR_FLAG);
+  tmr_counter_enable(RGB_TIMER, FALSE);
+  tmr_channel_value_set(RGB_TIMER, RGB_TIMER_CHANNEL, 0);
+  tmr_output_enable(RGB_TIMER, FALSE);
+  rgb_driver_gpio_output_init();
+  rgb_dma_pending = false;
+  rgb_dma_repeats_remaining = 0u;
+  rgb_dma_state = RGB_DMA_STATE_IDLE;
+  rgb_m22_suppressed = true;
+
+  if (wait_result == M22_WAIT_TIMEOUT || wait_result == M22_WAIT_ERROR) {
+    rgb_m22_record_fault(M22_FAULT_RGB_DMA, wait_result);
+  }
+}
+
+void rgb_driver_m22_abort(void) {
+  rgb_driver_m22_abort_internal(M22_WAIT_DONE);
+}
+
+void rgb_driver_m22_abort_off_timeout(void) {
+  rgb_driver_m22_abort_internal(M22_WAIT_DONE);
+  rgb_m22_record_fault(M22_FAULT_RGB_OFF, M22_WAIT_TIMEOUT);
+}
+
+void rgb_driver_m22_recover(void) {
+  rgb_driver_m22_abort_internal(M22_WAIT_DONE);
+  rgb_driver_dma_init();
+  rgb_driver_timer_init();
+  rgb_m22_suppressed = false;
+
+  rgb_driver_write(rgb_m22_off_frame,
+                   (uint16_t)sizeof(rgb_m22_off_frame));
+
+  m22_diagnostics diagnostics = rgb_m22_diagnostics;
+  m22_diag_rgb_off_confirmed(&diagnostics);
+  rgb_m22_diagnostics = diagnostics;
+}
+
+bool rgb_driver_m22_suppressed(void) { return rgb_m22_suppressed; }
+#endif
 #endif
 
 void rgb_driver_init(void) {
@@ -320,10 +405,31 @@ void rgb_driver_task(void) {
     break;
 
   case RGB_DMA_STATE_ACTIVE:
+#if defined(MOCHIKO_R22)
+    {
+      const bool done =
+          dma_interrupt_flag_get(RGB_DMA_TRANSFER_FLAG) != RESET;
+      const bool error = dma_flag_get(DMA1_DTERR2_FLAG) == SET;
+      const uint32_t elapsed_cycles =
+          (uint32_t)(board_cycle_count() - rgb_dma_active_start);
+      // Subtract cycles first so the timeout remains wrap-safe.
+      const uint32_t elapsed_ms = elapsed_cycles / RGB_M22_CYCLES_PER_MS;
+      const enum m22_wait_result wait = m22_wait_decide(
+          done, error, true, elapsed_ms, 0u, M22_RGB_DMA_TIMEOUT_MS);
+
+      if (wait == M22_WAIT_DONE) {
+        rgb_dma_state_start = board_cycle_count();
+        rgb_dma_state = RGB_DMA_STATE_FLUSHING;
+      } else if (wait == M22_WAIT_ERROR || wait == M22_WAIT_TIMEOUT) {
+        rgb_driver_m22_abort_internal(wait);
+      }
+    }
+#else
     if (dma_interrupt_flag_get(RGB_DMA_TRANSFER_FLAG) != RESET) {
       rgb_dma_state_start = board_cycle_count();
       rgb_dma_state = RGB_DMA_STATE_FLUSHING;
     }
+#endif
     break;
 
   case RGB_DMA_STATE_FLUSHING:
@@ -394,6 +500,12 @@ void rgb_driver_write(const uint8_t *grb_data, uint16_t byte_count) {
   rgb_wait_reset_period();
 #else
   uint8_t target_buffer;
+
+#if defined(MOCHIKO_R22)
+  if (rgb_m22_suppressed) {
+    return;
+  }
+#endif
 
   if (!rgb_driver_initialized) {
     rgb_driver_init();

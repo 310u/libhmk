@@ -139,9 +139,13 @@ jobs:
           path: clang-tidy.txt
 
   cppcheck:
-    name: Cppcheck
+    name: Cppcheck (${{ matrix.keyboard }})
     runs-on: ubuntu-latest
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        keyboard: [mochiko40he, mochiko40he-rev22]
     steps:
       - name: Checkout libhmk
         uses: actions/checkout@v5
@@ -164,31 +168,55 @@ jobs:
 
       - name: Install Cppcheck
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cppcheck
+          # cppcheck 1.5.3 provides 2.22.0; the apt version reported bad
+          # macro syntax for space-containing defines like USB_MANUFACTURER_NAME.
+          pip install cppcheck==1.5.3
+          cppcheck --version
 
       - name: Generate compile_commands.json
         run: |
-          python setup.py -k mochiko40he
-          pio run -e mochiko40he -t compiledb
+          python setup.py -k ${{ matrix.keyboard }}
+          pio run -e ${{ matrix.keyboard }} -t compiledb
+          cp compile_commands.json compile_commands.${{ matrix.keyboard }}.orig.json
+
+      - name: Prepare Cppcheck compile commands
+        run: |
+          if [ "${{ matrix.keyboard }}" = "mochiko40he-rev22" ]; then
+            python scripts/cppcheck_prepare.py \
+              --input compile_commands.json \
+              --output compile_commands.cppcheck.json \
+              --header-dir .cppcheck-defines \
+              --require-define MOCHIKO_R22=1
+          else
+            python scripts/cppcheck_prepare.py \
+              --input compile_commands.json \
+              --output compile_commands.cppcheck.json \
+              --header-dir .cppcheck-defines
+          fi
+
+      - name: Run Cppcheck Prepare Unit Tests
+        run: python -m unittest scripts.test_cppcheck_prepare
 
       - name: Run Cppcheck
         run: |
           cppcheck \
-            --project=compile_commands.json \
+            --project=compile_commands.cppcheck.json \
             --enable=warning,style,performance,portability \
             --inline-suppr \
             --suppress=missingIncludeSystem \
             --suppress=unusedFunction \
             --error-exitcode=1 \
-            2> cppcheck.txt
+            2> cppcheck-${{ matrix.keyboard }}.txt
 
       - name: Archive Cppcheck Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cppcheck-report
-          path: cppcheck.txt
+          name: cppcheck-report-${{ matrix.keyboard }}
+          path: |
+            cppcheck-*.txt
+            compile_commands.*.orig.json
+            compile_commands.cppcheck.json
 
   build:
     name: Build Firmware

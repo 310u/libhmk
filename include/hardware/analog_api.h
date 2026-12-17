@@ -17,6 +17,10 @@
 
 #include "common.h"
 
+#if defined(MOCHIKO_R22)
+#include "mochiko22.h"
+#endif
+
 //--------------------------------------------------------------------+
 // Analog Configuration
 //--------------------------------------------------------------------+
@@ -263,5 +267,16 @@ uint16_t analog_debug_frame_count(void);
 uint16_t analog_read_debug_frame(uint8_t index);
 
 #if defined(MOCHIKO_R22)
+enum m22_adc_init_result {
+  M22_ADC_INIT_OK = 0,
+  M22_ADC_INIT_USB_ABORT,
+  M22_ADC_INIT_TIMEOUT,
+  M22_ADC_INIT_DMA_ERROR,
+};
+
+enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
+                                          void (*pump)(void),
+                                          uint8_t *fault_stage);
+extern volatile m22_diagnostics analog_m22_diagnostics;
 void analog_scan_stop(void);
 #endif

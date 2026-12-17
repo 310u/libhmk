@@ -19,6 +19,10 @@
 #include "at32f402_405.h"
 #include "analog_scan.h"
 
+#if defined(MOCHIKO_R22)
+#include "mochiko22.h"
+#endif
+
 #if defined(ANALOG_BACKEND_MCU_ADC)
 
 #ifndef ANALOG_IRQ_PREEMPT_PRIORITY
@@ -191,10 +195,20 @@ static gpio_init_type gpio_init_struct;
 // Set to true when `adc_values` is filled for the first time
 static volatile bool adc_initialized = false;
 #if defined(MOCHIKO_R22)
+#define ANALOG_M22_INIT_MUX_GPIO ((uint8_t)(1u << 0))
+#define ANALOG_M22_INIT_DMA ((uint8_t)(1u << 1))
+#define ANALOG_M22_INIT_TMR ((uint8_t)(1u << 2))
+#define ANALOG_M22_INIT_IRQS ((uint8_t)(1u << 3))
+#define ANALOG_M22_INIT_ADC ((uint8_t)(1u << 4))
+#define ANALOG_M22_INIT_DMA_CHANNEL ((uint8_t)(1u << 5))
+#define ANALOG_M22_INIT_CONVERSION ((uint8_t)(1u << 6))
+
 static bool analog_initialized = false;
+static uint8_t analog_m22_init_progress = 0u;
 #if ADC_NUM_MUX_INPUTS > 0
 static uint8_t current_mux_channel = 0u;
 #endif
+volatile m22_diagnostics analog_m22_diagnostics;
 #endif
 // Buffer for DMA transfer
 __attribute__((aligned(8))) static volatile uint16_t
@@ -303,48 +317,122 @@ static void analog_update_mux_scan_delay_in_diagnostics(void) {
 #endif
 
 #if defined(MOCHIKO_R22)
+static void analog_m22_record_adc(enum m22_fault_stage stage,
+                                  uint8_t result) {
+  m22_diagnostics diagnostics = analog_m22_diagnostics;
+  m22_diag_record_adc(&diagnostics, stage, result);
+  analog_m22_diagnostics = diagnostics;
+}
+
+static enum m22_adc_init_result
+analog_m22_wait_failed(enum m22_wait_result wait,
+                       enum m22_fault_stage stage, uint8_t *fault_stage) {
+  enum m22_adc_init_result result;
+
+  switch (wait) {
+  case M22_WAIT_USB_ABORT:
+    result = M22_ADC_INIT_USB_ABORT;
+    break;
+  case M22_WAIT_TIMEOUT:
+    result = M22_ADC_INIT_TIMEOUT;
+    break;
+  case M22_WAIT_ERROR:
+    result = M22_ADC_INIT_DMA_ERROR;
+    break;
+  case M22_WAIT_PENDING:
+  case M22_WAIT_DONE:
+  default:
+    result = M22_ADC_INIT_OK;
+    break;
+  }
+
+  if (result != M22_ADC_INIT_OK) {
+    analog_scan_stop();
+    if (wait == M22_WAIT_USB_ABORT) {
+      m22_diagnostics diagnostics = analog_m22_diagnostics;
+      diagnostics.last_stage = (uint8_t)stage;
+      diagnostics.last_result = (uint8_t)wait;
+      analog_m22_diagnostics = diagnostics;
+    } else {
+      analog_m22_record_adc(stage, (uint8_t)wait);
+    }
+    if (fault_stage != NULL) {
+      *fault_stage = (uint8_t)stage;
+    }
+  }
+
+  return result;
+}
+
 void analog_scan_stop(void) {
-  if (!analog_initialized) {
+  const uint8_t progress = analog_m22_init_progress;
+
+  if (progress == 0u && !analog_initialized) {
     return;
   }
 
-  NVIC_DisableIRQ(ADC1_IRQn);
-  NVIC_DisableIRQ(DMA1_Channel1_IRQn);
+  if ((progress & ANALOG_M22_INIT_IRQS) != 0u) {
+    NVIC_DisableIRQ(ADC1_IRQn);
+    NVIC_DisableIRQ(DMA1_Channel1_IRQn);
 #if ADC_NUM_MUX_INPUTS > 0
-  NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
+    NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
 #endif
+    NVIC_ClearPendingIRQ(ADC1_IRQn);
+    NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+#if ADC_NUM_MUX_INPUTS > 0
+    NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
+#endif
+  }
 
 #if ADC_NUM_MUX_INPUTS > 0
-  tmr_counter_enable(TMR6, FALSE);
+  if ((progress & ANALOG_M22_INIT_TMR) != 0u) {
+    tmr_counter_enable(TMR6, FALSE);
+    tmr_interrupt_enable(TMR6, TMR_OVF_INT, FALSE);
+    tmr_flag_clear(TMR6, TMR_OVF_FLAG);
+  }
 #endif
-  dma_channel_enable(DMA1_CHANNEL1, FALSE);
-  adc_enable(ADC1, FALSE);
+
+  if ((progress & (ANALOG_M22_INIT_DMA | ANALOG_M22_INIT_DMA_CHANNEL)) !=
+      0u) {
+    if ((progress & ANALOG_M22_INIT_DMA_CHANNEL) != 0u) {
+      dma_channel_enable(DMA1_CHANNEL1, FALSE);
+    }
+    dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, FALSE);
+    dma_flag_clear(DMA1_FDT1_FLAG);
+    dma_flag_clear(DMA1_GL1_FLAG);
+    dma_flag_clear(DMA1_DTERR1_FLAG);
+  }
+
+  if ((progress & ANALOG_M22_INIT_ADC) != 0u) {
+    adc_enable(ADC1, FALSE);
+  }
 
 #if ADC_NUM_MUX_INPUTS > 0
-  tmr_interrupt_enable(TMR6, TMR_OVF_INT, FALSE);
-  tmr_flag_clear(TMR6, TMR_OVF_FLAG);
-#endif
-  dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, FALSE);
-  dma_flag_clear(DMA1_FDT1_FLAG);
-  dma_flag_clear(DMA1_GL1_FLAG);
-
-  NVIC_ClearPendingIRQ(ADC1_IRQn);
-  NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
-#if ADC_NUM_MUX_INPUTS > 0
-  NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
-  for (uint32_t i = 0; i < ADC_NUM_MUX_SELECT_PINS; ++i) {
-    gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
+  if ((progress & ANALOG_M22_INIT_MUX_GPIO) != 0u) {
+    for (uint32_t i = 0; i < ADC_NUM_MUX_SELECT_PINS; ++i) {
+      gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
+    }
   }
   current_mux_channel = 0u;
 #endif
 
   adc_initialized = false;
   analog_initialized = false;
+  analog_scan_reset();
+  analog_m22_init_progress = 0u;
 }
 #endif
 
-void analog_init(void) {
 #if defined(MOCHIKO_R22)
+static enum m22_adc_init_result
+analog_init_common(bool (*allowed)(void), void (*pump)(void),
+                   uint8_t *fault_stage) {
+#else
+static void analog_init_common(void) {
+#endif
+#if defined(MOCHIKO_R22)
+  const bool use_m22_wait = allowed != NULL && pump != NULL;
+
   analog_initialized = false;
   adc_initialized = false;
 #if ADC_NUM_MUX_INPUTS > 0
@@ -413,6 +501,9 @@ void analog_init(void) {
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], TRUE);
 #endif
   }
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_MUX_GPIO;
+#endif
 #endif
 
 #if ADC_NUM_RAW_INPUTS > 0
@@ -456,12 +547,18 @@ void analog_init(void) {
 
   // Enable ADC DMA mode
   adc_dma_mode_enable(ADC1, TRUE);
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_DMA;
+#endif
 
 #if ADC_NUM_MUX_INPUTS > 0
   // Initialize the timer peripheral
   tmr_base_init(TMR6, analog_mux_timer_period(analog_mux_sample_delay_us), 0);
   tmr_cnt_dir_set(TMR6, TMR_COUNT_UP);
   tmr_interrupt_enable(TMR6, TMR_OVF_INT, TRUE);
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_TMR;
+#endif
 #endif
 
   // Enable interrupts
@@ -473,35 +570,123 @@ void analog_init(void) {
   nvic_irq_enable(TMR6_GLOBAL_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
                   ANALOG_IRQ_SUBPRIORITY);
 #endif
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_IRQS;
+#endif
 
   // Enable the ADC peripheral
   adc_enable(ADC1, TRUE);
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_ADC;
+#endif
 
   // Calibrate the ADC
   adc_calibration_init(ADC1);
-  while (adc_calibration_init_status_get(ADC1) == SET) {
-    usb_bootstrap_pump();
+#if defined(MOCHIKO_R22)
+  if (use_m22_wait) {
+    const uint32_t start = timer_read();
+    enum m22_wait_result wait;
+    do {
+      pump();
+      wait = m22_wait_decide(adc_calibration_init_status_get(ADC1) != SET,
+                             false, allowed(), timer_read(), start,
+                             M22_ADC_CAL_PREP_TIMEOUT_MS);
+    } while (wait == M22_WAIT_PENDING);
+    if (wait != M22_WAIT_DONE) {
+      return analog_m22_wait_failed(wait, M22_FAULT_ADC_CAL_PREP,
+                                    fault_stage);
+    }
+  } else
+#endif
+  {
+    while (adc_calibration_init_status_get(ADC1) == SET) {
+      usb_bootstrap_pump();
+    }
   }
 
   adc_calibration_start(ADC1);
-  while (adc_calibration_status_get(ADC1) == SET) {
-    usb_bootstrap_pump();
+#if defined(MOCHIKO_R22)
+  if (use_m22_wait) {
+    const uint32_t start = timer_read();
+    enum m22_wait_result wait;
+    do {
+      pump();
+      wait = m22_wait_decide(adc_calibration_status_get(ADC1) != SET, false,
+                             allowed(), timer_read(), start,
+                             M22_ADC_CAL_TIMEOUT_MS);
+    } while (wait == M22_WAIT_PENDING);
+    if (wait != M22_WAIT_DONE) {
+      return analog_m22_wait_failed(wait, M22_FAULT_ADC_CAL, fault_stage);
+    }
+  } else
+#endif
+  {
+    while (adc_calibration_status_get(ADC1) == SET) {
+      usb_bootstrap_pump();
+    }
   }
 
   // Enable DMA after ADC initialization
   dma_channel_enable(DMA1_CHANNEL1, TRUE);
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_DMA_CHANNEL;
+#endif
   // Start the ADC conversion
   adc_ordinary_software_trigger_enable(ADC1, TRUE);
+#if defined(MOCHIKO_R22)
+  analog_m22_init_progress |= ANALOG_M22_INIT_CONVERSION;
 
   // Wait for the ADC values to be initialized
-  while (!adc_initialized) {
-    usb_bootstrap_pump();
+  if (use_m22_wait) {
+    const uint32_t start = timer_read();
+    enum m22_wait_result wait;
+    do {
+      pump();
+      wait = m22_wait_decide(
+          adc_initialized, dma_flag_get(DMA1_DTERR1_FLAG) == SET, allowed(),
+          timer_read(), start, M22_ADC_SCAN1_TIMEOUT_MS);
+    } while (wait == M22_WAIT_PENDING);
+    if (wait != M22_WAIT_DONE) {
+      return analog_m22_wait_failed(wait, M22_FAULT_ADC_SCAN1,
+                                    fault_stage);
+    }
+  } else
+#endif
+  {
+    while (!adc_initialized) {
+      usb_bootstrap_pump();
+    }
   }
 
 #if defined(MOCHIKO_R22)
   analog_initialized = true;
+  return M22_ADC_INIT_OK;
 #endif
 }
+
+void analog_init(void) {
+#if defined(MOCHIKO_R22)
+  if (analog_m22_init_progress != 0u || analog_initialized) {
+    analog_scan_stop();
+  }
+  analog_m22_init_progress = 0u;
+  (void)analog_init_common(NULL, NULL, NULL);
+#else
+  analog_init_common();
+#endif
+}
+
+#if defined(MOCHIKO_R22)
+enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
+                                         void (*pump)(void),
+                                         uint8_t *fault_stage) {
+  if (analog_m22_init_progress != 0u || analog_initialized) {
+    analog_scan_stop();
+  }
+  analog_m22_init_progress = 0u;
+  return analog_init_common(allowed, pump, fault_stage);
+}
+#endif
 
 void analog_task(void) {}
 
