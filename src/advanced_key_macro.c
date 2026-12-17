@@ -25,20 +25,47 @@
 
 static void advanced_key_macro_stop(ak_state_macro_t *state) {
   state->is_playing = false;
+  state->is_tapping = false;
+  while (state->held_count > 0)
+    input_keycode_release(state->held_keys[--state->held_count]);
 }
 
 static void advanced_key_macro_start(ak_state_macro_t *state) {
+  state->held_count = 0;
   state->event_index = 0;
   state->delay_until = timer_read();
   state->is_playing = true;
   state->is_tapping = false;
 }
 
+static bool macro_press(ak_state_macro_t *state, uint8_t keycode) {
+  if (state->held_count >= MAX_MACRO_EVENTS ||
+      memchr(state->held_keys, keycode, state->held_count))
+    return false;
+
+  state->held_keys[state->held_count++] = keycode;
+  input_keycode_press(keycode);
+  return true;
+}
+
+static void macro_release(ak_state_macro_t *state, uint8_t keycode) {
+  for (uint8_t i = 0; i < state->held_count; i++) {
+    if (state->held_keys[i] != keycode)
+      continue;
+
+    state->held_count--;
+    memmove(&state->held_keys[i], &state->held_keys[i + 1],
+            (size_t)(state->held_count - i));
+    input_keycode_release(keycode);
+    return;
+  }
+}
+
 static bool advanced_key_macro_release_tap(ak_state_macro_t *state) {
   if (!state->is_tapping)
     return false;
 
-  input_keycode_release(state->tap_keycode);
+  macro_release(state, state->tap_keycode);
   state->is_tapping = false;
   state->delay_until = timer_read() + MACRO_RELEASE_GAP_MS;
   return true;
@@ -52,19 +79,18 @@ static bool advanced_key_macro_execute_event(const macro_event_t *event,
     return true;
 
   case MACRO_ACTION_TAP:
-    input_keycode_press(event->keycode);
     state->tap_keycode = event->keycode;
-    state->is_tapping = true;
+    state->is_tapping = macro_press(state, event->keycode);
     state->delay_until = timer_read() + MACRO_TAP_HOLD_MS;
     return true;
 
   case MACRO_ACTION_PRESS:
-    input_keycode_press(event->keycode);
+    (void)macro_press(state, event->keycode);
     state->delay_until = timer_read() + MACRO_TAP_HOLD_MS;
     return true;
 
   case MACRO_ACTION_RELEASE:
-    input_keycode_release(event->keycode);
+    macro_release(state, event->keycode);
     state->delay_until = timer_read() + MACRO_RELEASE_GAP_MS;
     return true;
 
@@ -88,10 +114,6 @@ void advanced_key_macro_abort_all(advanced_key_state_t *states) {
       continue;
 
     advanced_key_macro_stop(state);
-    if (state->is_tapping) {
-      input_keycode_release(state->tap_keycode);
-      state->is_tapping = false;
-    }
   }
 }
 

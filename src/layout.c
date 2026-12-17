@@ -20,7 +20,7 @@
 #include "eeconfig.h"
 #include "event_trace.h"
 #include "hardware/hardware.h"
-#include "hid.h"
+#include "input_routing.h"
 #include "joystick.h"
 #include "keycodes.h"
 #include "lib/bitmap.h"
@@ -358,6 +358,10 @@ static void layout_toggle_polling_rate(void) {
     board_reset();
 }
 
+// A virtual macro and a physical key can hold the same HID code.
+static bitmap_t virtual_hid_keys[] = MAKE_BITMAP(256);
+static bitmap_t physical_hid_keys[] = MAKE_BITMAP(256);
+
 void layout_init(void) {
   layout_reset_runtime_state();
   profile_runtime_apply_current();
@@ -369,6 +373,8 @@ void layout_reset_runtime_state(void) {
   hid_clear_runtime_state();
   xinput_reset_runtime_state();
 
+  memset(virtual_hid_keys, 0, sizeof(virtual_hid_keys));
+  memset(physical_hid_keys, 0, sizeof(physical_hid_keys));
   memset(active_keycodes, KC_NO, sizeof(active_keycodes));
   memset(active_advanced_keys, 0, sizeof(active_advanced_keys));
   pending_count = 0;
@@ -762,6 +768,9 @@ void layout_register(uint8_t key, uint8_t keycode) {
 
   switch (keycode) {
   case HID_KEYCODE_RANGE:
+    bitmap_set(key == INPUT_ROUTING_VIRTUAL_KEY ? virtual_hid_keys
+                                                : physical_hid_keys,
+               keycode, 1);
     hid_keycode_add(keycode);
 
     break;
@@ -881,7 +890,12 @@ void layout_unregister(uint8_t key, uint8_t keycode) {
 
   switch (keycode) {
   case HID_KEYCODE_RANGE:
-    hid_keycode_remove(keycode);
+    bitmap_set(key == INPUT_ROUTING_VIRTUAL_KEY ? virtual_hid_keys
+                                                : physical_hid_keys,
+               keycode, 0);
+    if (!bitmap_get(virtual_hid_keys, keycode) &&
+        !bitmap_get(physical_hid_keys, keycode))
+      hid_keycode_remove(keycode);
 
     break;
 
