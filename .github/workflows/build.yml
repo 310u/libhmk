@@ -199,12 +199,17 @@ jobs:
 
       - name: Run Cppcheck
         run: |
+          # Keep all diagnostics in the report. Only known id/path/line
+          # combinations from b0a2244 are exempt from the exit code.
+          baseline="$RUNNER_TEMP/cppcheck-known.txt"
+          cat scripts/cppcheck-baseline/{common,${{ matrix.keyboard }}}.txt > "$baseline"
           cppcheck \
             --project=compile_commands.cppcheck.json \
             --enable=warning,style,performance,portability \
             --inline-suppr \
             --suppress=missingIncludeSystem \
             --suppress=unusedFunction \
+            --exitcode-suppressions="$baseline" \
             --error-exitcode=1 \
             2> cppcheck-${{ matrix.keyboard }}.txt
 
