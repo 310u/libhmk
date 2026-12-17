@@ -24,6 +24,7 @@
 #include "layout.h"
 #include "matrix.h"
 #include "metadata.h"
+#include "micro_scheduler.h"
 #include "profile_runtime.h"
 #include "rgb.h"
 #include "trackball.h"
@@ -152,6 +153,44 @@ static void command_fill_analog_scan_diagnostics(command_out_buffer_t *out) {
   out->analog_scan_diagnostics.spi_error_count = diag->spi_error_count;
   out->analog_scan_diagnostics.missed_scan_count = diag->missed_scan_count;
 }
+
+#if MATRIX_16K_TIMING_HISTOGRAM
+static bool
+command_fill_scan_timing_histogram(command_out_buffer_t *out, uint8_t index) {
+  const scan_timing_histogram_t *histogram = NULL;
+
+  if (index == SCAN_TIMING_HISTOGRAM_FAST_DURATION ||
+      index == SCAN_TIMING_HISTOGRAM_FAST_PERIOD) {
+    histogram = matrix_get_timing_histogram(index);
+  } else if (index == SCAN_TIMING_HISTOGRAM_DMA_ISR ||
+             index == SCAN_TIMING_HISTOGRAM_TIMER_ISR) {
+    histogram = analog_get_timing_histogram(index);
+  } else if (index >= SCAN_TIMING_HISTOGRAM_USB_TASK &&
+             index < SCAN_TIMING_HISTOGRAM_COUNT) {
+    histogram = micro_scheduler_get_timing_histogram(index);
+  }
+
+  if (histogram == NULL) {
+    return false;
+  }
+
+  out->scan_timing_histogram.index = index;
+  out->scan_timing_histogram.count = histogram->count;
+  out->scan_timing_histogram.median_cycles =
+      scan_timing_histogram_percentile(histogram, 500u);
+  out->scan_timing_histogram.p95_cycles =
+      scan_timing_histogram_percentile(histogram, 950u);
+  out->scan_timing_histogram.p99_cycles =
+      scan_timing_histogram_percentile(histogram, 990u);
+  out->scan_timing_histogram.max_cycles = histogram->max_cycles;
+#if defined(F_CPU)
+  out->scan_timing_histogram.cpu_hz = (uint32_t)F_CPU;
+#else
+  out->scan_timing_histogram.cpu_hz = 0u;
+#endif
+  return true;
+}
+#endif
 
 void command_process(const uint8_t *buf) {
   const command_in_buffer_t *in = (const command_in_buffer_t *)buf;
@@ -784,6 +823,13 @@ void command_process(const uint8_t *buf) {
     analog_reset_scan_diagnostics();
     break;
   }
+#if MATRIX_16K_TIMING_HISTOGRAM
+  case COMMAND_GET_SCAN_TIMING_HISTOGRAM: {
+    COMMAND_VERIFY(command_fill_scan_timing_histogram(
+        out, in->scan_timing_histogram.index));
+    break;
+  }
+#endif
   default: {
     // Unknown command
     success = false;

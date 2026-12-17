@@ -15,6 +15,8 @@
 
 #include "micro_scheduler.h"
 
+#include <string.h>
+
 #include "advanced_keys.h"
 #include "commands.h"
 #include "encoder.h"
@@ -71,6 +73,10 @@ typedef struct {
   uint32_t interval_us;
   uint32_t last_run_us;
   bool enabled;
+  uint8_t timing_id;
+#if MATRIX_16K_TIMING_HISTOGRAM
+  uint32_t timing_thin_counter;
+#endif
 } micro_task_entry_t;
 
 static void usb_combined_task(void) {
@@ -79,41 +85,89 @@ static void usb_combined_task(void) {
 }
 
 static micro_task_entry_t tasks[] = {
-    {.fn = usb_combined_task, .interval_us = HMK_USB_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = usb_combined_task,
+     .interval_us = HMK_USB_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_USB_TASK},
 #if HMK_ENABLE_LAYOUT_TASK
-    {.fn = layout_task, .interval_us = HMK_LAYOUT_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = layout_task,
+     .interval_us = HMK_LAYOUT_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_LAYOUT_TASK},
 #endif
 #if HMK_ENABLE_XINPUT_TASK
-    {.fn = xinput_task, .interval_us = HMK_XINPUT_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = xinput_task,
+     .interval_us = HMK_XINPUT_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_XINPUT_TASK},
 #endif
 #if defined(TRACKBALL_ENABLED) && HMK_ENABLE_TRACKBALL_TASK
-    {.fn = trackball_task, .interval_us = HMK_TRACKBALL_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = trackball_task,
+     .interval_us = HMK_TRACKBALL_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = 0xFFu},
 #endif
 #if defined(JOYSTICK_ENABLED) && HMK_ENABLE_JOYSTICK_TASK
-    {.fn = joystick_task, .interval_us = HMK_JOYSTICK_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = joystick_task,
+     .interval_us = HMK_JOYSTICK_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_JOYSTICK_TASK},
 #endif
 #if HMK_ENABLE_ENCODER_TASK
-    {.fn = encoder_task, .interval_us = HMK_ENCODER_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = encoder_task,
+     .interval_us = HMK_ENCODER_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = 0xFFu},
 #endif
 #if HMK_ENABLE_SLIDER_TASK
-    {.fn = slider_task, .interval_us = HMK_SLIDER_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = slider_task,
+     .interval_us = HMK_SLIDER_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = 0xFFu},
 #endif
 #if defined(RGB_ENABLED) && HMK_ENABLE_RGB_TASK
-    {.fn = rgb_task, .interval_us = HMK_RGB_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = rgb_task,
+     .interval_us = HMK_RGB_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_RGB_TASK},
 #endif
 #if HMK_ENABLE_COMMAND_TASK
-    {.fn = command_task, .interval_us = HMK_COMMAND_TASK_INTERVAL_US, .last_run_us = 0, .enabled = true},
+    {.fn = command_task,
+     .interval_us = HMK_COMMAND_TASK_INTERVAL_US,
+     .last_run_us = 0,
+     .enabled = true,
+     .timing_id = SCAN_TIMING_HISTOGRAM_COMMAND_TASK},
 #endif
 };
 
 #define TASK_COUNT (sizeof(tasks) / sizeof(tasks[0]))
 
+#if MATRIX_16K_TIMING_HISTOGRAM
+static scan_timing_histogram_t
+    micro_task_histograms[SCAN_TIMING_HISTOGRAM_COUNT -
+                          SCAN_TIMING_HISTOGRAM_USB_TASK];
+#endif
+
 static uint32_t current_task_idx = 0;
 
 void micro_scheduler_init(void) {
   uint32_t now = timer_read_us();
+#if MATRIX_16K_TIMING_HISTOGRAM
+  memset(micro_task_histograms, 0, sizeof(micro_task_histograms));
+#endif
   for (size_t i = 0; i < TASK_COUNT; i++) {
     tasks[i].last_run_us = now;
+#if MATRIX_16K_TIMING_HISTOGRAM
+    tasks[i].timing_thin_counter = 0u;
+#endif
   }
   current_task_idx = 0;
 }
@@ -131,7 +185,26 @@ void micro_scheduler_run(void) {
 
     uint32_t now = timer_read_us();
     if ((now - t->last_run_us) >= t->interval_us) {
+#if MATRIX_16K_TIMING_HISTOGRAM
+      bool measure = false;
+      uint32_t start = 0u;
+      if (t->timing_id != 0xFFu) {
+        measure = ((++t->timing_thin_counter & 15u) == 0u);
+        if (measure) {
+          start = board_cycle_count();
+        }
+      }
+#endif
       t->fn();
+#if MATRIX_16K_TIMING_HISTOGRAM
+      if (measure) {
+        const uint32_t elapsed_cycles = board_cycle_count() - start;
+        scan_timing_histogram_record(
+            &micro_task_histograms[t->timing_id -
+                                   SCAN_TIMING_HISTOGRAM_USB_TASK],
+            elapsed_cycles);
+      }
+#endif
       t->last_run_us = timer_read_us();
 
       // Check if budget is exhausted
@@ -141,4 +214,17 @@ void micro_scheduler_run(void) {
       }
     }
   }
+}
+
+const scan_timing_histogram_t *
+micro_scheduler_get_timing_histogram(uint8_t index) {
+#if MATRIX_16K_TIMING_HISTOGRAM
+  if (index >= SCAN_TIMING_HISTOGRAM_USB_TASK &&
+      index < SCAN_TIMING_HISTOGRAM_COUNT) {
+    return &micro_task_histograms[index - SCAN_TIMING_HISTOGRAM_USB_TASK];
+  }
+#else
+  (void)index;
+#endif
+  return NULL;
 }

@@ -229,6 +229,15 @@ static uint8_t matrix_last_sample_versions[NUM_KEYS];
 static uint32_t matrix_last_activity_time = 0;
 static bool matrix_bottom_out_threshold_dirty = false;
 static matrix_scan_diagnostics_t matrix_scan_diagnostics;
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+static scan_timing_window_t matrix_scan_window;
+#endif
+#if MATRIX_16K_DIAG_LOW_FREQ
+static uint32_t matrix_diag_last_refresh_generation;
+#endif
+#if MATRIX_16K_TIMING_HISTOGRAM
+static uint32_t matrix_histogram_thin_counter;
+#endif
 static uint32_t matrix_last_scan_start_cycle = 0u;
 static bool matrix_last_scan_start_cycle_valid = false;
 static uint64_t matrix_scan_interval_cycles_accum = 0u;
@@ -277,6 +286,24 @@ matrix_cycles_to_hz(uint32_t cycles) {
 #endif
 }
 
+// Display-only diagnostics refresh about every 8192 raw generations (about
+// 0.25 s at 32 kHz) instead of every main-loop pass; generation publication
+// and control are unaffected, and the Raw HID GET path still refreshes on
+// demand.
+__attribute__((unused)) static bool
+matrix_diag_refresh_due(uint32_t current_generation) {
+#if MATRIX_16K_DIAG_LOW_FREQ
+  if (current_generation - matrix_diag_last_refresh_generation >= 8192u) {
+    matrix_diag_last_refresh_generation = current_generation;
+    return true;
+  }
+  return false;
+#else
+  (void)current_generation;
+  return true;
+#endif
+}
+
 static void matrix_refresh_raw_scan_diagnostics(void) {
   const analog_scan_diagnostics_t *analog_diag = analog_get_scan_diagnostics();
 
@@ -287,6 +314,37 @@ static void matrix_refresh_raw_scan_diagnostics(void) {
       analog_scan_get_full_scan_generation();
   matrix_scan_diagnostics.matrix_processing_divider = MATRIX_PROCESSING_DIVIDER;
   matrix_scan_diagnostics.expected_matrix_scan_hz = matrix_expected_scan_hz();
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  // Before the first complete 1 s window the Hz fields are 0 (undetermined)
+  // instead of copying expected into actual.
+  (void)scan_timing_window_update(
+      &matrix_scan_window, board_cycle_count(),
+#if defined(F_CPU)
+      (uint32_t)F_CPU,
+#else
+      0u,
+#endif
+      matrix_scan_diagnostics.full_scan_generation,
+      matrix_scan_diagnostics.scan_count,
+      matrix_scan_diagnostics.overload_missed_generation_count);
+  matrix_scan_diagnostics.window_raw_hz = matrix_scan_window.raw_hz;
+  matrix_scan_diagnostics.window_matrix_hz = matrix_scan_window.matrix_hz;
+  matrix_scan_diagnostics.window_missed_rate_ppm =
+      matrix_scan_window.missed_rate_ppm;
+  matrix_scan_diagnostics.window_valid = matrix_scan_window.valid;
+  matrix_scan_diagnostics.window_missed_valid =
+      matrix_scan_window.missed_valid;
+  if (matrix_scan_window.valid) {
+    matrix_scan_diagnostics.raw_scan_hz = matrix_scan_window.raw_hz;
+    matrix_scan_diagnostics.matrix_scan_hz = matrix_scan_window.matrix_hz;
+    matrix_scan_diagnostics.expected_matrix_scan_hz =
+        matrix_expected_scan_hz();
+  } else {
+    matrix_scan_diagnostics.raw_scan_hz = 0u;
+    matrix_scan_diagnostics.matrix_scan_hz = 0u;
+    matrix_scan_diagnostics.expected_matrix_scan_hz = 0u;
+  }
+#endif
 }
 
 __attribute__((always_inline)) static inline uint32_t
@@ -430,6 +488,15 @@ static void matrix_recalibrate_internal(bool reset_bottom_out_threshold,
   memset(matrix_pending_rgb_keypresses, 0,
          sizeof(matrix_pending_rgb_keypresses));
   memset(&matrix_scan_diagnostics, 0, sizeof(matrix_scan_diagnostics));
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  scan_timing_window_reset(&matrix_scan_window);
+#endif
+#if MATRIX_16K_DIAG_LOW_FREQ
+  matrix_diag_last_refresh_generation = 0u;
+#endif
+#if MATRIX_16K_TIMING_HISTOGRAM
+  matrix_histogram_thin_counter = 0u;
+#endif
   matrix_rapid_trigger_disabled_count = 0u;
   memset(matrix_last_sample_versions, 0, sizeof(matrix_last_sample_versions));
   matrix_last_activity_time = 0;
@@ -771,6 +838,11 @@ void matrix_scan_fast(void) {
   }
 
   const uint32_t scan_cycles = board_cycle_count() - scan_cycle_start;
+#if MATRIX_16K_TIMING_HISTOGRAM
+  const bool scan_period_valid = matrix_last_scan_start_cycle_valid;
+  const uint32_t scan_period_cycles =
+      scan_period_valid ? scan_cycle_start - matrix_last_scan_start_cycle : 0u;
+#endif
   matrix_scan_diagnostics.scan_count++;
   matrix_scan_diagnostics.last_scan_cycles = scan_cycles;
   matrix_scan_diagnostics.last_scan_us = matrix_cycles_to_us(scan_cycles);
@@ -780,10 +852,12 @@ void matrix_scan_fast(void) {
   memset(matrix_scan_diagnostics.reserved_filter_mode, 0,
          sizeof(matrix_scan_diagnostics.reserved_filter_mode));
 #else
+#if !MATRIX_16K_DIAG_LOW_FREQ
   matrix_scan_diagnostics.max_sample_delta = 0u;
   matrix_scan_diagnostics.max_sample_velocity = 0u;
   memset(matrix_scan_diagnostics.reserved_filter_mode, 0,
          sizeof(matrix_scan_diagnostics.reserved_filter_mode));
+#endif
 #endif
   matrix_scan_diagnostics.idle_keys_detected = idle_keys_detected;
   matrix_scan_diagnostics.active_keys_detected = active_keys_detected;
@@ -793,16 +867,26 @@ void matrix_scan_fast(void) {
         (uint64_t)(scan_cycle_start - matrix_last_scan_start_cycle);
     if (matrix_scan_interval_count < UINT32_MAX)
       matrix_scan_interval_count++;
+#if MATRIX_16K_DIAG_LOW_FREQ
+    if ((matrix_scan_diagnostics.scan_count & 0xFFFu) == 0u &&
+        matrix_scan_interval_cycles_accum != 0u) {
+#else
     if (matrix_scan_interval_cycles_accum != 0u) {
+#endif
+#if !MATRIX_16K_WINDOW_DIAGNOSTICS
       matrix_scan_diagnostics.matrix_scan_hz =
           (uint32_t)((((uint64_t)F_CPU * (uint64_t)matrix_scan_interval_count) +
                       (matrix_scan_interval_cycles_accum / 2ull)) /
                      matrix_scan_interval_cycles_accum);
+#endif
     }
   }
   matrix_last_scan_start_cycle = scan_cycle_start;
   matrix_last_scan_start_cycle_valid = true;
 #if MATRIX_LIVE_SCAN_TIMING_DIAGNOSTICS
+#if MATRIX_16K_DIAG_LOW_FREQ
+  if (matrix_diag_refresh_due(analog_scan_get_full_scan_generation()))
+#endif
   matrix_refresh_raw_scan_diagnostics();
   const uint32_t fast_budget_us = matrix_fast_scan_budget_us();
   if (fast_budget_us != 0u &&
@@ -816,6 +900,18 @@ void matrix_scan_fast(void) {
     matrix_scan_diagnostics.max_scan_cycles = scan_cycles;
     matrix_scan_diagnostics.max_scan_us = matrix_scan_diagnostics.last_scan_us;
   }
+#if MATRIX_16K_TIMING_HISTOGRAM
+  // Thinned 1/16 so measurement does not pressure the scan period; duration
+  // excludes the record cost itself.
+  if ((++matrix_histogram_thin_counter & 15u) == 0u) {
+    scan_timing_histogram_record(
+        &matrix_scan_diagnostics.fast_duration_histogram, scan_cycles);
+    if (scan_period_valid) {
+      scan_timing_histogram_record(
+          &matrix_scan_diagnostics.fast_period_histogram, scan_period_cycles);
+    }
+  }
+#endif
 }
 
 static void matrix_scan_housekeeping_internal(bool force) {
@@ -868,6 +964,9 @@ void matrix_task(void) {
     matrix_last_seen_generation = current_generation;
     matrix_next_processing_generation =
         matrix_next_scheduled_generation_after(current_generation);
+#if MATRIX_16K_DIAG_LOW_FREQ
+    if (matrix_diag_refresh_due(current_generation))
+#endif
     matrix_refresh_raw_scan_diagnostics();
     return;
   }
@@ -878,6 +977,9 @@ void matrix_task(void) {
 
   if (current_generation < matrix_next_processing_generation) {
     matrix_scan_diagnostics.skipped_main_loop_count++;
+#if MATRIX_16K_DIAG_LOW_FREQ
+    if (matrix_diag_refresh_due(current_generation))
+#endif
     matrix_refresh_raw_scan_diagnostics();
     return;
   }
@@ -921,6 +1023,9 @@ void matrix_task(void) {
     matrix_scan_diagnostics.scheduler_budget_exhausted_count++;
   }
 
+#if MATRIX_16K_DIAG_LOW_FREQ
+  if (matrix_diag_refresh_due(current_generation))
+#endif
   matrix_refresh_raw_scan_diagnostics();
 }
 
@@ -958,7 +1063,7 @@ void matrix_refresh_scan_diagnostics(void) {
   matrix_refresh_raw_scan_diagnostics();
   matrix_scan_diagnostics.missed_generation_count =
       matrix_scan_diagnostics.overload_missed_generation_count;
-#if !MATRIX_LIVE_SCAN_TIMING_DIAGNOSTICS
+#if !MATRIX_LIVE_SCAN_TIMING_DIAGNOSTICS && !MATRIX_16K_WINDOW_DIAGNOSTICS
   matrix_scan_diagnostics.matrix_scan_hz =
       matrix_scan_diagnostics.expected_matrix_scan_hz;
 #endif
@@ -970,6 +1075,15 @@ const matrix_scan_diagnostics_t *matrix_get_scan_diagnostics(void) {
 
 void matrix_reset_scan_diagnostics(void) {
   memset(&matrix_scan_diagnostics, 0, sizeof(matrix_scan_diagnostics));
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  scan_timing_window_reset(&matrix_scan_window);
+#endif
+#if MATRIX_16K_DIAG_LOW_FREQ
+  matrix_diag_last_refresh_generation = 0u;
+#endif
+#if MATRIX_16K_TIMING_HISTOGRAM
+  matrix_histogram_thin_counter = 0u;
+#endif
   matrix_last_scan_start_cycle_valid = false;
   matrix_scan_interval_cycles_accum = 0u;
   matrix_scan_interval_count = 0u;
@@ -980,4 +1094,16 @@ void matrix_reset_scan_diagnostics(void) {
 
       matrix_next_scheduled_generation_after(matrix_last_seen_generation);
   matrix_refresh_raw_scan_diagnostics();
+}
+
+const scan_timing_histogram_t *matrix_get_timing_histogram(uint8_t index) {
+#if MATRIX_16K_TIMING_HISTOGRAM
+  if (index == SCAN_TIMING_HISTOGRAM_FAST_DURATION)
+    return &matrix_scan_diagnostics.fast_duration_histogram;
+  if (index == SCAN_TIMING_HISTOGRAM_FAST_PERIOD)
+    return &matrix_scan_diagnostics.fast_period_histogram;
+#else
+  (void)index;
+#endif
+  return NULL;
 }

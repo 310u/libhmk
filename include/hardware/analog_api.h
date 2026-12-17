@@ -16,6 +16,7 @@
 #pragma once
 
 #include "common.h"
+#include "scan_timing.h"
 
 #if defined(MOCHIKO_R22)
 #include "mochiko22.h"
@@ -157,6 +158,10 @@ typedef struct {
   uint8_t active_bus_count;
   uint8_t active_device_count;
   uint8_t reserved2;
+#if MATRIX_16K_TIMING_HISTOGRAM
+  scan_timing_histogram_t dma_isr_histogram;
+  scan_timing_histogram_t timer_isr_histogram;
+#endif
 } analog_scan_diagnostics_t;
 
 /**
@@ -211,6 +216,15 @@ uint16_t analog_read_raw(uint8_t index);
  * @return Pointer to the current diagnostics snapshot
  */
 const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void);
+
+/**
+ * @brief Get an analog timing histogram by index
+ *
+ * Index 2 returns the DMA ISR histogram and index 3 returns the timer ISR
+ * histogram. Returns NULL when histogram support is compiled out or the index
+ * is out of range.
+ */
+const scan_timing_histogram_t *analog_get_timing_histogram(uint8_t index);
 
 /**
  * @brief Reset accumulated analog scan diagnostics counters

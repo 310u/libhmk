@@ -17,6 +17,7 @@
 
 #include "common.h"
 #include "distance.h"
+#include "scan_timing.h"
 
 //--------------------------------------------------------------------+
 // Key Matrix Configuration
@@ -330,6 +331,17 @@ typedef struct {
   uint32_t last_housekeeping_us;
   uint32_t max_housekeeping_us;
   uint16_t rpt_trigger_count;
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  uint32_t window_raw_hz;
+  uint32_t window_matrix_hz;
+  uint32_t window_missed_rate_ppm;
+  bool window_valid;
+  bool window_missed_valid;
+#endif
+#if MATRIX_16K_TIMING_HISTOGRAM
+  scan_timing_histogram_t fast_duration_histogram;
+  scan_timing_histogram_t fast_period_histogram;
+#endif
 } matrix_scan_diagnostics_t;
 
 //--------------------------------------------------------------------+
@@ -463,6 +475,15 @@ const matrix_scan_diagnostics_t *matrix_get_scan_diagnostics(void);
  * @return None
  */
 void matrix_reset_scan_diagnostics(void);
+
+/**
+ * @brief Get a timing histogram by index
+ *
+ * Index 0 returns the fast scan duration histogram and index 1 returns the fast
+ * scan period histogram. Returns NULL when histogram support is compiled out or
+ * the index is out of range.
+ */
+const scan_timing_histogram_t *matrix_get_timing_histogram(uint8_t index);
 
 /**
  * @brief Get the current runtime Kalman filter configuration

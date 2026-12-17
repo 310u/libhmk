@@ -17,6 +17,7 @@
 
 #include "common.h"
 #include "eeconfig.h"
+#include "scan_timing.h"
 #include "usb_descriptors.h"
 
 //--------------------------------------------------------------------+
@@ -84,6 +85,10 @@ typedef enum {
 
   COMMAND_GET_DISTANCE_CURVE_CONFIG = 166,
   COMMAND_SET_DISTANCE_CURVE_CONFIG,
+
+#if MATRIX_16K_TIMING_HISTOGRAM
+  COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168,
+#endif
 
   COMMAND_UNKNOWN = 255,
 } command_id_t;
@@ -215,6 +220,12 @@ typedef struct __attribute__((packed)) {
   uint8_t data[COMMAND_DISTANCE_CURVE_CHUNK_SIZE];
 } command_in_distance_curve_config_set_t;
 
+#if MATRIX_16K_TIMING_HISTOGRAM
+typedef struct __attribute__((packed)) {
+  uint8_t index;
+} command_in_scan_timing_histogram_t;
+#endif
+
 // Command input buffer type
 typedef struct __attribute__((packed)) {
   uint8_t command_id;
@@ -244,6 +255,9 @@ typedef struct __attribute__((packed)) {
     command_in_trackball_config_t trackball_config;
     command_in_distance_curve_config_get_t distance_curve_config_get;
     command_in_distance_curve_config_set_t distance_curve_config_set;
+#if MATRIX_16K_TIMING_HISTOGRAM
+    command_in_scan_timing_histogram_t scan_timing_histogram;
+#endif
   };
 } command_in_buffer_t;
 
@@ -364,6 +378,19 @@ typedef struct __attribute__((packed)) {
   uint8_t data[COMMAND_DISTANCE_CURVE_CHUNK_SIZE];
 } command_out_distance_curve_config_t;
 
+#if MATRIX_16K_TIMING_HISTOGRAM
+typedef struct __attribute__((packed)) {
+  uint8_t index;
+  uint8_t reserved[3];
+  uint32_t count;
+  uint32_t median_cycles;
+  uint32_t p95_cycles;
+  uint32_t p99_cycles;
+  uint32_t max_cycles;
+  uint32_t cpu_hz;
+} command_out_scan_timing_histogram_t;
+#endif
+
 // Command output buffer type
 typedef struct __attribute__((packed)) {
   uint8_t command_id;
@@ -424,6 +451,10 @@ typedef struct __attribute__((packed)) {
     command_out_analog_channel_identity_result_t analog_channel_identity_result;
     // For `COMMAND_GET_ANALOG_RAW_BY_STEP`
     command_out_analog_raw_by_step_t analog_raw_by_step;
+#if MATRIX_16K_TIMING_HISTOGRAM
+    // For `COMMAND_GET_SCAN_TIMING_HISTOGRAM`
+    command_out_scan_timing_histogram_t scan_timing_histogram;
+#endif
   };
 } command_out_buffer_t;
 

@@ -488,12 +488,24 @@ void test_matrix_task_runs_only_when_a_new_full_scan_is_ready(void) {
   const matrix_scan_diagnostics_t *diag = matrix_get_scan_diagnostics();
   TEST_ASSERT_TRUE(matrix_snapshot_key_pressed(0));
   TEST_ASSERT_EQUAL_UINT32(1u, diag->scan_count);
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->raw_scan_hz);
+#else
   TEST_ASSERT_EQUAL_UINT32(25000u, diag->raw_scan_hz);
+#endif
   TEST_ASSERT_EQUAL_UINT32(30u, diag->last_raw_scan_us);
   TEST_ASSERT_EQUAL_UINT32(44u, diag->max_raw_scan_us);
+#if MATRIX_16K_DIAG_LOW_FREQ
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->full_scan_generation);
+#else
   TEST_ASSERT_EQUAL_UINT32(1u, diag->full_scan_generation);
+#endif
   TEST_ASSERT_EQUAL_UINT32(1u, diag->matrix_processing_divider);
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->expected_matrix_scan_hz);
+#else
   TEST_ASSERT_EQUAL_UINT32(25000u, diag->expected_matrix_scan_hz);
+#endif
   TEST_ASSERT_EQUAL_UINT32(1u, diag->skipped_main_loop_count);
   TEST_ASSERT_EQUAL_UINT32(0u, diag->coalesced_generation_count);
   TEST_ASSERT_EQUAL_UINT32(0u, diag->matrix_catchup_scan_count);
@@ -511,8 +523,16 @@ void test_matrix_task_counts_missed_generations(void) {
 
   const matrix_scan_diagnostics_t *diag = matrix_get_scan_diagnostics();
   TEST_ASSERT_EQUAL_UINT32(2u, diag->scan_count);
+#if MATRIX_16K_WINDOW_DIAGNOSTICS
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->matrix_scan_hz);
+#else
   TEST_ASSERT_EQUAL_UINT32(25000u, diag->matrix_scan_hz);
+#endif
+#if MATRIX_16K_DIAG_LOW_FREQ
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->full_scan_generation);
+#else
   TEST_ASSERT_EQUAL_UINT32(4u, diag->full_scan_generation);
+#endif
   TEST_ASSERT_EQUAL_UINT32(2u, diag->missed_generation_count);
   TEST_ASSERT_EQUAL_UINT32(0u, diag->intentional_skip_count);
   TEST_ASSERT_EQUAL_UINT32(2u, diag->coalesced_generation_count);
@@ -520,6 +540,84 @@ void test_matrix_task_counts_missed_generations(void) {
   TEST_ASSERT_EQUAL_UINT32(0u, diag->scheduler_budget_exhausted_count);
   TEST_ASSERT_EQUAL_UINT32(0u, diag->matrix_catchup_scan_count);
 }
+
+#if MATRIX_16K_WINDOW_DIAGNOSTICS && MATRIX_16K_TIMING_HISTOGRAM && \
+    MATRIX_16K_DIAG_LOW_FREQ
+void test_matrix_16k_window_and_histograms(void) {
+  mock_cycle_step = 0u;
+  mock_cycle = 0u;
+  mock_full_scan_generation = 0u;
+
+  matrix_reset_scan_diagnostics();
+  const matrix_scan_diagnostics_t *diag = matrix_get_scan_diagnostics();
+
+  TEST_ASSERT_FALSE(diag->window_valid);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->raw_scan_hz);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->matrix_scan_hz);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->expected_matrix_scan_hz);
+
+  mock_full_scan_generation = 1u;
+  matrix_task();
+  mock_full_scan_generation = 4u;
+  matrix_task();
+  matrix_task();
+
+  TEST_ASSERT_EQUAL_UINT32(2u, diag->scan_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, diag->overload_missed_generation_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->full_scan_generation);
+
+  matrix_refresh_scan_diagnostics();
+
+  TEST_ASSERT_EQUAL_UINT32(4u, diag->full_scan_generation);
+  TEST_ASSERT_FALSE(diag->window_valid);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->raw_scan_hz);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->matrix_scan_hz);
+  TEST_ASSERT_EQUAL_UINT32(0u, diag->expected_matrix_scan_hz);
+
+  mock_full_scan_generation = 32004u;
+  mock_cycle = 216000000u;
+  matrix_refresh_scan_diagnostics();
+
+  TEST_ASSERT_TRUE(diag->window_valid);
+  TEST_ASSERT_EQUAL_UINT32(32004u, diag->window_raw_hz);
+  TEST_ASSERT_EQUAL_UINT32(2u, diag->window_matrix_hz);
+  TEST_ASSERT_EQUAL_UINT32(32004u, diag->raw_scan_hz);
+  TEST_ASSERT_EQUAL_UINT32(2u, diag->matrix_scan_hz);
+#if MATRIX_PROCESSING_DIVIDER == 1
+  TEST_ASSERT_EQUAL_UINT32(32004u, diag->expected_matrix_scan_hz);
+#elif MATRIX_PROCESSING_DIVIDER == 2
+  TEST_ASSERT_EQUAL_UINT32(16002u, diag->expected_matrix_scan_hz);
+#else
+  TEST_ASSERT_EQUAL_UINT32(
+      (32004u + (MATRIX_PROCESSING_DIVIDER / 2u)) /
+          MATRIX_PROCESSING_DIVIDER,
+      diag->expected_matrix_scan_hz);
+#endif
+  TEST_ASSERT_TRUE(diag->window_missed_valid);
+  TEST_ASSERT_EQUAL_UINT32(500000u, diag->window_missed_rate_ppm);
+
+  mock_cycle_step = 4320u;
+  matrix_reset_scan_diagnostics();
+  for (uint32_t i = 0; i < 16u; i++) {
+    matrix_scan_fast();
+  }
+
+  const scan_timing_histogram_t *duration_histogram =
+      matrix_get_timing_histogram(SCAN_TIMING_HISTOGRAM_FAST_DURATION);
+  TEST_ASSERT_NOT_NULL(duration_histogram);
+  TEST_ASSERT_EQUAL_UINT32(1u, duration_histogram->count);
+  TEST_ASSERT_GREATER_THAN_UINT32(0u, duration_histogram->max_cycles);
+  TEST_ASSERT_TRUE(scan_timing_histogram_percentile(duration_histogram, 500u) <=
+                   duration_histogram->max_cycles);
+
+  const scan_timing_histogram_t *period_histogram =
+      matrix_get_timing_histogram(SCAN_TIMING_HISTOGRAM_FAST_PERIOD);
+  TEST_ASSERT_NOT_NULL(period_histogram);
+  TEST_ASSERT_EQUAL_UINT32(1u, period_histogram->count);
+  TEST_ASSERT_TRUE(
+      matrix_get_timing_histogram(SCAN_TIMING_HISTOGRAM_DMA_ISR) == NULL);
+}
+#endif
 
 void test_matrix_set_kalman_config_rejects_null(void) {
   TEST_ASSERT_FALSE(matrix_set_kalman_config(NULL));
@@ -896,6 +994,10 @@ int main(void) {
   RUN_TEST(test_rt_initial_actuation_includes_exact_actuation_point);
   RUN_TEST(test_matrix_task_runs_only_when_a_new_full_scan_is_ready);
   RUN_TEST(test_matrix_task_counts_missed_generations);
+#if MATRIX_16K_WINDOW_DIAGNOSTICS && MATRIX_16K_TIMING_HISTOGRAM && \
+    MATRIX_16K_DIAG_LOW_FREQ
+  RUN_TEST(test_matrix_16k_window_and_histograms);
+#endif
   RUN_TEST(test_matrix_set_kalman_config_rejects_null);
   RUN_TEST(test_matrix_set_kalman_config_rejects_out_of_range_gains);
   RUN_TEST(test_matrix_set_kalman_config_rejects_negative_thresholds);

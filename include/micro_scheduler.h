@@ -18,6 +18,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "scan_timing.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -81,6 +83,16 @@ void micro_scheduler_init(void);
  * Should be called once per main loop iteration after matrix_task().
  */
 void micro_scheduler_run(void);
+
+/**
+ * @brief Get a micro scheduler timing histogram by index
+ *
+ * Indices 4 USB, 5 layout, 6 xinput, 7 joystick, 8 RGB, and 9 command are
+ * measured. Returns NULL when histogram support is compiled out or the index
+ * is out of range.
+ */
+const scan_timing_histogram_t *
+micro_scheduler_get_timing_histogram(uint8_t index);
 
 #ifdef __cplusplus
 }

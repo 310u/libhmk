@@ -14,6 +14,7 @@ Example:
 """
 
 import argparse
+import csv
 import struct
 import sys
 import time
@@ -29,6 +30,42 @@ COMMAND_GET_ANALOG_SCAN_DIAGNOSTICS = 151
 COMMAND_RESET_ANALOG_SCAN_DIAGNOSTICS = 152
 COMMAND_GET_DIAGNOSTIC_MODE = 162
 COMMAND_SET_DIAGNOSTIC_MODE = 163
+COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168
+COMMAND_UNKNOWN = 255
+
+HISTOGRAM_NAMES = (
+    "fast_duration",
+    "fast_period",
+    "dma_isr",
+    "timer_isr",
+    "usb_task",
+    "layout_task",
+    "xinput_task",
+    "joystick_task",
+    "rgb_task",
+    "command_task",
+)
+
+CSV_COLUMNS = (
+    "sample_index",
+    "timestamp_mid_s",
+    "round_trip_ms",
+    "generation",
+    "matrix_scan_count",
+    "overload_missed",
+    "divider",
+    "window_dt_s",
+    "window_dG",
+    "window_dM",
+    "window_dL",
+    "raw_hz",
+    "actual_hz",
+    "expected_hz",
+    "effective_divider",
+    "missed_rate",
+    "valid",
+    "invalid_reason",
+)
 
 
 def find_raw_hid_device(vid: int | None, pid: int | None):
@@ -158,6 +195,260 @@ def parse_analog_diagnostics(response: bytes):
     }
 
 
+def parse_histogram_response(response: bytes):
+    if response[0] == COMMAND_UNKNOWN:
+        return None
+    if response[0] != COMMAND_GET_SCAN_TIMING_HISTOGRAM:
+        raise RuntimeError(f"Unexpected response command id: {response[0]}")
+
+    payload = response[1:]
+    fmt = "<B3x6I"
+    fields = struct.unpack(fmt, payload[: struct.calcsize(fmt)])
+    return {
+        "index": fields[0],
+        "count": fields[1],
+        "median_cycles": fields[2],
+        "p95_cycles": fields[3],
+        "p99_cycles": fields[4],
+        "max_cycles": fields[5],
+        "cpu_hz": fields[6],
+    }
+
+
+def query_histograms(device):
+    histograms = []
+    for index in range(len(HISTOGRAM_NAMES)):
+        send_command(device, COMMAND_GET_SCAN_TIMING_HISTOGRAM, bytes([index]))
+        data = device.read(RAW_HID_EP_SIZE, 1000)
+        if not data:
+            raise RuntimeError("No response from device (timeout)")
+        if len(data) < RAW_HID_EP_SIZE:
+            raise RuntimeError(f"Short response: {len(data)} bytes")
+        response = bytes(data)
+        if response[0] == COMMAND_UNKNOWN:
+            return None
+        if response[0] != COMMAND_GET_SCAN_TIMING_HISTOGRAM:
+            raise RuntimeError(
+                f"Unexpected response command id: {response[0]} "
+                f"(expected {COMMAND_GET_SCAN_TIMING_HISTOGRAM})"
+            )
+        histograms.append(parse_histogram_response(response))
+    return histograms
+
+
+def uint32_delta(cur: int, prev: int) -> int:
+    return (cur - prev) & 0xFFFFFFFF
+
+
+def make_sample(diag: dict, send_time: float, receive_time: float) -> dict:
+    return {
+        "timestamp_mid": (send_time + receive_time) / 2.0,
+        "round_trip_s": receive_time - send_time,
+        "generation": diag["full_scan_generation"],
+        "matrix_scan_count": diag["scan_count"],
+        "overload_missed": diag["overload_missed_generation_count"],
+        "divider": diag["matrix_processing_divider"],
+        "coalesced": diag["coalesced_generation_count"],
+        "budget_exhausted": diag["scheduler_budget_exhausted_count"],
+    }
+
+
+def compute_windows(samples: list[dict], max_gap: float | None) -> list[dict]:
+    windows = []
+    for previous, current in zip(samples, samples[1:]):
+        dt = current["timestamp_mid"] - previous["timestamp_mid"]
+        dG = uint32_delta(current["generation"], previous["generation"])
+        dM = uint32_delta(
+            current["matrix_scan_count"], previous["matrix_scan_count"]
+        )
+        dL = uint32_delta(current["overload_missed"], previous["overload_missed"])
+        divider = current["divider"]
+
+        raw_hz = dG / dt if dt > 0 else None
+        actual_hz = dM / dt if dt > 0 else None
+        expected_hz = (
+            dG / (divider * dt) if dt > 0 and divider > 0 else None
+        )
+        effective_divider = dG / dM if dM > 0 else None
+        missed_rate = dL / (dM + dL) if dM + dL > 0 else None
+
+        invalid_reason = None
+        if dt <= 0:
+            invalid_reason = "non_positive_dt"
+        elif max_gap is not None and dt > max_gap:
+            invalid_reason = "long_gap"
+        elif divider != previous["divider"]:
+            invalid_reason = "divider_changed"
+        elif dG > 200000 * dt + 100000 or dM > 200000 * dt + 100000:
+            invalid_reason = "counter_reset"
+
+        windows.append(
+            {
+                "dt": dt,
+                "dG": dG,
+                "dM": dM,
+                "dL": dL,
+                "raw_hz": raw_hz,
+                "actual_hz": actual_hz,
+                "expected_hz": expected_hz,
+                "effective_divider": effective_divider,
+                "missed_rate": missed_rate,
+                "valid": invalid_reason is None,
+                "invalid_reason": invalid_reason,
+            }
+        )
+    return windows
+
+
+def summarize(samples: list[dict], windows: list[dict]) -> dict:
+    valid_windows = [window for window in windows if window["valid"]]
+    total_dt = sum((window["dt"] for window in valid_windows), 0.0)
+    total_dG = sum(window["dG"] for window in valid_windows)
+    total_dM = sum(window["dM"] for window in valid_windows)
+    total_dL = sum(window["dL"] for window in valid_windows)
+
+    raw_hz = total_dG / total_dt if total_dt > 0 else None
+    actual_hz = total_dM / total_dt if total_dt > 0 else None
+    last_divider = samples[-1]["divider"] if samples else None
+    expected_hz = (
+        total_dG / (last_divider * total_dt)
+        if total_dt > 0 and last_divider is not None and last_divider > 0
+        else None
+    )
+    effective_divider = total_dG / total_dM if total_dM > 0 else None
+    missed_rate = (
+        total_dL / (total_dM + total_dL) if total_dM + total_dL > 0 else None
+    )
+
+    actual_values = [
+        window["actual_hz"]
+        for window in valid_windows
+        if window["actual_hz"] is not None
+    ]
+    min_actual_hz = min(actual_values) if actual_values else None
+    frac_windows_ge_15840 = (
+        sum(value >= 15840 for value in actual_values) / len(actual_values)
+        if actual_values
+        else None
+    )
+
+    return {
+        "valid_windows": len(valid_windows),
+        "total_dt": total_dt,
+        "total_dG": total_dG,
+        "total_dM": total_dM,
+        "total_dL": total_dL,
+        "raw_hz": raw_hz,
+        "actual_hz": actual_hz,
+        "expected_hz": expected_hz,
+        "effective_divider": effective_divider,
+        "missed_rate": missed_rate,
+        "min_actual_hz": min_actual_hz,
+        "frac_windows_ge_15840": frac_windows_ge_15840,
+        "mean_raw_ge_32000": raw_hz is not None and raw_hz >= 32000,
+        "mean_actual_ge_16000": actual_hz is not None and actual_hz >= 16000,
+    }
+
+
+def collect_matrix_samples(device, duration: float, interval: float) -> list[dict]:
+    samples = []
+    first_timestamp = None
+    while True:
+        send_time = time.monotonic()
+        response = send_command_and_read_response(
+            device, COMMAND_GET_MATRIX_SCAN_DIAGNOSTICS
+        )
+        receive_time = time.monotonic()
+        diag = parse_matrix_diagnostics(response)
+        sample = make_sample(diag, send_time, receive_time)
+        samples.append(sample)
+
+        if first_timestamp is None:
+            first_timestamp = sample["timestamp_mid"]
+        if sample["timestamp_mid"] >= first_timestamp + duration:
+            break
+
+        delay = interval - (time.monotonic() - send_time)
+        if delay > 0:
+            time.sleep(delay)
+    return samples
+
+
+def _csv_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return value
+
+
+def write_csv(path: str, samples: list[dict], windows: list[dict]):
+    with open(path, "w", encoding="utf-8", newline="") as csv_file:
+        writer = csv.writer(csv_file)
+        writer.writerow(CSV_COLUMNS)
+        if not samples:
+            return
+
+        first_timestamp = samples[0]["timestamp_mid"]
+        for index, sample in enumerate(samples):
+            row = [
+                index,
+                sample["timestamp_mid"] - first_timestamp,
+                sample["round_trip_s"] * 1000.0,
+                sample["generation"],
+                sample["matrix_scan_count"],
+                sample["overload_missed"],
+                sample["divider"],
+            ]
+            if index == 0:
+                row.extend([""] * 11)
+            else:
+                window = windows[index - 1]
+                row.extend(
+                    [
+                        window["dt"],
+                        window["dG"],
+                        window["dM"],
+                        window["dL"],
+                        window["raw_hz"],
+                        window["actual_hz"],
+                        window["expected_hz"],
+                        window["effective_divider"],
+                        window["missed_rate"],
+                        window["valid"],
+                        window["invalid_reason"],
+                    ]
+                )
+            writer.writerow([_csv_cell(value) for value in row])
+
+
+def print_scan_summary(summary: dict):
+    print("=== Scan Rate Summary ===")
+    print(f"  valid_windows           : {summary['valid_windows']}")
+    print(f"  total_dt                : {summary['total_dt']}")
+    print(f"  total_dG                : {summary['total_dG']}")
+    print(f"  total_dM                : {summary['total_dM']}")
+    print(f"  total_dL                : {summary['total_dL']}")
+    print(f"  raw_hz                  : {summary['raw_hz']}")
+    print(f"  actual_hz               : {summary['actual_hz']}")
+    print(f"  expected_hz             : {summary['expected_hz']}")
+    print(f"  effective_divider       : {summary['effective_divider']}")
+    print(f"  missed_rate             : {summary['missed_rate']}")
+    print(f"  min_actual_hz           : {summary['min_actual_hz']}")
+    print(
+        "  frac_windows_ge_15840   : "
+        f"{summary['frac_windows_ge_15840']}"
+    )
+    print(
+        "  mean_raw_ge_32000       : "
+        f"{1 if summary['mean_raw_ge_32000'] else 0}"
+    )
+    print(
+        "  mean_actual_ge_16000    : "
+        f"{1 if summary['mean_actual_ge_16000'] else 0}"
+    )
+
+
 def print_matrix_diagnostics(diag: dict):
     divider = diag["matrix_processing_divider"]
     raw_hz = diag["raw_scan_hz"]
@@ -205,6 +496,45 @@ def print_analog_diagnostics(diag: dict):
     print(f"  missed_scan_count     : {diag['missed_scan_count']}")
 
 
+def print_histograms(histograms):
+    if histograms is None:
+        print(
+            "Scan timing histograms unavailable "
+            "(firmware was not built with MATRIX_16K_TIMING_HISTOGRAM)."
+        )
+        return
+
+    print("=== Scan Timing Histograms ===")
+    print(
+        "  index name           count  median_cycles  p95_cycles  p99_cycles  "
+        "max_cycles  median_us  p95_us  p99_us  max_us"
+    )
+    for histogram in histograms:
+        index = histogram["index"]
+        name = (
+            HISTOGRAM_NAMES[index]
+            if 0 <= index < len(HISTOGRAM_NAMES)
+            else "unknown"
+        )
+        cpu_hz = histogram["cpu_hz"]
+        if cpu_hz > 0:
+            median_us = f"{histogram['median_cycles'] * 1000000.0 / cpu_hz:.2f}"
+            p95_us = f"{histogram['p95_cycles'] * 1000000.0 / cpu_hz:.2f}"
+            p99_us = f"{histogram['p99_cycles'] * 1000000.0 / cpu_hz:.2f}"
+            max_us = f"{histogram['max_cycles'] * 1000000.0 / cpu_hz:.2f}"
+        else:
+            median_us = ""
+            p95_us = ""
+            p99_us = ""
+            max_us = ""
+        print(
+            f"  {index:5d} {name:<13} {histogram['count']:>6d} "
+            f"{histogram['median_cycles']:>13d} {histogram['p95_cycles']:>11d} "
+            f"{histogram['p99_cycles']:>11d} {histogram['max_cycles']:>10d} "
+            f"{median_us:>9} {p95_us:>7} {p99_us:>7} {max_us:>6}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Query libhmk keyboard scan-rate diagnostics via Raw HID"
@@ -236,7 +566,45 @@ def main():
         choices=("status", "on", "off"),
         help="Read, start, or stop integrated diagnostic mode and exit",
     )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help="Poll duration in seconds (default: 0, single-shot diagnostics)",
+    )
+    parser.add_argument(
+        "--histograms",
+        action="store_true",
+        help="query scan timing histograms after diagnostics; "
+        "requires matrix_16k firmware",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.0,
+        help="Polling interval in seconds (default: 1.0)",
+    )
+    parser.add_argument(
+        "--csv",
+        metavar="PATH",
+        help="Write per-sample and per-window diagnostics to CSV",
+    )
+    parser.add_argument(
+        "--max-gap",
+        type=float,
+        default=None,
+        help="Maximum valid window gap in seconds (default: max(3*interval, 5))",
+    )
     args = parser.parse_args()
+
+    if not args.duration >= 0:
+        parser.error("--duration must be >= 0")
+    if not args.interval > 0:
+        parser.error("--interval must be > 0")
+    if args.max_gap is None:
+        args.max_gap = max(3.0 * args.interval, 5.0)
+    elif not args.max_gap > 0:
+        parser.error("--max-gap must be > 0")
 
     try:
         import hid
@@ -283,10 +651,25 @@ def main():
         print("Diagnostics counters reset.\n")
         time.sleep(0.2)
 
+    if args.duration > 0:
+        samples = collect_matrix_samples(device, args.duration, args.interval)
+        windows = compute_windows(samples, args.max_gap)
+        if args.csv:
+            write_csv(args.csv, samples, windows)
+        print_scan_summary(summarize(samples, windows))
+        if args.histograms:
+            print_histograms(query_histograms(device))
+        return
+
+    send_time = time.monotonic()
     matrix_response = send_command_and_read_response(
         device, COMMAND_GET_MATRIX_SCAN_DIAGNOSTICS
     )
+    receive_time = time.monotonic()
     matrix_diag = parse_matrix_diagnostics(matrix_response)
+    if args.csv:
+        matrix_sample = make_sample(matrix_diag, send_time, receive_time)
+        write_csv(args.csv, [matrix_sample], [])
     print_matrix_diagnostics(matrix_diag)
 
     print()
@@ -296,6 +679,8 @@ def main():
     )
     analog_diag = parse_analog_diagnostics(analog_response)
     print_analog_diagnostics(analog_diag)
+    if args.histograms:
+        print_histograms(query_histograms(device))
 
 
 if __name__ == "__main__":

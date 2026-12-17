@@ -73,6 +73,56 @@ _Static_assert(M_ARRAY_SIZE(mux_select_pins) == ADC_NUM_MUX_SELECT_PINS,
                "Invalid number of multiplexer select pins");
 #endif
 
+#if ANALOG_MUX_GPIO_SCR && ADC_NUM_MUX_INPUTS > 0
+static gpio_type *analog_mux_scr_port;
+static uint32_t analog_mux_scr_masks[1u << ADC_NUM_MUX_SELECT_PINS];
+static bool analog_mux_scr_ready;
+#endif
+
+#if ADC_NUM_MUX_INPUTS > 0
+__attribute__((always_inline)) static inline void
+analog_mux_select_channel(uint8_t channel) {
+#if ANALOG_MUX_GPIO_SCR
+  if (analog_mux_scr_ready) {
+    // AT32 GPIO SCR lower 16 bits set, upper 16 bits clear, so one write
+    // updates only the listed select pins; never read-modify-write the whole
+    // output port.
+    analog_mux_scr_port->scr =
+        analog_mux_scr_masks[channel & ((1u << ADC_NUM_MUX_SELECT_PINS) - 1u)];
+    return;
+  }
+#endif
+  for (uint32_t i = 0; i < ADC_NUM_MUX_SELECT_PINS; i++) {
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i],
+                    (confirm_state)((channel >> i) & 1));
+  }
+}
+
+#if ANALOG_MUX_GPIO_SCR
+static void analog_mux_scr_init(void) {
+  analog_mux_scr_ready = false;
+  if (ADC_NUM_MUX_SELECT_PINS == 0) {
+    return;
+  }
+
+  gpio_type *port = mux_select_ports[0];
+  for (uint32_t i = 1; i < ADC_NUM_MUX_SELECT_PINS; i++) {
+    if (mux_select_ports[i] != port) {
+      return;
+    }
+  }
+
+  const uint32_t channel_count = 1u << ADC_NUM_MUX_SELECT_PINS;
+  for (uint32_t channel = 0; channel < channel_count; channel++) {
+    analog_mux_scr_masks[channel] = scan_timing_mux_scr_mask(
+        mux_select_pins, (uint32_t)ADC_NUM_MUX_SELECT_PINS, channel);
+  }
+  analog_mux_scr_port = port;
+  analog_mux_scr_ready = true;
+}
+#endif
+#endif
+
 #if ADC_NUM_RAW_INPUTS > 0
 // ADC channels connected to each raw input
 static const uint8_t raw_input_channels[] = ADC_RAW_INPUT_CHANNELS;
@@ -215,6 +265,10 @@ __attribute__((aligned(8))) static volatile uint16_t
     adc_buffer[ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS];
 static analog_scan_diagnostics_t analog_scan_diagnostics;
 static volatile uint16_t analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
+#if MATRIX_16K_TIMING_HISTOGRAM
+static uint32_t analog_dma_isr_thin_counter;
+static uint32_t analog_timer_isr_thin_counter;
+#endif
 
 #if ADC_NUM_MUX_INPUTS > 0
 static volatile bool analog_mux_delay_reconfigure_pending = false;
@@ -454,6 +508,10 @@ static void analog_init_common(void) {
 #endif
   analog_scan_reset();
   memset(&analog_scan_diagnostics, 0, sizeof(analog_scan_diagnostics));
+#if MATRIX_16K_TIMING_HISTOGRAM
+  analog_dma_isr_thin_counter = 0u;
+  analog_timer_isr_thin_counter = 0u;
+#endif
   analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
   analog_update_mux_scan_delay_in_diagnostics();
 #if ADC_NUM_MUX_INPUTS > 0
@@ -501,6 +559,9 @@ static void analog_init_common(void) {
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], TRUE);
 #endif
   }
+#if ANALOG_MUX_GPIO_SCR
+  analog_mux_scr_init();
+#endif
 #if defined(MOCHIKO_R22)
   analog_m22_init_progress |= ANALOG_M22_INIT_MUX_GPIO;
 #endif
@@ -718,8 +779,26 @@ const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void) {
   return &analog_scan_diagnostics;
 }
 
+const scan_timing_histogram_t *analog_get_timing_histogram(uint8_t index) {
+#if MATRIX_16K_TIMING_HISTOGRAM
+  if (index == SCAN_TIMING_HISTOGRAM_DMA_ISR) {
+    return &analog_scan_diagnostics.dma_isr_histogram;
+  }
+  if (index == SCAN_TIMING_HISTOGRAM_TIMER_ISR) {
+    return &analog_scan_diagnostics.timer_isr_histogram;
+  }
+#else
+  (void)index;
+#endif
+  return NULL;
+}
+
 void analog_reset_scan_diagnostics(void) {
   memset(&analog_scan_diagnostics, 0, sizeof(analog_scan_diagnostics));
+#if MATRIX_16K_TIMING_HISTOGRAM
+  analog_dma_isr_thin_counter = 0u;
+  analog_timer_isr_thin_counter = 0u;
+#endif
   analog_update_mux_scan_delay_in_diagnostics();
 #if ADC_NUM_MUX_INPUTS > 0
   analog_reset_mux_full_scan_timing();
@@ -773,12 +852,50 @@ void DMA1_Channel1_IRQHandler(void) {
     // Clear the DMA transfer complete flag
     dma_flag_clear(DMA1_FDT1_FLAG);
 
+#if MATRIX_16K_TIMING_HISTOGRAM
+    const bool measure = ((++analog_dma_isr_thin_counter & 63u) == 0u);
+    const uint32_t start = measure ? board_cycle_count() : 0u;
+#endif
+
     uint8_t mux_channel = 0;
 #if ADC_NUM_MUX_INPUTS > 0
     mux_channel = current_mux_channel;
 #endif
-    analog_scan_store_samples(adc_buffer, mux_channel);
+#if ADC_NUM_MUX_INPUTS > 0 && ANALOG_MUX_OVERLAP_STORE
+    // Local copy ownership and worst-case deadline: the local copy cannot be
+    // overwritten by circular DMA; the ADC cannot restart until the TMR6 ISR
+    // runs; TMR6 and DMA ISRs share the same preempt priority so the timer ISR
+    // cannot preempt this DMA ISR; if storage exceeds the settling delay the
+    // timer IRQ simply stays pending with ADC/DMA idle and GPIO already
+    // matching current_mux_channel, so the worst case is delay, not sample
+    // skew or double publication; generation is published only after storage.
+    const uint8_t completed_channel = mux_channel;
+    uint16_t samples_copy[ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS];
+    for (uint32_t i = 0;
+         i < (uint32_t)(ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS); i++) {
+      samples_copy[i] = adc_buffer[i];
+    }
 
+    current_mux_channel =
+        (current_mux_channel + 1) & ((1 << ADC_NUM_MUX_SELECT_PINS) - 1);
+    const bool full_scan_wrapped = (current_mux_channel == 0u);
+    uint32_t completion_cycle = 0u;
+    if (full_scan_wrapped) {
+      completion_cycle = board_cycle_count();
+    }
+
+    analog_mux_select_channel(current_mux_channel);
+    analog_apply_pending_mux_delay();
+    tmr_counter_enable(TMR6, TRUE);
+
+    analog_scan_store_samples(samples_copy, completed_channel);
+    adc_initialized |= (current_mux_channel == 0);
+    if (full_scan_wrapped) {
+      analog_record_full_scan_cycle(completion_cycle);
+      analog_scan_record_full_scan_generation();
+    }
+#else
+    analog_scan_store_samples(adc_buffer, mux_channel);
 #if ADC_NUM_MUX_INPUTS > 0
     current_mux_channel =
         (current_mux_channel + 1) & ((1 << ADC_NUM_MUX_SELECT_PINS) - 1);
@@ -791,9 +908,7 @@ void DMA1_Channel1_IRQHandler(void) {
     }
 
     // Set the multiplexer select pins
-    for (uint32_t i = 0; i < ADC_NUM_MUX_SELECT_PINS; i++)
-      gpio_bits_write(mux_select_ports[i], mux_select_pins[i],
-                      (confirm_state)((current_mux_channel >> i) & 1));
+    analog_mux_select_channel(current_mux_channel);
 
     // Delay to allow the multiplexer outputs to settle
     analog_apply_pending_mux_delay();
@@ -805,6 +920,14 @@ void DMA1_Channel1_IRQHandler(void) {
     // Immediately start the next conversion
     adc_ordinary_software_trigger_enable(ADC1, TRUE);
 #endif
+#endif
+
+#if MATRIX_16K_TIMING_HISTOGRAM
+    if (measure) {
+      scan_timing_histogram_record(&analog_scan_diagnostics.dma_isr_histogram,
+                                   board_cycle_count() - start);
+    }
+#endif
   }
 }
 
@@ -813,10 +936,20 @@ void TMR6_GLOBAL_IRQHandler(void) {
   if (tmr_interrupt_flag_get(TMR6, TMR_OVF_INT) == SET) {
     // Clear the timer overflow flag
     tmr_flag_clear(TMR6, TMR_OVF_INT);
+#if MATRIX_16K_TIMING_HISTOGRAM
+    const bool measure = ((++analog_timer_isr_thin_counter & 63u) == 0u);
+    const uint32_t start = measure ? board_cycle_count() : 0u;
+#endif
     // Disable the timer to stop the delay
     tmr_counter_enable(TMR6, FALSE);
     // Start the next conversion
     adc_ordinary_software_trigger_enable(ADC1, TRUE);
+#if MATRIX_16K_TIMING_HISTOGRAM
+    if (measure) {
+      scan_timing_histogram_record(&analog_scan_diagnostics.timer_isr_histogram,
+                                   board_cycle_count() - start);
+    }
+#endif
   }
 }
 #endif
