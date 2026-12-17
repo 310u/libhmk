@@ -19,6 +19,7 @@
 #include "hardware/hardware.h"
 #include "metadata.h"
 #include "tusb.h"
+#include "usb_runtime.h"
 #include "xinput.h"
 
 // Device descriptor
@@ -408,20 +409,8 @@ static void generate_desc_configuration(uint8_t *dst, bool high_speed) {
     total_length -= XINPUT_DESC_LEN;
   }
 
-  uint8_t polling_interval = 1;
-#if defined(MOCHIKO_R22)
-  if (high_speed && !eeconfig->options.high_polling_rate_enabled) {
-    polling_interval = 4;
-  }
-#else
-  (void)high_speed;
-#if defined(BOARD_USB_HS)
-  if (!eeconfig->options.high_polling_rate_enabled)
-    // If high polling rate is not enabled, use 1kHz polling rate = 8 frames for
-    // USB HS instead.
-    polling_interval = 8;
-#endif
-#endif
+  const uint8_t polling_interval = usb_polling_interval(
+      high_speed, eeconfig->options.high_polling_rate_enabled);
 
   const uint8_t src[] = {
       // Configuration descriptor header. Request maximum 500mA for the device

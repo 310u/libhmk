@@ -17,6 +17,11 @@
 
 #include "common.h"
 
+// HS uses 2^(bInterval - 1) microframes. FS uses milliseconds.
+static inline uint8_t usb_polling_interval(bool high_speed, bool high_rate) {
+  return high_speed && !high_rate ? 4u : 1u;
+}
+
 //--------------------------------------------------------------------+
 // USB Runtime Recovery API
 //--------------------------------------------------------------------+

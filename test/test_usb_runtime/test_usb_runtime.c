@@ -160,8 +160,16 @@ void test_usb_runtime_reports_suspend_state_from_tinyusb_flag(void) {
   TEST_ASSERT_FALSE(usb_runtime_is_suspended());
 }
 
+void test_usb_polling_interval_by_descriptor_speed(void) {
+  TEST_ASSERT_EQUAL_UINT8(4, usb_polling_interval(true, false));
+  TEST_ASSERT_EQUAL_UINT8(1, usb_polling_interval(true, true));
+  TEST_ASSERT_EQUAL_UINT8(1, usb_polling_interval(false, false));
+  TEST_ASSERT_EQUAL_UINT8(1, usb_polling_interval(false, true));
+}
+
 int main(void) {
   UNITY_BEGIN();
+  RUN_TEST(test_usb_polling_interval_by_descriptor_speed);
   RUN_TEST(test_usb_runtime_mount_resyncs_state);
   RUN_TEST(test_usb_runtime_short_suspend_does_not_reconnect);
   RUN_TEST(test_usb_runtime_long_suspend_reconnects_after_delay);
