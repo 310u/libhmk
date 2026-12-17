@@ -215,8 +215,79 @@ void test_event_pipeline_flushes_unmatched_combo_as_normal_input(void) {
   TEST_ASSERT_EQUAL_UINT8(KC_A, hid_removed[0]);
 }
 
+static macro_event_t *prepare_ctrl_macro(void) {
+  advanced_key_t *ak = &mock_eeconfig.profiles[0].advanced_keys[0];
+  ak->type = AK_TYPE_MACRO;
+  ak->key = 0;
+  macro_event_t *events = mock_eeconfig.profiles[0].macros[0].events;
+  events[0] = (macro_event_t){.action = MACRO_ACTION_PRESS, .keycode = KC_LCTL};
+  mock_eeconfig.profiles[0].keymap[0][1] = KC_A;
+  mock_eeconfig.profiles[0].keymap[0][2] = KC_LCTL;
+  prepare_pipeline();
+  return events;
+}
+
+void test_macro_abort_releases_tap_and_modifier(void) {
+  macro_event_t *events = prepare_ctrl_macro();
+  events[1] = (macro_event_t){.action = MACRO_ACTION_TAP, .keycode = KC_C};
+  set_key_state(0, true, 1, 200);
+  run_layout_at(1);
+  run_layout_at(31);
+  set_key_state(1, true, 32, 200);
+  run_layout_at(32);
+  TEST_ASSERT_EQUAL_UINT8(2, hid_remove_count);
+  TEST_ASSERT_EQUAL_UINT8(KC_C, hid_removed[0]);
+  TEST_ASSERT_EQUAL_UINT8(KC_LCTL, hid_removed[1]);
+}
+
+void test_macro_end_releases_held_ctrl(void) {
+  prepare_ctrl_macro();
+  set_key_state(0, true, 1, 200);
+  run_layout_at(1);
+  run_layout_at(31);
+  TEST_ASSERT_EQUAL_UINT8(1, hid_remove_count);
+  TEST_ASSERT_EQUAL_UINT8(KC_LCTL, hid_removed[0]);
+}
+
+void test_macro_limit_releases_held_ctrl(void) {
+  macro_event_t *events = prepare_ctrl_macro();
+  for (uint8_t i = 1; i < MAX_MACRO_EVENTS; i++)
+    events[i].action = MACRO_ACTION_DELAY;
+  set_key_state(0, true, 1, 200);
+  run_layout_at(1);
+  for (uint32_t i = 0; i < MAX_MACRO_EVENTS; i++)
+    run_layout_at(31 + i);
+  TEST_ASSERT_EQUAL_UINT8(1, hid_remove_count);
+  TEST_ASSERT_EQUAL_UINT8(KC_LCTL, hid_removed[0]);
+}
+
+static void check_shared_ctrl(bool release_physical_first) {
+  prepare_ctrl_macro();
+  set_key_state(2, true, 1, 200);
+  run_layout_at(1);
+  set_key_state(0, true, 2, 200);
+  run_layout_at(2);
+  if (release_physical_first)
+    set_key_state(2, false, 3, 0);
+  run_layout_at(release_physical_first ? 3 : 32);
+  TEST_ASSERT_EQUAL_UINT8(0, hid_remove_count);
+  set_key_state(2, false, 33, 0);
+  run_layout_at(33);
+  TEST_ASSERT_EQUAL_UINT8(1, hid_remove_count);
+  TEST_ASSERT_EQUAL_UINT8(KC_LCTL, hid_removed[0]);
+}
+
+void test_macro_preserves_physical_ctrl(void) { check_shared_ctrl(false); }
+
+void test_physical_release_preserves_macro_ctrl(void) { check_shared_ctrl(true); }
+
 int main(void) {
   UNITY_BEGIN();
+  RUN_TEST(test_macro_abort_releases_tap_and_modifier);
+  RUN_TEST(test_macro_end_releases_held_ctrl);
+  RUN_TEST(test_macro_limit_releases_held_ctrl);
+  RUN_TEST(test_macro_preserves_physical_ctrl);
+  RUN_TEST(test_physical_release_preserves_macro_ctrl);
   RUN_TEST(test_event_pipeline_sorts_simultaneous_press_order_by_distance);
   RUN_TEST(test_event_pipeline_buffers_non_tap_hold_press_until_hold_resolves);
   RUN_TEST(test_event_pipeline_keeps_pending_press_and_release_paired);

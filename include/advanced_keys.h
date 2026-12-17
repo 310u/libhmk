@@ -114,6 +114,9 @@ typedef struct {
   bool is_tapping;
   // Whether the macro is currently playing
   bool is_playing;
+  // Runtime only. Each event can acquire at most one key.
+  uint8_t held_count;
+  uint8_t held_keys[MAX_MACRO_EVENTS];
 } ak_state_macro_t;
 
 // Advanced key state
