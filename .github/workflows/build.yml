@@ -281,6 +281,16 @@ jobs:
             .pio/build/${{ matrix.keyboard }}/firmware.elf
             .pio/build/${{ matrix.keyboard }}/stack-usage.txt
 
+      - name: Archive Matrix 16k Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k
+          if-no-files-found: error
+          path: |
+            .pio/build/mochiko40he_matrix_16k/firmware.bin
+            .pio/build/mochiko40he_matrix_16k/firmware.elf
+
   release:
     name: Create Releast Draft
     if: github.ref_type == 'tag'
