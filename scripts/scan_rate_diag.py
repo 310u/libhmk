@@ -551,6 +551,25 @@ def print_histograms(histograms):
         )
 
 
+def read_scan_health(device, label):
+    response = send_command_and_read_response(device, COMMAND_GET_ANALOG_SCAN_DIAGNOSTICS)
+    diag = parse_analog_diagnostics(response)
+    print(f"ADC {label}:")
+    print_analog_diagnostics(diag)
+    return diag
+
+
+def scan_health_issue(before, after):
+    for diag in (before, after):
+        if diag["adc_start_path"] == 2 or diag["hw_fallback_count"]:
+            return "hardware_fallback"
+    if before["adc_start_path"] != after["adc_start_path"]:
+        return "adc_path_changed"
+    if before["dma_error_count"] != after["dma_error_count"]:
+        return "dma_error_count_changed"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Query libhmk keyboard scan-rate diagnostics via Raw HID"
@@ -668,8 +687,16 @@ def main():
         time.sleep(0.2)
 
     if args.duration > 0:
+        before = read_scan_health(device, "before")
         samples = collect_matrix_samples(device, args.duration, args.interval)
+        after = read_scan_health(device, "after")
         windows = compute_windows(samples, args.max_gap)
+        issue = scan_health_issue(before, after)
+        if issue:
+            print(f"Measurement excluded: {issue}", file=sys.stderr)
+            for window in windows:
+                window["valid"] = False
+                window["invalid_reason"] = window["invalid_reason"] or issue
         if args.csv:
             write_csv(args.csv, samples, windows)
         print_scan_summary(summarize(samples, windows))

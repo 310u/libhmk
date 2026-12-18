@@ -85,8 +85,41 @@ void test_hmk_adc_generation_stalled_wraps(void) {
   TEST_ASSERT_FALSE(hmk_adc_generation_stalled(0u, UINT32_MAX, 2u));
 }
 
+static volatile bool hw_active;
+static bool complete_scan;
+
+static bool mock_init(bool use_hw) {
+  // DMA must see TMR2 at the very first step, before init can return.
+  return use_hw && hw_active && complete_scan;
+}
+
+void test_hw_route_is_live_during_first_scan(void) {
+  hw_active = false;
+  complete_scan = true;
+  TEST_ASSERT_TRUE(hmk_adc_try_hw(&hw_active, mock_init));
+  TEST_ASSERT_TRUE(hw_active);
+}
+
+void test_hw_failure_clears_route_before_fallback(void) {
+  hw_active = false;
+  complete_scan = false;
+  TEST_ASSERT_FALSE(hmk_adc_try_hw(&hw_active, mock_init));
+  TEST_ASSERT_FALSE(hw_active);
+}
+
+void test_adc_wait_deadlines_and_latched_fault(void) {
+  TEST_ASSERT_FALSE(hmk_adc_wait_failed(119u, 100u, 20u, false));
+  TEST_ASSERT_TRUE(hmk_adc_wait_failed(120u, 100u, 20u, false));
+  TEST_ASSERT_TRUE(hmk_adc_wait_failed(100u, 100u, 100u, true));
+  TEST_ASSERT_FALSE(hmk_adc_wait_failed(98u, UINT32_MAX, 100u, false));
+  TEST_ASSERT_TRUE(hmk_adc_wait_failed(99u, UINT32_MAX, 100u, false));
+}
+
 int main(void) {
   UNITY_BEGIN();
+  RUN_TEST(test_hw_route_is_live_during_first_scan);
+  RUN_TEST(test_hw_failure_clears_route_before_fallback);
+  RUN_TEST(test_adc_wait_deadlines_and_latched_fault);
   RUN_TEST(test_hmk_adc_timer_clock_div1);
   RUN_TEST(test_hmk_adc_timer_clock_div2);
   RUN_TEST(test_hmk_adc_timer_clock_invalid);
@@ -95,6 +128,5 @@ int main(void) {
   RUN_TEST(test_hmk_adc_hw_trigger_period_rejects_invalid_arguments);
   RUN_TEST(test_hmk_adc_generation_stalled);
   RUN_TEST(test_hmk_adc_generation_stalled_wraps);
-  UNITY_END();
-  return 0;
+  return UNITY_END();
 }

@@ -2,11 +2,58 @@
 
 import struct
 import unittest
+from unittest.mock import patch
 
 import scan_rate_diag
 
 
 class ScanRateDiagTest(unittest.TestCase):
+    def test_duration_reads_health_and_excludes_fallback(self):
+        from types import SimpleNamespace
+
+        samples = [self.sample(0, 100, 50), self.sample(1, 32100, 16050)]
+        cli = SimpleNamespace(vid=None, pid=None, bootloader=False,
+                              diagnostic_mode=None, reset=False, duration=1,
+                              interval=1, max_gap=None, csv="run.csv", histograms=False)
+        info = dict(manufacturer_string="test", product_string="test",
+                    vendor_id=1, product_id=1, path="mock")
+        events = []
+
+        def health(device, label):
+            events.append(label)
+            return dict(adc_start_path=1 if label == "before" else 2,
+                        hw_fallback_count=int(label == "after"), dma_error_count=0)
+
+        def collect(*args):
+            events.append("samples")
+            return samples
+
+        with (
+            patch.dict("sys.modules", {"hid": object()}),
+            patch("argparse.ArgumentParser.parse_args", return_value=cli),
+            patch.object(scan_rate_diag, "open_device", return_value=(None, info)),
+            patch.object(scan_rate_diag, "read_scan_health", side_effect=health),
+            patch.object(scan_rate_diag, "collect_matrix_samples", side_effect=collect),
+            patch.object(scan_rate_diag, "write_csv") as save,
+            patch.object(scan_rate_diag, "print_scan_summary") as report,
+            patch("builtins.print"),
+        ):
+            scan_rate_diag.main()
+        self.assertEqual(events, ["before", "samples", "after"])
+        self.assertEqual(save.call_args.args[2][0]["invalid_reason"], "hardware_fallback")
+        self.assertEqual(report.call_args.args[0]["valid_windows"], 0)
+
+    def test_scan_health_routes_and_errors(self):
+        check = scan_rate_diag.scan_health_issue
+        hw = dict(adc_start_path=1, hw_fallback_count=0, dma_error_count=0)
+        sw = dict(hw, adc_start_path=0)
+        fallback = dict(hw, adc_start_path=2, hw_fallback_count=1)
+        for route in (sw, hw):
+            self.assertIsNone(check(route, route))
+        self.assertEqual(check(fallback, fallback), "hardware_fallback")
+        self.assertEqual(check(hw, sw), "adc_path_changed")
+        self.assertEqual(check(hw, dict(hw, dma_error_count=1)), "dma_error_count_changed")
+
     def sample(
         self,
         timestamp_mid,

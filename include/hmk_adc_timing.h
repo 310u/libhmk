@@ -30,3 +30,17 @@ static inline bool hmk_adc_generation_stalled(uint32_t now_ms,
                                               uint32_t timeout_ms) {
   return (uint32_t)(now_ms - last_change_ms) >= timeout_ms;
 }
+
+// The first DMA callback runs inside init, before the first full scan exists.
+static inline bool hmk_adc_try_hw(volatile bool *active, bool (*init)(bool)) {
+  *active = true;
+  if (init(true))
+    return true;
+  *active = false;
+  return false;
+}
+
+static inline bool hmk_adc_wait_failed(uint32_t now, uint32_t start,
+                                       uint32_t timeout, bool fault) {
+  return fault || (uint32_t)(now - start) >= timeout;
+}
