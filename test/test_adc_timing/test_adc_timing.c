@@ -115,8 +115,16 @@ void test_adc_wait_deadlines_and_latched_fault(void) {
   TEST_ASSERT_TRUE(hmk_adc_wait_failed(99u, UINT32_MAX, 100u, false));
 }
 
+void test_adc_snapshot_stage_and_error_priority(void) {
+  TEST_ASSERT_EQUAL_UINT32(60u, sizeof(hmk_adc_failure_t));
+  TEST_ASSERT_EQUAL_UINT32(4u, hmk_adc_failure_reason(HMK_ADC_FIRST_SCAN_TIMEOUT, false));
+  TEST_ASSERT_EQUAL_UINT32(5u, hmk_adc_failure_reason(HMK_ADC_FIRST_SCAN_TIMEOUT, true));
+  TEST_ASSERT_EQUAL_UINT32(6u, hmk_adc_failure_reason(HMK_ADC_RUNTIME_STALL, false));
+}
+
 int main(void) {
   UNITY_BEGIN();
+  RUN_TEST(test_adc_snapshot_stage_and_error_priority);
   RUN_TEST(test_hw_route_is_live_during_first_scan);
   RUN_TEST(test_hw_failure_clears_route_before_fallback);
   RUN_TEST(test_adc_wait_deadlines_and_latched_fault);

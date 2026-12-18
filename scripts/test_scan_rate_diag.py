@@ -2,12 +2,41 @@
 
 import struct
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import scan_rate_diag
 
 
 class ScanRateDiagTest(unittest.TestCase):
+    def test_first_scan_snapshot(self):
+        data = struct.pack("<B15I3x", 169, 1, 4, 216000000, 1, 8, 32, 1,
+                           0, 215, 0x140001, 0, 7, 3, 3, 100001)
+        diag = scan_rate_diag.parse_hw_failure(data)
+        self.assertEqual(diag["hw_failure_stage"], "first_scan_timeout")
+        self.assertEqual(diag["hw_tmr2_overflow"], 1)
+        self.assertEqual(diag["hw_adc_trigger_enabled"], 1)
+        self.assertEqual(diag["hw_adc_trigger_source"], 2)
+        self.assertEqual(diag["hw_dma_remaining"], 7)
+        self.assertEqual(diag["hw_dma_complete_count"], 3)
+        self.assertEqual(diag["hw_mux_channel"], 3)
+        self.assertEqual(diag["hw_first_scan_elapsed_us"], 100001)
+
+    def test_fallback_query_legacy_and_normal(self):
+        device = Mock()
+        device.write.return_value = 65
+        device.read.return_value = bytes([255]) + bytes(63)
+        with patch("builtins.print") as output:
+            scan_rate_diag.print_hw_failure_if_needed(device, {"adc_start_path": 1})
+            device.write.assert_not_called()
+            scan_rate_diag.print_hw_failure_if_needed(device, {"adc_start_path": 2})
+            self.assertEqual(device.write.call_args.args[0][1], 169)
+            output.assert_called_once_with("ADC fallback snapshot unavailable on this firmware")
+
+    def test_reject_invalid_snapshot(self):
+        for data in (b"", bytes(64), bytes([169, 2]) + bytes(62)):
+            with self.assertRaises(RuntimeError):
+                scan_rate_diag.parse_hw_failure(data)
+
     def test_duration_reads_health_and_excludes_fallback(self):
         from types import SimpleNamespace
 

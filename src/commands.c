@@ -822,6 +822,14 @@ void command_process(const uint8_t *buf) {
     command_fill_analog_scan_diagnostics(out);
     break;
   }
+#if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER
+  case COMMAND_GET_ADC_HW_FAILURE: {
+    _Static_assert(sizeof(hmk_adc_failure_t) + 1u <= RAW_HID_EP_SIZE,
+                   "ADC snapshot exceeds Raw HID report");
+    memcpy(out_buf + 1, analog_get_hw_failure(), sizeof(hmk_adc_failure_t));
+    break;
+  }
+#endif
   case COMMAND_RESET_ANALOG_SCAN_DIAGNOSTICS: {
     analog_reset_scan_diagnostics();
     break;

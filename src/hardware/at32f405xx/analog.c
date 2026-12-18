@@ -278,6 +278,14 @@ static bool analog_generation_seen = false;
 #if HMK_ADC_HW_TRIGGER
 static volatile bool analog_hw_active = false;
 static uint32_t analog_hw_timer_hz = 0u;
+// This record survives both fallback reinitialization and diagnostic resets.
+static hmk_adc_failure_t hw_failure = {.version = 1u};
+static hmk_adc_failure_stage_t hw_stage;
+static uint32_t hw_first_start;
+static volatile uint32_t hw_first_end;
+static volatile bool hw_first_done;
+
+const hmk_adc_failure_t *analog_get_hw_failure(void) { return &hw_failure; }
 #endif
 #if defined(MOCHIKO_R22)
 #define ANALOG_M22_INIT_MUX_GPIO ((uint8_t)(1u << 0))
@@ -695,6 +703,8 @@ static bool analog_init_common(bool use_hw) {
 #if ADC_NUM_MUX_INPUTS > 0
 #if HMK_ADC_HW_TRIGGER
   if (use_hw) {
+    hw_stage = HMK_ADC_PERIOD_INVALID;
+    hw_first_done = false;
     crm_clocks_freq_type clocks;
     crm_clocks_freq_get(&clocks);
     analog_hw_timer_hz =
@@ -716,6 +726,11 @@ static bool analog_init_common(bool use_hw) {
     tmr_interrupt_enable(TMR2, TMR_OVF_INT, FALSE);
     tmr_flag_clear(TMR2, TMR_OVF_FLAG);
     tmr_counter_value_set(TMR2, 0u);
+    // Route only after the synthetic update has been cleared. Keep TMR2
+    // stopped through ADC enable and both calibration steps.
+    adc_ordinary_conversion_trigger_set(
+        ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT, TRUE);
+    hw_stage = HMK_ADC_CAL_PREP_TIMEOUT;
   } else
 #endif
   {
@@ -791,6 +806,10 @@ static bool analog_init_common(bool use_hw) {
     }
   }
 
+#if HMK_ADC_HW_TRIGGER
+  if (use_hw)
+    hw_stage = HMK_ADC_CAL_TIMEOUT;
+#endif
   adc_calibration_start(ADC1);
 #if defined(MOCHIKO_R22)
   if (use_m22_wait) {
@@ -829,9 +848,9 @@ static bool analog_init_common(bool use_hw) {
   // Start the ADC conversion
 #if HMK_ADC_HW_TRIGGER
   if (use_hw) {
-    adc_ordinary_conversion_trigger_set(
-        ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT, TRUE);
+    hw_stage = HMK_ADC_FIRST_SCAN_TIMEOUT;
     tmr_counter_value_set(TMR2, 0u);
+    hw_first_start = board_cycle_count();
     tmr_counter_enable(TMR2, TRUE);
   } else
 #endif
@@ -883,6 +902,39 @@ static bool analog_init_common(bool use_hw) {
 }
 
 #if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
+#if HMK_ADC_HW_TRIGGER
+// Called from the main loop only, before either timer or DMA is reset.
+// DMA is quiescent on a stall or error. Mask its IRQ to freeze the software
+// cursor while reading the hardware state. Do not read ADC data registers.
+static void analog_capture_hw_failure(void) {
+  NVIC_DisableIRQ(DMA1_Channel1_IRQn);
+  const uint32_t now = board_cycle_count();
+  hw_failure.stage = hmk_adc_failure_reason(
+      hw_stage, analog_fault_pending || dma_flag_get(DMA1_DTERR1_FLAG) == SET);
+  hw_failure.timer_hz = analog_hw_timer_hz;
+  hw_failure.delay_us = analog_mux_sample_delay_us;
+  hw_failure.tmr_ctrl1 = TMR2->ctrl1;
+  hw_failure.tmr_ctrl2 = TMR2->ctrl2;
+  hw_failure.tmr_ists = TMR2->ists;
+  hw_failure.tmr_counter = TMR2->cval;
+  hw_failure.tmr_period = TMR2->pr;
+  hw_failure.adc_ctrl2 = ADC1->ctrl2;
+  hw_failure.adc_status = ADC1->sts;
+  hw_failure.dma_remaining = DMA1_CHANNEL1->dtcnt;
+  hw_failure.mux_channel = current_mux_channel;
+  // One published generation per eight DMA completions, independent of
+  // the resettable diagnostic counters. No extra per-step IRQ increment.
+  hw_failure.dma_completed =
+      analog_scan_get_full_scan_generation() * 8u + hw_failure.mux_channel;
+  if (hw_stage == HMK_ADC_FIRST_SCAN_TIMEOUT ||
+      hw_stage == HMK_ADC_RUNTIME_STALL) {
+    const uint32_t end = hw_first_done ? hw_first_end : now;
+    hw_failure.first_scan_elapsed_us =
+        analog_mux_cycles_to_us(end - hw_first_start);
+  }
+}
+#endif
+
 // Stop acquisition without touching USB. Restart permission is dropped
 // first so a pending DMA ISR cannot start another conversion.
 static void analog_phase2_stop(void) {
@@ -941,8 +993,10 @@ void analog_init(void) {
   (void)analog_init_common(NULL, NULL, NULL);
 #elif HMK_ADC_HW_TRIGGER
   if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
+    hw_stage = HMK_ADC_RUNTIME_STALL;
     analog_adc_start_path = 1u;
   } else {
+    analog_capture_hw_failure();
     analog_phase2_stop();
     analog_hw_fallback_count++;
     analog_adc_start_path = 2u;
@@ -992,6 +1046,10 @@ void analog_task(void) {
   }
   const uint16_t delay_us = analog_mux_sample_delay_us;
   const bool was_hw = analog_adc_start_path == 1u;
+#if HMK_ADC_HW_TRIGGER
+  if (was_hw)
+    analog_capture_hw_failure();
+#endif
   analog_phase2_stop();
   if (was_hw) {
     // HW path failed at runtime: fall back to TMR6 and mark the run so
@@ -1109,6 +1167,18 @@ uint16_t analog_read_debug_frame(uint8_t index) {
 // Interrupt Handlers
 //--------------------------------------------------------------------+
 
+#if ADC_NUM_MUX_INPUTS > 0
+static inline void analog_note_mux_step(void) {
+#if HMK_ADC_HW_TRIGGER
+  if (current_mux_channel == 0u && !adc_initialized && analog_hw_active) {
+    hw_first_end = board_cycle_count();
+    hw_first_done = true;
+  }
+#endif
+  adc_initialized |= (current_mux_channel == 0);
+}
+#endif
+
 void DMA1_Channel1_IRQHandler(void) {
 #if ANALOG_PHASE2_FAULT_HANDLING
   if (dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
@@ -1135,13 +1205,8 @@ void DMA1_Channel1_IRQHandler(void) {
     mux_channel = current_mux_channel;
 #endif
 #if ADC_NUM_MUX_INPUTS > 0 && ANALOG_MUX_OVERLAP_STORE
-    // Local copy ownership and worst-case deadline: the local copy cannot be
-    // overwritten by circular DMA; the ADC cannot restart until the TMR6 ISR
-    // runs; TMR6 and DMA ISRs share the same preempt priority so the timer ISR
-    // cannot preempt this DMA ISR; if storage exceeds the settling delay the
-    // timer IRQ simply stays pending with ADC/DMA idle and GPIO already
-    // matching current_mux_channel, so the worst case is delay, not sample
-    // skew or double publication; generation is published only after storage.
+    // Snapshot all seven samples before arming the next conversion.
+    // Unlike the TMR6 ISR, TMR2 can trigger ADC while this ISR is running.
     const uint8_t completed_channel = mux_channel;
     uint16_t samples_copy[ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS];
     for (uint32_t i = 0;
@@ -1172,7 +1237,7 @@ void DMA1_Channel1_IRQHandler(void) {
     }
 
     analog_scan_store_samples(samples_copy, completed_channel);
-    adc_initialized |= (current_mux_channel == 0);
+    analog_note_mux_step();
     if (full_scan_wrapped) {
       analog_record_full_scan_cycle(completion_cycle);
       analog_scan_record_full_scan_generation();
@@ -1184,7 +1249,7 @@ void DMA1_Channel1_IRQHandler(void) {
         (current_mux_channel + 1) & ((1 << ADC_NUM_MUX_SELECT_PINS) - 1);
     // We initialize all the ADC values when we have gone through all the
     // multiplexer input channels.
-    adc_initialized |= (current_mux_channel == 0);
+    analog_note_mux_step();
     if (current_mux_channel == 0u) {
       analog_record_full_scan_cycle(board_cycle_count());
       analog_scan_record_full_scan_generation();
