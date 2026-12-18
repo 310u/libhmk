@@ -15,6 +15,10 @@ extern const uint16_t analog_raw_input_vector[ADC_NUM_RAW_INPUTS];
 #define ANALOG_SCAN_KEY_VERSION_DELTA 0
 #endif
 
+#if !defined(HMK_ADC_DMA_FAST)
+#define HMK_ADC_DMA_FAST 0
+#endif
+
 #if !defined(HMK_DIAG_CHANNEL_IDENTITY)
 #define HMK_DIAG_CHANNEL_IDENTITY 0
 #endif

@@ -456,39 +456,53 @@ if __name__ == "__main__":
             "test_ignore": "*",
             "upload_protocol": "dfu",
         }
-        # Dedicated 16 kHz experiment environment; standard-equivalent settings
-        # plus individually switchable flags, each flag can be set to 0 here to
-        # isolate its effect.
-        pio_config[f"env:{keyboard}_matrix_16k"] = {
-            "board": driver.platformio.board,
-            "board_build.ldscript": f"linker/{driver.platformio.ldscript}",
-            "build_flags": "\n".join(
-                build_flags
-                + [
-                    "-DMATRIX_PROCESSING_DIVIDER=2",
-                    "-DMATRIX_SCHEDULER_BUDGET_US=63",
-                    "-DADC_SAMPLE_DELAY_DEFAULT=1",
-                    "-DMATRIX_DETAILED_SCAN_DIAGNOSTICS=0",
-                    "-DMATRIX_LIVE_SCAN_TIMING_DIAGNOSTICS=1",
-                    "-DMATRIX_16K_DIAG_LOW_FREQ=1",
-                    "-DMATRIX_16K_WINDOW_DIAGNOSTICS=1",
-                    "-DMATRIX_16K_TIMING_HISTOGRAM=1",
-                    "-DANALOG_MUX_GPIO_SCR=1",
-                    "-DANALOG_MUX_OVERLAP_STORE=1",
-                ]
+        # Dedicated 16 kHz comparison builds: baseline, hardware trigger only,
+        # DMA fast path only, and both. Shared flags keep the variants
+        # comparable; each flag can be set to 0 here to isolate its effect.
+        matrix_16k_flags = [
+            "-DMATRIX_PROCESSING_DIVIDER=2",
+            "-DMATRIX_SCHEDULER_BUDGET_US=63",
+            "-DADC_SAMPLE_DELAY_DEFAULT=1",
+            "-DMATRIX_DETAILED_SCAN_DIAGNOSTICS=0",
+            "-DMATRIX_LIVE_SCAN_TIMING_DIAGNOSTICS=1",
+            "-DMATRIX_16K_DIAG_LOW_FREQ=1",
+            "-DMATRIX_16K_WINDOW_DIAGNOSTICS=1",
+            "-DMATRIX_16K_TIMING_HISTOGRAM=1",
+            "-DANALOG_MUX_GPIO_SCR=1",
+            "-DANALOG_MUX_OVERLAP_STORE=1",
+            "-DHMK_16K_EXPERIMENT_BOARD=1",
+        ]
+        matrix_16k_variants = [
+            ("", []),
+            ("_hw", ["-DHMK_ADC_HW_TRIGGER=1"]),
+            ("_dma", ["-DHMK_ADC_DMA_FAST=1"]),
+            (
+                "_hw_dma",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                ],
             ),
-            "build_src_filter": "${env.build_src_filter}",
-            "build_src_flags": "\n".join(build_src_flags),
-            "extra_scripts": "\n".join(extra_scripts),
-            "framework": driver.platformio.framework,
-            "custom_diag_channel_identity": "true",
-            "custom_diag_runtime": "true",
-            "custom_keyboard_name": keyboard,
-            "lib_deps": "\n".join(lib_deps),
-            "platform": driver.platformio.platform,
-            "test_ignore": "*",
-            "upload_protocol": "dfu",
-        }
+        ]
+        for suffix, extra_flags in matrix_16k_variants:
+            pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
+                "board": driver.platformio.board,
+                "board_build.ldscript": f"linker/{driver.platformio.ldscript}",
+                "build_flags": "\n".join(
+                    build_flags + matrix_16k_flags + extra_flags
+                ),
+                "build_src_filter": "${env.build_src_filter}",
+                "build_src_flags": "\n".join(build_src_flags),
+                "extra_scripts": "\n".join(extra_scripts),
+                "framework": driver.platformio.framework,
+                "custom_diag_channel_identity": "true",
+                "custom_diag_runtime": "true",
+                "custom_keyboard_name": keyboard,
+                "lib_deps": "\n".join(lib_deps),
+                "platform": driver.platformio.platform,
+                "test_ignore": "*",
+                "upload_protocol": "dfu",
+            }
     pio_config[f"env:{keyboard}_recovery"] = {
         "board": driver.platformio.board,
         "board_build.ldscript": f"linker/{driver.platformio.ldscript}",
@@ -543,6 +557,9 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_div2_tuned4",
                     f"env:{keyboard}_matrix_div2_tuned5",
                     f"env:{keyboard}_matrix_16k",
+                    f"env:{keyboard}_matrix_16k_hw",
+                    f"env:{keyboard}_matrix_16k_dma",
+                    f"env:{keyboard}_matrix_16k_hw_dma",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -807,6 +824,10 @@ if __name__ == "__main__":
     )
     pio_config["env:native_test_scan_timing"] = native_test_env(
         "test_scan_timing",
+        "-<*>",
+    )
+    pio_config["env:native_test_adc_timing"] = native_test_env(
+        "test_adc_timing",
         "-<*>",
     )
     pio_config["env:native_test_matrix_16k"] = native_test_env(

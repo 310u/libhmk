@@ -152,6 +152,9 @@ static void command_fill_analog_scan_diagnostics(command_out_buffer_t *out) {
   out->analog_scan_diagnostics.overrun_count = diag->overrun_count;
   out->analog_scan_diagnostics.spi_error_count = diag->spi_error_count;
   out->analog_scan_diagnostics.missed_scan_count = diag->missed_scan_count;
+  out->analog_scan_diagnostics.dma_error_count = diag->dma_error_count;
+  out->analog_scan_diagnostics.hw_fallback_count = diag->hw_fallback_count;
+  out->analog_scan_diagnostics.adc_start_path = diag->adc_start_path;
 }
 
 #if MATRIX_16K_TIMING_HISTOGRAM

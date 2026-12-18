@@ -291,6 +291,62 @@ jobs:
             .pio/build/mochiko40he_matrix_16k/firmware.bin
             .pio/build/mochiko40he_matrix_16k/firmware.elf
 
+      - name: Prepare Matrix 16k Comparison Artifacts
+        if: matrix.keyboard == 'mochiko40he'
+        run: |
+          set -euo pipefail
+          git_sha=$(git rev-parse HEAD)
+          for suffix in hw dma hw_dma; do
+            env="mochiko40he_matrix_16k_${suffix}"
+            staging=".pio/artifacts/${env}"
+            mkdir -p "$staging"
+            cp ".pio/build/${env}/firmware.bin" "${staging}/${env}.bin"
+            cp ".pio/build/${env}/firmware.elf" "${staging}/${env}.elf"
+            (cd "$staging" && sha256sum "${env}.bin" "${env}.elf" > SHA256SUMS)
+            flags=$(python3 -c 'import configparser, sys; c = configparser.ConfigParser(interpolation=None); c.read("platformio.ini"); print(c["env:" + sys.argv[1]]["build_flags"].strip())' "$env")
+            {
+              printf 'git_sha=%s\n' "$git_sha"
+              printf 'env=%s\n' "$env"
+              printf 'build_flags:\n%s\n' "$flags"
+            } > "${staging}/build-info.txt"
+          done
+
+      - name: Archive Matrix 16k HW Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw/mochiko40he_matrix_16k_hw.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw/mochiko40he_matrix_16k_hw.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw/build-info.txt
+
+      - name: Archive Matrix 16k DMA Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-dma
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_dma/mochiko40he_matrix_16k_dma.bin
+            .pio/artifacts/mochiko40he_matrix_16k_dma/mochiko40he_matrix_16k_dma.elf
+            .pio/artifacts/mochiko40he_matrix_16k_dma/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_dma/build-info.txt
+
+      - name: Archive Matrix 16k HW+DMA Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma/mochiko40he_matrix_16k_hw_dma.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma/mochiko40he_matrix_16k_hw_dma.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma/build-info.txt
+
   release:
     name: Create Releast Draft
     if: github.ref_type == 'tag'
@@ -303,7 +359,12 @@ jobs:
           pattern: firmware-*
 
       - name: Zip Firmware Binaries
-        run: zip -r firmware.zip firmware-*
+        run: |
+          # Phase-2 comparison artifacts are CI-only; keep them out of releases.
+          rm -rf firmware-mochiko40he-matrix-16k-hw \
+            firmware-mochiko40he-matrix-16k-dma \
+            firmware-mochiko40he-matrix-16k-hw-dma
+          zip -r firmware.zip firmware-*
 
       - name: Create Release Draft
         uses: softprops/action-gh-release@v2

@@ -340,6 +340,10 @@ typedef struct __attribute__((packed)) {
   uint32_t overrun_count;
   uint32_t spi_error_count;
   uint32_t missed_scan_count;
+  // Appended in Phase 2; legacy prefix layout unchanged.
+  uint32_t dma_error_count;
+  uint32_t hw_fallback_count;
+  uint32_t adc_start_path;
 } command_out_analog_scan_diagnostics_t;
 
 typedef struct __attribute__((packed)) {

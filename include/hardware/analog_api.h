@@ -158,6 +158,12 @@ typedef struct {
   uint8_t active_bus_count;
   uint8_t active_device_count;
   uint8_t reserved2;
+  // Phase-2 16 kHz experiment diagnostics. adc_start_path: 0 = TMR6
+  // software trigger, 1 = TMR2 TRGOUT hardware trigger, 2 = TMR6 after
+  // hardware-trigger fallback.
+  uint32_t dma_error_count;
+  uint32_t hw_fallback_count;
+  uint32_t adc_start_path;
 #if MATRIX_16K_TIMING_HISTOGRAM
   scan_timing_histogram_t dma_isr_histogram;
   scan_timing_histogram_t timer_isr_histogram;

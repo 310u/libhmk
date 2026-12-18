@@ -31,6 +31,38 @@ static uint16_t analog_key_version_reference_values[NUM_KEYS];
 static volatile uint16_t analog_raw_values[ADC_NUM_RAW_INPUTS];
 #endif
 
+#if HMK_ADC_DMA_FAST && ADC_NUM_MUX_INPUTS == 5 && ADC_NUM_RAW_INPUTS == 2 && \
+    (1 << ADC_NUM_MUX_SELECT_PINS) == 8 && ANALOG_SCAN_KEY_VERSION_DELTA == 0
+#define ANALOG_SCAN_DMA_FAST_STORE 1
+static int16_t dest[8][5];
+static int16_t raw_dest[2];
+
+static void analog_scan_build_dest_tables(void) {
+  static bool initialized;
+
+  if (initialized)
+    return;
+
+  for (uint32_t channel = 0; channel < 8u; channel++) {
+    for (uint32_t lane = 0; lane < 5u; lane++) {
+      const uint16_t key = analog_mux_input_matrix[channel][lane];
+      dest[channel][lane] =
+          key != 0u && key <= NUM_KEYS ? (int16_t)(key - 1u) : (int16_t)-1;
+    }
+  }
+
+  for (uint32_t lane = 0; lane < 2u; lane++) {
+    const uint16_t key = analog_raw_input_vector[lane];
+    raw_dest[lane] =
+        key != 0u && key <= NUM_KEYS ? (int16_t)(key - 1u) : (int16_t)-1;
+  }
+
+  initialized = true;
+}
+#else
+#define ANALOG_SCAN_DMA_FAST_STORE 0
+#endif
+
 #if HMK_DIAG_CHANNEL_IDENTITY && ADC_NUM_MUX_INPUTS > 0
 enum {
   ANALOG_DIAG_DEFAULT_MIN_DELTA = 64u,
@@ -67,6 +99,9 @@ static bool analog_diag_steps_are_adjacent(uint8_t lhs, uint8_t rhs) {
 #endif
 
 void analog_scan_reset(void) {
+#if ANALOG_SCAN_DMA_FAST_STORE
+  analog_scan_build_dest_tables();
+#endif
   memset((void *)analog_key_values, 0, sizeof(analog_key_values));
   memset((void *)analog_key_versions, 0, sizeof(analog_key_versions));
   memset(analog_key_version_reference_values, 0,
@@ -106,8 +141,30 @@ void analog_scan_store_samples(const volatile uint16_t *samples,
   }
 #endif
 
+#if ANALOG_SCAN_DMA_FAST_STORE
+  if (mux_channel < 8u) {
+    for (uint32_t i = 0; i < 5u; i++) {
+      const int16_t key = dest[mux_channel][i];
+      if (key >= 0)
+        analog_key_values[(uint32_t)key] = samples[i];
+    }
+
+    for (uint32_t i = 0; i < 2u; i++) {
+      const uint16_t sample = samples[5u + i];
+      analog_raw_values[i] = sample;
+
+      const int16_t key = raw_dest[i];
+      if (key >= 0)
+        analog_key_values[(uint32_t)key] = sample;
+    }
+    return;
+  }
+#endif
+
 #if ADC_NUM_MUX_INPUTS > 0
-  for (uint32_t i = 0; i < ADC_NUM_MUX_INPUTS; i++) {
+  for (uint32_t i = 0;
+       mux_channel < (1u << ADC_NUM_MUX_SELECT_PINS) && i < ADC_NUM_MUX_INPUTS;
+       i++) {
     const uint16_t key = analog_mux_input_matrix[mux_channel][i];
     if (key != 0 && key <= NUM_KEYS) {
 #if ANALOG_SCAN_KEY_VERSION_DELTA > 0

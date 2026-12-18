@@ -176,9 +176,13 @@ def parse_analog_diagnostics(response: bytes):
         raise RuntimeError(f"Unexpected response command id: {response[0]}")
 
     payload = response[1:]
-    fmt = "<" + "H" * 2 + "I" * 11  # 2 uint16 + 11 uint32 = 48 bytes
+    # Phase-2 firmware appends dma_error_count, hw_fallback_count and
+    # adc_start_path (0=TMR6, 1=TMR2 HW trigger, 2=TMR6 after HW fallback).
+    fmt = "<" + "H" * 2 + "I" * 14  # 2 uint16 + 14 uint32 = 60 bytes
+    if len(payload) < struct.calcsize(fmt):
+        fmt = "<" + "H" * 2 + "I" * 11  # legacy 48-byte layout
     fields = struct.unpack(fmt, payload[: struct.calcsize(fmt)])
-    return {
+    diag = {
         "mux_sample_delay_us": fields[0],
         "mux_step_count": fields[1],
         "scan_count": fields[2],
@@ -192,7 +196,11 @@ def parse_analog_diagnostics(response: bytes):
         "overrun_count": fields[10],
         "spi_error_count": fields[11],
         "missed_scan_count": fields[12],
+        "dma_error_count": fields[13] if len(fields) > 13 else None,
+        "hw_fallback_count": fields[14] if len(fields) > 14 else None,
+        "adc_start_path": fields[15] if len(fields) > 15 else None,
     }
+    return diag
 
 
 def parse_histogram_response(response: bytes):
@@ -494,6 +502,14 @@ def print_analog_diagnostics(diag: dict):
     print(f"  overrun_count         : {diag['overrun_count']}")
     print(f"  spi_error_count       : {diag['spi_error_count']}")
     print(f"  missed_scan_count     : {diag['missed_scan_count']}")
+    if diag.get("adc_start_path") is not None:
+        path_names = {0: "TMR6", 1: "TMR2 HW trigger", 2: "TMR6 (HW fallback)"}
+        print(
+            f"  adc_start_path        : {diag['adc_start_path']}"
+            f" ({path_names.get(diag['adc_start_path'], 'unknown')})"
+        )
+        print(f"  dma_error_count       : {diag['dma_error_count']}")
+        print(f"  hw_fallback_count     : {diag['hw_fallback_count']}")
 
 
 def print_histograms(histograms):

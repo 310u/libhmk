@@ -19,6 +19,24 @@
 #include "at32f402_405.h"
 #include "analog_scan.h"
 
+#if !defined(HMK_ADC_HW_TRIGGER)
+#define HMK_ADC_HW_TRIGGER 0
+#endif
+#if !defined(HMK_16K_EXPERIMENT_BOARD)
+#define HMK_16K_EXPERIMENT_BOARD 0
+#endif
+#if (HMK_ADC_HW_TRIGGER || HMK_ADC_DMA_FAST) && !HMK_16K_EXPERIMENT_BOARD
+#error "HMK_ADC_HW_TRIGGER/HMK_ADC_DMA_FAST are mochiko40he experiment only"
+#endif
+#if HMK_ADC_HW_TRIGGER && (ADC_NUM_MUX_INPUTS != 5 || ADC_NUM_RAW_INPUTS != 2 || \
+                           ADC_NUM_MUX_SELECT_PINS != 3 || defined(MOCHIKO_R22))
+#error "HMK_ADC_HW_TRIGGER requires 5 mux + 2 raw inputs, 3 select pins, non-R22"
+#endif
+#if HMK_ADC_HW_TRIGGER
+#include "hmk_adc_timing.h"
+#endif
+#define ANALOG_PHASE2_FAULT_HANDLING (HMK_ADC_HW_TRIGGER || HMK_ADC_DMA_FAST)
+
 #if defined(MOCHIKO_R22)
 #include "mochiko22.h"
 #endif
@@ -244,6 +262,23 @@ static gpio_init_type gpio_init_struct;
 
 // Set to true when `adc_values` is filled for the first time
 static volatile bool adc_initialized = false;
+#if !defined(MOCHIKO_R22) && ADC_NUM_MUX_INPUTS > 0
+static uint8_t current_mux_channel = 0u;
+#endif
+#if ANALOG_PHASE2_FAULT_HANDLING
+static volatile bool analog_fault_pending = false;
+static uint32_t analog_dma_error_count = 0u;
+static uint32_t analog_hw_fallback_count = 0u;
+static uint32_t analog_adc_start_path = 0u;
+static uint32_t analog_recovery_retries = 0u;
+static uint32_t analog_last_generation = 0u;
+static uint32_t analog_last_generation_ms = 0u;
+static bool analog_generation_seen = false;
+#endif
+#if HMK_ADC_HW_TRIGGER
+static volatile bool analog_hw_active = false;
+static uint32_t analog_hw_timer_hz = 0u;
+#endif
 #if defined(MOCHIKO_R22)
 #define ANALOG_M22_INIT_MUX_GPIO ((uint8_t)(1u << 0))
 #define ANALOG_M22_INIT_DMA ((uint8_t)(1u << 1))
@@ -322,6 +357,20 @@ static void analog_apply_pending_mux_delay(void) {
     return;
   }
 
+#if HMK_ADC_HW_TRIGGER
+  if (analog_hw_active) {
+    // TMR2 is stopped here (one-cycle mode, DMA ISR step boundary), so the
+    // period can be replaced without a spurious overflow trigger.
+    uint32_t period = 0u;
+    if (hmk_adc_hw_trigger_period(analog_hw_timer_hz,
+                                  analog_mux_sample_delay_us, 0u, &period)) {
+      tmr_period_value_set(TMR2, period);
+      tmr_counter_value_set(TMR2, 0u);
+    }
+    analog_mux_delay_reconfigure_pending = false;
+    return;
+  }
+#endif
   analog_program_mux_delay_timer();
   analog_mux_delay_reconfigure_pending = false;
 }
@@ -482,7 +531,14 @@ static enum m22_adc_init_result
 analog_init_common(bool (*allowed)(void), void (*pump)(void),
                    uint8_t *fault_stage) {
 #else
-static void analog_init_common(void) {
+static bool analog_init_common(bool use_hw) {
+#if !HMK_ADC_HW_TRIGGER
+  (void)use_hw;
+#endif
+  adc_initialized = false;
+#if ADC_NUM_MUX_INPUTS > 0
+  current_mux_channel = 0u;
+#endif
 #endif
 #if defined(MOCHIKO_R22)
   const bool use_m22_wait = allowed != NULL && pump != NULL;
@@ -501,6 +557,11 @@ static void analog_init_common(void) {
   crm_periph_clock_enable(CRM_GPIOC_PERIPH_CLOCK, TRUE);
 #if ADC_NUM_MUX_INPUTS > 0
   crm_periph_clock_enable(CRM_TMR6_PERIPH_CLOCK, TRUE);
+#if HMK_ADC_HW_TRIGGER
+  if (use_hw) {
+    crm_periph_clock_enable(CRM_TMR2_PERIPH_CLOCK, TRUE);
+  }
+#endif
 #endif
 
 #if DIGITAL_NUM_INPUTS > 0
@@ -556,7 +617,13 @@ static void analog_init_common(void) {
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
 #else
     gpio_init(mux_select_ports[i], &gpio_init_struct);
+#if HMK_ADC_HW_TRIGGER
+    // HW path starts on mux channel 0; legacy path keeps its pin state.
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i],
+                    use_hw ? FALSE : TRUE);
+#else
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], TRUE);
+#endif
 #endif
   }
 #if ANALOG_MUX_GPIO_SCR
@@ -582,8 +649,19 @@ static void analog_init_common(void) {
   }
 #endif
 
-  // Configure the ADC trigger source as software
-  adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_SOFTWARE, TRUE);
+  // Configure the ADC trigger source. The HW path keeps the external
+  // trigger disabled until TMR2 is fully configured (tmr_base_init raises a
+  // software overflow that must not reach the ADC).
+#if HMK_ADC_HW_TRIGGER
+  if (use_hw) {
+    adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_SOFTWARE,
+                                        FALSE);
+  } else
+#endif
+  {
+    adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_SOFTWARE,
+                                        TRUE);
+  }
 
   // Initialize the DMA peripheral
   dma_reset(DMA1_CHANNEL1);
@@ -605,6 +683,9 @@ static void analog_init_common(void) {
   dmamux_init(DMA1MUX_CHANNEL1, DMAMUX_DMAREQ_ID_ADC1);
   // Enable DMA transfer complete interrupt
   dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, TRUE);
+#if ANALOG_PHASE2_FAULT_HANDLING
+  dma_interrupt_enable(DMA1_CHANNEL1, DMA_DTERR_INT, TRUE);
+#endif
 
   // Enable ADC DMA mode
   adc_dma_mode_enable(ADC1, TRUE);
@@ -613,10 +694,38 @@ static void analog_init_common(void) {
 #endif
 
 #if ADC_NUM_MUX_INPUTS > 0
-  // Initialize the timer peripheral
-  tmr_base_init(TMR6, analog_mux_timer_period(analog_mux_sample_delay_us), 0);
-  tmr_cnt_dir_set(TMR6, TMR_COUNT_UP);
-  tmr_interrupt_enable(TMR6, TMR_OVF_INT, TRUE);
+#if HMK_ADC_HW_TRIGGER
+  if (use_hw) {
+    crm_clocks_freq_type clocks;
+    crm_clocks_freq_get(&clocks);
+    analog_hw_timer_hz =
+        hmk_adc_timer_clock_hz(clocks.ahb_freq, clocks.apb1_freq);
+    uint32_t period = 0u;
+    if (!hmk_adc_hw_trigger_period(analog_hw_timer_hz,
+                                   analog_mux_sample_delay_us, 0u, &period)) {
+      return false;
+    }
+    // Order matters: tmr_base_init software-triggers overflow to reload
+    // PR/DIV, so it runs before TRGOUT selection and with the ADC external
+    // trigger still disabled. No TMR2 interrupt is used.
+    tmr_reset(TMR2);
+    tmr_counter_enable(TMR2, FALSE);
+    tmr_base_init(TMR2, period, 0u);
+    tmr_cnt_dir_set(TMR2, TMR_COUNT_UP);
+    tmr_one_cycle_mode_enable(TMR2, TRUE);
+    tmr_primary_mode_select(TMR2, TMR_PRIMARY_SEL_OVERFLOW);
+    tmr_interrupt_enable(TMR2, TMR_OVF_INT, FALSE);
+    tmr_flag_clear(TMR2, TMR_OVF_FLAG);
+    tmr_counter_value_set(TMR2, 0u);
+  } else
+#endif
+  {
+    // Initialize the timer peripheral
+    tmr_base_init(TMR6, analog_mux_timer_period(analog_mux_sample_delay_us),
+                  0);
+    tmr_cnt_dir_set(TMR6, TMR_COUNT_UP);
+    tmr_interrupt_enable(TMR6, TMR_OVF_INT, TRUE);
+  }
 #if defined(MOCHIKO_R22)
   analog_m22_init_progress |= ANALOG_M22_INIT_TMR;
 #endif
@@ -628,8 +737,13 @@ static void analog_init_common(void) {
   nvic_irq_enable(DMA1_Channel1_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
                   ANALOG_IRQ_SUBPRIORITY);
 #if ADC_NUM_MUX_INPUTS > 0
-  nvic_irq_enable(TMR6_GLOBAL_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
-                  ANALOG_IRQ_SUBPRIORITY);
+#if HMK_ADC_HW_TRIGGER
+  if (!use_hw)
+#endif
+  {
+    nvic_irq_enable(TMR6_GLOBAL_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
+                    ANALOG_IRQ_SUBPRIORITY);
+  }
 #endif
 #if defined(MOCHIKO_R22)
   analog_m22_init_progress |= ANALOG_M22_INIT_IRQS;
@@ -660,8 +774,16 @@ static void analog_init_common(void) {
   } else
 #endif
   {
+#if HMK_ADC_HW_TRIGGER
+    const uint32_t cal_start = timer_read();
+#endif
     while (adc_calibration_init_status_get(ADC1) == SET) {
       usb_bootstrap_pump();
+#if HMK_ADC_HW_TRIGGER
+      if (use_hw && (uint32_t)(timer_read() - cal_start) >= 20u) {
+        return false;
+      }
+#endif
     }
   }
 
@@ -682,8 +804,16 @@ static void analog_init_common(void) {
   } else
 #endif
   {
+#if HMK_ADC_HW_TRIGGER
+    const uint32_t cal_start = timer_read();
+#endif
     while (adc_calibration_status_get(ADC1) == SET) {
       usb_bootstrap_pump();
+#if HMK_ADC_HW_TRIGGER
+      if (use_hw && (uint32_t)(timer_read() - cal_start) >= 20u) {
+        return false;
+      }
+#endif
     }
   }
 
@@ -693,7 +823,17 @@ static void analog_init_common(void) {
   analog_m22_init_progress |= ANALOG_M22_INIT_DMA_CHANNEL;
 #endif
   // Start the ADC conversion
-  adc_ordinary_software_trigger_enable(ADC1, TRUE);
+#if HMK_ADC_HW_TRIGGER
+  if (use_hw) {
+    adc_ordinary_conversion_trigger_set(
+        ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT, TRUE);
+    tmr_counter_value_set(TMR2, 0u);
+    tmr_counter_enable(TMR2, TRUE);
+  } else
+#endif
+  {
+    adc_ordinary_software_trigger_enable(ADC1, TRUE);
+  }
 #if defined(MOCHIKO_R22)
   analog_m22_init_progress |= ANALOG_M22_INIT_CONVERSION;
 
@@ -714,16 +854,67 @@ static void analog_init_common(void) {
   } else
 #endif
   {
+#if HMK_ADC_HW_TRIGGER
+    const uint32_t scan_start = timer_read();
+#endif
     while (!adc_initialized) {
       usb_bootstrap_pump();
+#if HMK_ADC_HW_TRIGGER
+      if (use_hw && (dma_flag_get(DMA1_DTERR1_FLAG) == SET ||
+                     (uint32_t)(timer_read() - scan_start) >= 100u)) {
+        return false;
+      }
+#endif
     }
   }
 
 #if defined(MOCHIKO_R22)
   analog_initialized = true;
   return M22_ADC_INIT_OK;
+#else
+  return true;
 #endif
 }
+
+#if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
+// Stop acquisition without touching USB. Restart permission is dropped
+// first so a pending DMA ISR cannot start another conversion.
+static void analog_phase2_stop(void) {
+#if HMK_ADC_HW_TRIGGER
+  analog_hw_active = false;
+#endif
+  analog_fault_pending = false;
+  adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_SOFTWARE,
+                                      FALSE);
+#if HMK_ADC_HW_TRIGGER
+  adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT,
+                                      FALSE);
+  tmr_counter_enable(TMR2, FALSE);
+  tmr_flag_clear(TMR2, TMR_OVF_FLAG);
+#endif
+#if ADC_NUM_MUX_INPUTS > 0
+  tmr_counter_enable(TMR6, FALSE);
+  tmr_interrupt_enable(TMR6, TMR_OVF_INT, FALSE);
+  tmr_flag_clear(TMR6, TMR_OVF_FLAG);
+  NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
+  NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
+#endif
+  dma_channel_enable(DMA1_CHANNEL1, FALSE);
+  dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, FALSE);
+  dma_interrupt_enable(DMA1_CHANNEL1, DMA_DTERR_INT, FALSE);
+  dma_flag_clear(DMA1_FDT1_FLAG);
+  dma_flag_clear(DMA1_DTERR1_FLAG);
+  dma_flag_clear(DMA1_GL1_FLAG);
+  NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+  adc_enable(ADC1, FALSE);
+  adc_initialized = false;
+#if ADC_NUM_MUX_INPUTS > 0
+  current_mux_channel = 0u;
+#endif
+  analog_generation_seen = false;
+  analog_scan_reset();
+}
+#endif
 
 void analog_init(void) {
 #if defined(MOCHIKO_R22)
@@ -732,8 +923,18 @@ void analog_init(void) {
   }
   analog_m22_init_progress = 0u;
   (void)analog_init_common(NULL, NULL, NULL);
+#elif HMK_ADC_HW_TRIGGER
+  if (analog_init_common(true)) {
+    analog_hw_active = true;
+    analog_adc_start_path = 1u;
+  } else {
+    analog_phase2_stop();
+    analog_hw_fallback_count++;
+    analog_adc_start_path = 2u;
+    (void)analog_init_common(false);
+  }
 #else
-  analog_init_common();
+  (void)analog_init_common(false);
 #endif
 }
 
@@ -749,7 +950,52 @@ enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
 }
 #endif
 
-void analog_task(void) {}
+void analog_task(void) {
+#if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
+  if (!adc_initialized && !analog_fault_pending) {
+    return;
+  }
+  const uint32_t generation = analog_scan_get_full_scan_generation();
+  const uint32_t now = timer_read();
+  if (!analog_generation_seen || generation != analog_last_generation) {
+    analog_generation_seen = true;
+    analog_last_generation = generation;
+    analog_last_generation_ms = now;
+    if (!analog_fault_pending) {
+      return;
+    }
+  }
+  const bool stalled = analog_generation_seen &&
+                       (uint32_t)(now - analog_last_generation_ms) >= 50u;
+  if (!analog_fault_pending && !stalled) {
+    return;
+  }
+  if (stalled && !analog_fault_pending) {
+    analog_dma_error_count++;
+  }
+  const uint16_t delay_us = analog_mux_sample_delay_us;
+  const bool was_hw = analog_adc_start_path == 1u;
+  analog_phase2_stop();
+  if (was_hw) {
+    // HW path failed at runtime: fall back to TMR6 and mark the run so
+    // performance results from it are excluded.
+    analog_hw_fallback_count++;
+    analog_adc_start_path = 2u;
+    analog_recovery_retries = 0u;
+    if (analog_init_common(false)) {
+      analog_set_mux_sample_delay_us(delay_us);
+    }
+  } else if (analog_recovery_retries < 2u) {
+    analog_recovery_retries++;
+    if (analog_init_common(false)) {
+      analog_set_mux_sample_delay_us(delay_us);
+      analog_recovery_retries = 0u;
+    }
+  }
+  // After the retry limit, leave acquisition stopped; USB/DFU stay alive
+  // and the error/fallback counters remain readable.
+#endif
+}
 
 uint16_t analog_read(uint8_t key) { 
 #if defined(JOYSTICK_SW_KEY_INDEX) && defined(JOYSTICK_SW_PIN) && defined(JOYSTICK_SW_PORT)
@@ -775,6 +1021,11 @@ uint16_t analog_read_raw(uint8_t index) { return analog_scan_read_raw(index); }
 const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void) {
 #if ADC_NUM_MUX_INPUTS > 0
   analog_refresh_scan_timing_diagnostics();
+#endif
+#if ANALOG_PHASE2_FAULT_HANDLING
+  analog_scan_diagnostics.dma_error_count = analog_dma_error_count;
+  analog_scan_diagnostics.hw_fallback_count = analog_hw_fallback_count;
+  analog_scan_diagnostics.adc_start_path = analog_adc_start_path;
 #endif
   return &analog_scan_diagnostics;
 }
@@ -842,18 +1093,23 @@ uint16_t analog_read_debug_frame(uint8_t index) {
 //--------------------------------------------------------------------+
 
 void DMA1_Channel1_IRQHandler(void) {
-#if ADC_NUM_MUX_INPUTS > 0
-#if !defined(MOCHIKO_R22)
-  static uint8_t current_mux_channel = 0;
+#if ANALOG_PHASE2_FAULT_HANDLING
+  if (dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
+    dma_flag_clear(DMA1_DTERR1_FLAG);
+    dma_flag_clear(DMA1_FDT1_FLAG);
+    analog_dma_error_count++;
+    analog_fault_pending = true;
+    return;
+  }
 #endif
-#endif
-
   if (dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET) {
     // Clear the DMA transfer complete flag
     dma_flag_clear(DMA1_FDT1_FLAG);
 
 #if MATRIX_16K_TIMING_HISTOGRAM
-    const bool measure = ((++analog_dma_isr_thin_counter & 63u) == 0u);
+    // 63 is coprime with the 8 mux steps, so thinning rotates across all
+    // channels instead of aliasing every sample onto one phase.
+    const bool measure = ((++analog_dma_isr_thin_counter % 63u) == 0u);
     const uint32_t start = measure ? board_cycle_count() : 0u;
 #endif
 
@@ -886,7 +1142,17 @@ void DMA1_Channel1_IRQHandler(void) {
 
     analog_mux_select_channel(current_mux_channel);
     analog_apply_pending_mux_delay();
-    tmr_counter_enable(TMR6, TRUE);
+#if HMK_ADC_HW_TRIGGER
+    if (analog_hw_active) {
+      if (!analog_fault_pending) {
+        tmr_counter_value_set(TMR2, 0u);
+        tmr_counter_enable(TMR2, TRUE);
+      }
+    } else
+#endif
+    {
+      tmr_counter_enable(TMR6, TRUE);
+    }
 
     analog_scan_store_samples(samples_copy, completed_channel);
     adc_initialized |= (current_mux_channel == 0);
@@ -912,7 +1178,17 @@ void DMA1_Channel1_IRQHandler(void) {
 
     // Delay to allow the multiplexer outputs to settle
     analog_apply_pending_mux_delay();
-    tmr_counter_enable(TMR6, TRUE);
+#if HMK_ADC_HW_TRIGGER
+    if (analog_hw_active) {
+      if (!analog_fault_pending) {
+        tmr_counter_value_set(TMR2, 0u);
+        tmr_counter_enable(TMR2, TRUE);
+      }
+    } else
+#endif
+    {
+      tmr_counter_enable(TMR6, TRUE);
+    }
 #else
     // We initialize all the ADC values when we have read all the raw input.
     adc_initialized = true;
