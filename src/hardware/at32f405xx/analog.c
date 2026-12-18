@@ -32,7 +32,7 @@
                            ADC_NUM_MUX_SELECT_PINS != 3 || defined(MOCHIKO_R22))
 #error "HMK_ADC_HW_TRIGGER requires 5 mux + 2 raw inputs, 3 select pins, non-R22"
 #endif
-#if HMK_ADC_HW_TRIGGER
+#if HMK_ADC_HW_TRIGGER || HMK_ADC_DMA_FAST
 #include "hmk_adc_timing.h"
 #endif
 #define ANALOG_PHASE2_FAULT_HANDLING (HMK_ADC_HW_TRIGGER || HMK_ADC_DMA_FAST)
@@ -267,7 +267,7 @@ static uint8_t current_mux_channel = 0u;
 #endif
 #if ANALOG_PHASE2_FAULT_HANDLING
 static volatile bool analog_fault_pending = false;
-static uint32_t analog_dma_error_count = 0u;
+static volatile uint32_t analog_dma_error_count = 0u;
 static uint32_t analog_hw_fallback_count = 0u;
 static uint32_t analog_adc_start_path = 0u;
 static uint32_t analog_recovery_retries = 0u;
@@ -617,10 +617,9 @@ static bool analog_init_common(bool use_hw) {
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
 #else
     gpio_init(mux_select_ports[i], &gpio_init_struct);
-#if HMK_ADC_HW_TRIGGER
-    // HW path starts on mux channel 0; legacy path keeps its pin state.
-    gpio_bits_write(mux_select_ports[i], mux_select_pins[i],
-                    use_hw ? FALSE : TRUE);
+#if ANALOG_PHASE2_FAULT_HANDLING
+    // Both startup paths and retries start with current_mux_channel == 0.
+    gpio_bits_write(mux_select_ports[i], mux_select_pins[i], FALSE);
 #else
     gpio_bits_write(mux_select_ports[i], mux_select_pins[i], TRUE);
 #endif
@@ -724,6 +723,11 @@ static bool analog_init_common(bool use_hw) {
     tmr_base_init(TMR6, analog_mux_timer_period(analog_mux_sample_delay_us),
                   0);
     tmr_cnt_dir_set(TMR6, TMR_COUNT_UP);
+#if ANALOG_PHASE2_FAULT_HANDLING
+    // tmr_base_init generates an update. Do not trigger before calibration.
+    tmr_flag_clear(TMR6, TMR_OVF_FLAG);
+    NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
+#endif
     tmr_interrupt_enable(TMR6, TMR_OVF_INT, TRUE);
   }
 #if defined(MOCHIKO_R22)
@@ -774,13 +778,13 @@ static bool analog_init_common(bool use_hw) {
   } else
 #endif
   {
-#if HMK_ADC_HW_TRIGGER
+#if ANALOG_PHASE2_FAULT_HANDLING
     const uint32_t cal_start = timer_read();
 #endif
     while (adc_calibration_init_status_get(ADC1) == SET) {
       usb_bootstrap_pump();
-#if HMK_ADC_HW_TRIGGER
-      if (use_hw && (uint32_t)(timer_read() - cal_start) >= 20u) {
+#if ANALOG_PHASE2_FAULT_HANDLING
+      if (hmk_adc_wait_failed(timer_read(), cal_start, 20u, analog_fault_pending)) {
         return false;
       }
 #endif
@@ -804,13 +808,13 @@ static bool analog_init_common(bool use_hw) {
   } else
 #endif
   {
-#if HMK_ADC_HW_TRIGGER
+#if ANALOG_PHASE2_FAULT_HANDLING
     const uint32_t cal_start = timer_read();
 #endif
     while (adc_calibration_status_get(ADC1) == SET) {
       usb_bootstrap_pump();
-#if HMK_ADC_HW_TRIGGER
-      if (use_hw && (uint32_t)(timer_read() - cal_start) >= 20u) {
+#if ANALOG_PHASE2_FAULT_HANDLING
+      if (hmk_adc_wait_failed(timer_read(), cal_start, 20u, analog_fault_pending)) {
         return false;
       }
 #endif
@@ -854,14 +858,16 @@ static bool analog_init_common(bool use_hw) {
   } else
 #endif
   {
-#if HMK_ADC_HW_TRIGGER
+#if ANALOG_PHASE2_FAULT_HANDLING
     const uint32_t scan_start = timer_read();
 #endif
     while (!adc_initialized) {
       usb_bootstrap_pump();
-#if HMK_ADC_HW_TRIGGER
-      if (use_hw && (dma_flag_get(DMA1_DTERR1_FLAG) == SET ||
-                     (uint32_t)(timer_read() - scan_start) >= 100u)) {
+#if ANALOG_PHASE2_FAULT_HANDLING
+      // The DMA error ISR clears DTERR and latches analog_fault_pending.
+      if (hmk_adc_wait_failed(timer_read(), scan_start, 100u,
+                              analog_fault_pending ||
+                                  dma_flag_get(DMA1_DTERR1_FLAG) == SET)) {
         return false;
       }
 #endif
@@ -880,6 +886,8 @@ static bool analog_init_common(bool use_hw) {
 // Stop acquisition without touching USB. Restart permission is dropped
 // first so a pending DMA ISR cannot start another conversion.
 static void analog_phase2_stop(void) {
+  NVIC_DisableIRQ(DMA1_Channel1_IRQn);
+  NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
 #if HMK_ADC_HW_TRIGGER
   analog_hw_active = false;
 #endif
@@ -896,7 +904,6 @@ static void analog_phase2_stop(void) {
   tmr_counter_enable(TMR6, FALSE);
   tmr_interrupt_enable(TMR6, TMR_OVF_INT, FALSE);
   tmr_flag_clear(TMR6, TMR_OVF_FLAG);
-  NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
   NVIC_ClearPendingIRQ(TMR6_GLOBAL_IRQn);
 #endif
   dma_channel_enable(DMA1_CHANNEL1, FALSE);
@@ -914,6 +921,15 @@ static void analog_phase2_stop(void) {
   analog_generation_seen = false;
   analog_scan_reset();
 }
+
+// The caller has stopped any previous route. Never leave a partially
+// initialized DMA/timer pair running after a failed TMR6 attempt.
+static bool analog_phase2_start_legacy(void) {
+  if (analog_init_common(false))
+    return true;
+  analog_phase2_stop();
+  return false;
+}
 #endif
 
 void analog_init(void) {
@@ -924,15 +940,16 @@ void analog_init(void) {
   analog_m22_init_progress = 0u;
   (void)analog_init_common(NULL, NULL, NULL);
 #elif HMK_ADC_HW_TRIGGER
-  if (analog_init_common(true)) {
-    analog_hw_active = true;
+  if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
     analog_adc_start_path = 1u;
   } else {
     analog_phase2_stop();
     analog_hw_fallback_count++;
     analog_adc_start_path = 2u;
-    (void)analog_init_common(false);
+    (void)analog_phase2_start_legacy();
   }
+#elif HMK_ADC_DMA_FAST
+  (void)analog_phase2_start_legacy();
 #else
   (void)analog_init_common(false);
 #endif
@@ -982,12 +999,12 @@ void analog_task(void) {
     analog_hw_fallback_count++;
     analog_adc_start_path = 2u;
     analog_recovery_retries = 0u;
-    if (analog_init_common(false)) {
+    if (analog_phase2_start_legacy()) {
       analog_set_mux_sample_delay_us(delay_us);
     }
   } else if (analog_recovery_retries < 2u) {
     analog_recovery_retries++;
-    if (analog_init_common(false)) {
+    if (analog_phase2_start_legacy()) {
       analog_set_mux_sample_delay_us(delay_us);
       analog_recovery_retries = 0u;
     }
