@@ -1,5 +1,5 @@
 constParameterPointer:src/encoder.c:105
-constParameterPointer:src/hardware/at32f405xx/analog.c:153
+constParameterPointer:src/hardware/at32f405xx/analog.c:171
 unsignedLessThanZero:src/hardware/at32f405xx/board.c:134
 knownConditionTrueFalse:src/hardware/at32f405xx/rgb.c:308
 knownConditionTrueFalse:src/hardware/at32f405xx/spi.c:205
