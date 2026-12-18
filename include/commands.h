@@ -90,6 +90,9 @@ typedef enum {
   COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168,
 #endif
 
+#if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER
+  COMMAND_GET_ADC_HW_FAILURE = 169,
+#endif
   COMMAND_UNKNOWN = 255,
 } command_id_t;
 

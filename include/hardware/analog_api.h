@@ -223,6 +223,11 @@ uint16_t analog_read_raw(uint8_t index);
  */
 const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void);
 
+#if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER
+#include "hmk_adc_timing.h"
+const hmk_adc_failure_t *analog_get_hw_failure(void);
+#endif
+
 /**
  * @brief Get an analog timing histogram by index
  *

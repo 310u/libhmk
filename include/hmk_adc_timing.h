@@ -44,3 +44,39 @@ static inline bool hmk_adc_wait_failed(uint32_t now, uint32_t start,
                                        uint32_t timeout, bool fault) {
   return fault || (uint32_t)(now - start) >= timeout;
 }
+
+// Raw HID command 169, version 1. All words are little endian on AT32.
+typedef enum {
+  HMK_ADC_NO_FAILURE = 0,
+  HMK_ADC_PERIOD_INVALID = 1,
+  HMK_ADC_CAL_PREP_TIMEOUT = 2,
+  HMK_ADC_CAL_TIMEOUT = 3,
+  HMK_ADC_FIRST_SCAN_TIMEOUT = 4,
+  HMK_ADC_DMA_ERROR = 5,
+  HMK_ADC_RUNTIME_STALL = 6,
+} hmk_adc_failure_stage_t;
+
+typedef struct {
+  uint32_t version;
+  uint32_t stage;
+  uint32_t timer_hz;
+  uint32_t delay_us;
+  uint32_t tmr_ctrl1;
+  uint32_t tmr_ctrl2;
+  uint32_t tmr_ists;
+  uint32_t tmr_counter;
+  uint32_t tmr_period;
+  uint32_t adc_ctrl2;
+  uint32_t adc_status;
+  uint32_t dma_remaining;
+  uint32_t dma_completed;
+  uint32_t mux_channel;
+  uint32_t first_scan_elapsed_us;
+} hmk_adc_failure_t;
+
+_Static_assert(sizeof(hmk_adc_failure_t) == 60u, "ADC snapshot wire format");
+
+static inline hmk_adc_failure_stage_t
+hmk_adc_failure_reason(hmk_adc_failure_stage_t stage, bool dma_error) {
+  return dma_error ? HMK_ADC_DMA_ERROR : stage;
+}

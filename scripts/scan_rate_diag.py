@@ -31,6 +31,7 @@ COMMAND_RESET_ANALOG_SCAN_DIAGNOSTICS = 152
 COMMAND_GET_DIAGNOSTIC_MODE = 162
 COMMAND_SET_DIAGNOSTIC_MODE = 163
 COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168
+COMMAND_GET_ADC_HW_FAILURE = 169
 COMMAND_UNKNOWN = 255
 
 HISTOGRAM_NAMES = (
@@ -551,11 +552,66 @@ def print_histograms(histograms):
         )
 
 
+HW_FAILURE_STAGES = {
+    0: "none",
+    1: "timer_period_invalid",
+    2: "calibration_prep_timeout",
+    3: "calibration_timeout",
+    4: "first_scan_timeout",
+    5: "dma_error",
+    6: "runtime_stall",
+}
+
+
+def parse_hw_failure(response: bytes):
+    if len(response) < RAW_HID_EP_SIZE:
+        raise RuntimeError("Short ADC failure report")
+    if response[0] == COMMAND_UNKNOWN:
+        return None  # Older builds and software-trigger targets.
+    if response[0] != COMMAND_GET_ADC_HW_FAILURE:
+        raise RuntimeError(f"Unexpected ADC failure command: {response[0]}")
+    fields = struct.unpack_from("<15I", response, 1)
+    if fields[0] != 1:
+        raise RuntimeError(f"Unknown ADC failure report version: {fields[0]}")
+    return {
+        "hw_failure_stage": HW_FAILURE_STAGES.get(fields[1], f"unknown({fields[1]})"),
+        "hw_timer_hz": fields[2],
+        "hw_mux_delay_us": fields[3],
+        "hw_tmr2_ctrl1": f"0x{fields[4]:08X}",
+        "hw_tmr2_ctrl2": f"0x{fields[5]:08X}",
+        "hw_tmr2_overflow": fields[6] & 1,
+        "hw_tmr2_counter": fields[7],
+        "hw_tmr2_period": fields[8],
+        "hw_adc_trigger_config": f"0x{fields[9]:08X}",
+        "hw_adc_trigger_enabled": (fields[9] >> 20) & 1,
+        "hw_adc_trigger_source": (fields[9] >> 17) & 7,
+        "hw_adc_status": f"0x{fields[10]:08X}",
+        "hw_dma_remaining": fields[11],
+        "hw_dma_complete_count": fields[12],
+        "hw_mux_channel": fields[13],
+        "hw_first_scan_elapsed_us": fields[14],
+    }
+
+
+def print_hw_failure_if_needed(device, diag):
+    if diag.get("adc_start_path") != 2 and not diag.get("hw_fallback_count"):
+        return
+    send_command(device, COMMAND_GET_ADC_HW_FAILURE)
+    snapshot = parse_hw_failure(bytes(device.read(RAW_HID_EP_SIZE, 1000)))
+    if snapshot is None:
+        print("ADC fallback snapshot unavailable on this firmware")
+        return
+    print("=== ADC snapshot before TMR6 fallback ===")
+    for name, value in snapshot.items():
+        print(f"  {name:<26}: {value}")
+
+
 def read_scan_health(device, label):
     response = send_command_and_read_response(device, COMMAND_GET_ANALOG_SCAN_DIAGNOSTICS)
     diag = parse_analog_diagnostics(response)
     print(f"ADC {label}:")
     print_analog_diagnostics(diag)
+    print_hw_failure_if_needed(device, diag)
     return diag
 
 
@@ -722,6 +778,7 @@ def main():
     )
     analog_diag = parse_analog_diagnostics(analog_response)
     print_analog_diagnostics(analog_diag)
+    print_hw_failure_if_needed(device, analog_diag)
     if args.histograms:
         print_histograms(query_histograms(device))
 
