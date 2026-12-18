@@ -483,6 +483,23 @@ if __name__ == "__main__":
                     "-DHMK_ADC_DMA_FAST=1",
                 ],
             ),
+            # Phase 3-A diagnostic builds: identical to the _hw / _hw_dma
+            # comparison builds except for the full scan-profile counters.
+            (
+                "_hw_profile",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_SCAN_PROFILE=1",
+                ],
+            ),
+            (
+                "_hw_dma_profile",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_SCAN_PROFILE=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -560,6 +577,8 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw",
                     f"env:{keyboard}_matrix_16k_dma",
                     f"env:{keyboard}_matrix_16k_hw_dma",
+                    f"env:{keyboard}_matrix_16k_hw_profile",
+                    f"env:{keyboard}_matrix_16k_hw_dma_profile",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -824,7 +843,8 @@ if __name__ == "__main__":
     )
     pio_config["env:native_test_scan_timing"] = native_test_env(
         "test_scan_timing",
-        "-<*>",
+        "+<scan_profile.c>",
+        ["-DHMK_SCAN_PROFILE=1"],
     )
     pio_config["env:native_test_adc_timing"] = native_test_env(
         "test_adc_timing",

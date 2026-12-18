@@ -23,6 +23,7 @@
 #include "hardware/hardware.h"
 #include "lib/bitmap.h"
 #include "rgb.h"
+#include "scan_profile.h"
 #include "usb_bootstrap.h"
 
 static kalman_config_t matrix_kalman_config;
@@ -958,6 +959,14 @@ void matrix_scan(void) {
 }
 
 void matrix_task(void) {
+#if HMK_SCAN_PROFILE
+  scan_profile_parent_t profile_parent;
+  scan_profile_parent_begin(&profile_parent);
+  scan_profile_matrix_task_call();
+  // Captured before generation accounting advances matrix_last_seen_generation
+  // so fast_begin() sees the generation seen by the previous matrix_task().
+  const uint32_t profile_last_seen_generation = matrix_last_seen_generation;
+#endif
   uint32_t current_generation = analog_scan_get_full_scan_generation();
 
   if (current_generation < matrix_last_seen_generation) {
@@ -968,6 +977,12 @@ void matrix_task(void) {
     if (matrix_diag_refresh_due(current_generation))
 #endif
     matrix_refresh_raw_scan_diagnostics();
+#if HMK_SCAN_PROFILE
+    scan_profile_matrix_generation_resync();
+    scan_profile_matrix_task_other_return();
+    scan_profile_parent_end(&profile_parent,
+                            SCAN_PROFILE_TASK_MATRIX_OUTSIDE_FAST);
+#endif
     return;
   }
 
@@ -981,6 +996,11 @@ void matrix_task(void) {
     if (matrix_diag_refresh_due(current_generation))
 #endif
     matrix_refresh_raw_scan_diagnostics();
+#if HMK_SCAN_PROFILE
+    scan_profile_matrix_task_pre_schedule_return();
+    scan_profile_parent_end(&profile_parent,
+                            SCAN_PROFILE_TASK_MATRIX_OUTSIDE_FAST);
+#endif
     return;
   }
 
@@ -1005,7 +1025,16 @@ void matrix_task(void) {
 
   // Latest-snapshot scheduling intentionally coalesces overdue generations
   // into one fast pass; do not replay matrix_scan_fast() against old samples.
+#if HMK_SCAN_PROFILE
+  scan_profile_matrix_task_executed();
+  scan_profile_fast_begin(current_generation, due_generation,
+                          profile_last_seen_generation,
+                          (uint32_t)MATRIX_PROCESSING_DIVIDER);
+#endif
   matrix_scan_fast();
+#if HMK_SCAN_PROFILE
+  scan_profile_fast_end();
+#endif
   matrix_next_processing_generation =
       latest_scheduled_generation + MATRIX_PROCESSING_DIVIDER;
 
@@ -1019,6 +1048,9 @@ void matrix_task(void) {
     matrix_last_seen_generation = current_generation;
     matrix_next_processing_generation =
         matrix_next_scheduled_generation_after(current_generation);
+#if HMK_SCAN_PROFILE
+    scan_profile_matrix_generation_resync();
+#endif
   } else if (current_generation >= matrix_next_processing_generation) {
     matrix_scan_diagnostics.scheduler_budget_exhausted_count++;
   }
@@ -1027,6 +1059,10 @@ void matrix_task(void) {
   if (matrix_diag_refresh_due(current_generation))
 #endif
   matrix_refresh_raw_scan_diagnostics();
+#if HMK_SCAN_PROFILE
+  scan_profile_parent_end(&profile_parent,
+                          SCAN_PROFILE_TASK_MATRIX_OUTSIDE_FAST);
+#endif
 }
 
 bool matrix_snapshot_key_pressed(uint8_t key) {
@@ -1073,7 +1109,11 @@ const matrix_scan_diagnostics_t *matrix_get_scan_diagnostics(void) {
   return &matrix_scan_diagnostics;
 }
 
-void matrix_reset_scan_diagnostics(void) {
+uint32_t matrix_get_next_processing_generation(void) {
+  return matrix_next_processing_generation;
+}
+
+static void matrix_reset_scan_diagnostics_internal(bool preserve_schedule) {
   memset(&matrix_scan_diagnostics, 0, sizeof(matrix_scan_diagnostics));
 #if MATRIX_16K_WINDOW_DIAGNOSTICS
   scan_timing_window_reset(&matrix_scan_window);
@@ -1089,11 +1129,20 @@ void matrix_reset_scan_diagnostics(void) {
   matrix_scan_interval_count = 0u;
   matrix_last_housekeeping_tick_valid = false;
   matrix_last_housekeeping_start_cycle_valid = false;
-  matrix_last_seen_generation = analog_scan_get_full_scan_generation();
-  matrix_next_processing_generation =
-
-      matrix_next_scheduled_generation_after(matrix_last_seen_generation);
+  if (!preserve_schedule) {
+    matrix_last_seen_generation = analog_scan_get_full_scan_generation();
+    matrix_next_processing_generation =
+        matrix_next_scheduled_generation_after(matrix_last_seen_generation);
+  }
   matrix_refresh_raw_scan_diagnostics();
+}
+
+void matrix_reset_scan_diagnostics(void) {
+  matrix_reset_scan_diagnostics_internal(false);
+}
+
+void matrix_reset_scan_diagnostics_preserve_schedule(void) {
+  matrix_reset_scan_diagnostics_internal(true);
 }
 
 const scan_timing_histogram_t *matrix_get_timing_histogram(uint8_t index) {

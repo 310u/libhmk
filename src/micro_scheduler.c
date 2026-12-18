@@ -24,11 +24,17 @@
 #include "joystick.h"
 #include "layout.h"
 #include "rgb.h"
+#include "scan_profile.h"
 #include "slider.h"
 #include "trackball.h"
 #include "tusb.h"
 #include "usb_runtime.h"
 #include "xinput.h"
+
+#if HMK_SCAN_PROFILE
+#include "analog_scan.h"
+#include "matrix.h"
+#endif
 
 #ifndef HMK_USB_TASK_INTERVAL_US
 #define HMK_USB_TASK_INTERVAL_US 125u
@@ -154,6 +160,30 @@ static micro_task_entry_t tasks[] = {
 static scan_timing_histogram_t
     micro_task_histograms[SCAN_TIMING_HISTOGRAM_COUNT -
                           SCAN_TIMING_HISTOGRAM_USB_TASK];
+// Bumped by micro_scheduler_reset_timing_histograms() so a task that resets
+// diagnostics mid-execution does not record its pre-reset measurement.
+static uint32_t micro_task_histogram_epoch = 0u;
+#endif
+
+#if HMK_SCAN_PROFILE
+static uint8_t micro_scheduler_profile_task_id(uint8_t timing_id) {
+  switch (timing_id) {
+  case SCAN_TIMING_HISTOGRAM_USB_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_USB;
+  case SCAN_TIMING_HISTOGRAM_LAYOUT_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_LAYOUT;
+  case SCAN_TIMING_HISTOGRAM_XINPUT_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_XINPUT;
+  case SCAN_TIMING_HISTOGRAM_JOYSTICK_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_JOYSTICK;
+  case SCAN_TIMING_HISTOGRAM_RGB_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_RGB;
+  case SCAN_TIMING_HISTOGRAM_COMMAND_TASK:
+    return SCAN_PROFILE_TASK_SCHEDULER_COMMAND;
+  default:
+    return SCAN_PROFILE_TASK_SCHEDULER_OTHER;
+  }
+}
 #endif
 
 static uint32_t current_task_idx = 0;
@@ -172,8 +202,23 @@ void micro_scheduler_init(void) {
   current_task_idx = 0;
 }
 
+void micro_scheduler_reset_timing_histograms(void) {
+#if MATRIX_16K_TIMING_HISTOGRAM
+  memset(micro_task_histograms, 0, sizeof(micro_task_histograms));
+  for (size_t i = 0; i < TASK_COUNT; i++) {
+    tasks[i].timing_thin_counter = 0u;
+  }
+  micro_task_histogram_epoch++;
+#endif
+  // last_run_us and current_task_idx are deliberately preserved.
+}
+
 void micro_scheduler_run(void) {
   uint32_t start_us = timer_read_us();
+#if HMK_SCAN_PROFILE
+  scan_profile_parent_t profile_parent;
+  scan_profile_parent_begin(&profile_parent);
+#endif
 
   for (size_t i = 0; i < TASK_COUNT; i++) {
     uint32_t idx = (current_task_idx + i) % TASK_COUNT;
@@ -188,6 +233,7 @@ void micro_scheduler_run(void) {
 #if MATRIX_16K_TIMING_HISTOGRAM
       bool measure = false;
       uint32_t start = 0u;
+      const uint32_t histogram_epoch = micro_task_histogram_epoch;
       if (t->timing_id != 0xFFu) {
         measure = ((++t->timing_thin_counter & 15u) == 0u);
         if (measure) {
@@ -195,9 +241,30 @@ void micro_scheduler_run(void) {
         }
       }
 #endif
+#if HMK_SCAN_PROFILE
+      bool profile_delay_ge_period = false;
+      const uint32_t profile_delay_us = scan_profile_task_delay_us(
+          now - t->last_run_us, t->interval_us, &profile_delay_ge_period);
+      scan_profile_matrix_deadline_t profile_deadline;
+      scan_profile_matrix_deadline_capture(
+          &profile_deadline, analog_scan_get_full_scan_generation(),
+          matrix_get_next_processing_generation(),
+          (uint32_t)MATRIX_PROCESSING_DIVIDER);
+      scan_profile_task_scope_t profile_scope;
+      scan_profile_task_begin(
+          &profile_scope, micro_scheduler_profile_task_id(t->timing_id));
+#endif
       t->fn();
+#if HMK_SCAN_PROFILE
+      scan_profile_task_mark_end(&profile_scope);
+      const uint32_t profile_deadline_crossed =
+          scan_profile_matrix_deadline_crossed_count(
+              &profile_deadline, analog_scan_get_full_scan_generation(),
+              (uint32_t)MATRIX_PROCESSING_DIVIDER);
+#endif
 #if MATRIX_16K_TIMING_HISTOGRAM
-      if (measure) {
+      // Skip the record if diagnostics were reset while this task ran.
+      if (measure && histogram_epoch == micro_task_histogram_epoch) {
         const uint32_t elapsed_cycles = board_cycle_count() - start;
         scan_timing_histogram_record(
             &micro_task_histograms[t->timing_id -
@@ -208,12 +275,25 @@ void micro_scheduler_run(void) {
       t->last_run_us = timer_read_us();
 
       // Check if budget is exhausted
-      if (timer_elapsed_us(start_us) >= MICRO_SCHEDULER_MAX_BUDGET_US) {
+      const bool budget_exhausted =
+          timer_elapsed_us(start_us) >= MICRO_SCHEDULER_MAX_BUDGET_US;
+#if HMK_SCAN_PROFILE
+      scan_profile_task_commit(&profile_scope, profile_delay_us,
+                               profile_delay_ge_period,
+                               profile_deadline.overdue ? 1u : 0u,
+                               profile_deadline_crossed,
+                               budget_exhausted ? 1u : 0u);
+#endif
+      if (budget_exhausted) {
         current_task_idx = (idx + 1) % TASK_COUNT;
         break;
       }
     }
   }
+#if HMK_SCAN_PROFILE
+  scan_profile_parent_end(&profile_parent,
+                          SCAN_PROFILE_TASK_SCHEDULER_MANAGEMENT);
+#endif
 }
 
 const scan_timing_histogram_t *

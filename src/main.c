@@ -27,6 +27,7 @@
 #include "matrix.h"
 #include "micro_scheduler.h"
 #include "rgb.h"
+#include "scan_profile.h"
 #include "tusb.h"
 #include "usb_runtime.h"
 #include "wear_leveling.h"
@@ -425,6 +426,9 @@ int main(void) {
   slider_init();
   command_init();
   diagnostic_mode_init();
+#if HMK_SCAN_PROFILE
+  scan_profile_init();
+#endif
   micro_scheduler_init();
 
 #if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
@@ -434,9 +438,24 @@ int main(void) {
   while (1) {
     static uint32_t loop_count = 0;
 
+#if HMK_SCAN_PROFILE
+    // Loop counting lives in scan_profile_main_loop(); loop_count itself is
+    // deliberately left unincremented so the USB cadence of the profile
+    // build stays identical to the comparison builds.
+    scan_profile_main_loop(diagnostic_mode_is_active());
+#endif
+
     if (main_task_due(loop_count, HMK_USB_TASK_INTERVAL, HMK_USB_TASK_PHASE)) {
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_t profile_usb_scope;
+      scan_profile_scope_begin(&profile_usb_scope,
+                               SCAN_PROFILE_TASK_MAIN_USB_DIRECT);
+#endif
       tud_task();
       usb_runtime_task();
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_end(&profile_usb_scope);
+#endif
     }
 
 #if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
@@ -451,17 +470,60 @@ int main(void) {
     }
 #endif
 
+#if HMK_SCAN_PROFILE
+    scan_profile_scope_t profile_analog_scope;
+    scan_profile_scope_begin(&profile_analog_scope,
+                             SCAN_PROFILE_TASK_MAIN_ANALOG_TASK);
+#endif
     analog_task();
+#if HMK_SCAN_PROFILE
+    scan_profile_scope_end(&profile_analog_scope);
+#endif
+    // matrix_task() accounts for itself (parent + fast child) in matrix.c.
     matrix_task();
 
+#if HMK_SCAN_PROFILE
+    scan_profile_scope_t profile_diagnostic_scope;
+    scan_profile_scope_begin(&profile_diagnostic_scope,
+                             SCAN_PROFILE_TASK_MAIN_DIAGNOSTIC_MODE_TASK);
+#endif
     diagnostic_mode_task();
+#if HMK_SCAN_PROFILE
+    scan_profile_scope_end(&profile_diagnostic_scope);
+#endif
     if (diagnostic_mode_is_active()) {
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_t profile_housekeeping_scope;
+      scan_profile_scope_begin(&profile_housekeeping_scope,
+                               SCAN_PROFILE_TASK_MAIN_HOUSEKEEPING);
+#endif
       matrix_scan_housekeeping();
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_end(&profile_housekeeping_scope);
+#endif
 #if HMK_ENABLE_COMMAND_TASK
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_t profile_command_scope;
+      scan_profile_scope_begin(&profile_command_scope,
+                               SCAN_PROFILE_TASK_MAIN_COMMAND_DIRECT);
+#endif
       command_task();
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_end(&profile_command_scope);
+#endif
 #endif
     } else {
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_t profile_housekeeping_scope;
+      scan_profile_scope_begin(&profile_housekeeping_scope,
+                               SCAN_PROFILE_TASK_MAIN_HOUSEKEEPING);
+#endif
       matrix_scan_housekeeping();
+#if HMK_SCAN_PROFILE
+      scan_profile_scope_end(&profile_housekeeping_scope);
+#endif
+      // micro_scheduler_run() accounts for itself (parent + task children)
+      // in micro_scheduler.c.
       micro_scheduler_run();
     }
   }

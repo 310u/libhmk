@@ -94,6 +94,16 @@ void micro_scheduler_run(void);
 const scan_timing_histogram_t *
 micro_scheduler_get_timing_histogram(uint8_t index);
 
+/**
+ * @brief Clear task timing histograms and thinning counters
+ *
+ * Preserves last_run_us for every task and the round-robin start index, so
+ * task cadence and order are unchanged. A task that is executing when this
+ * is called (e.g. command_task handling a diagnostics reset) does not write
+ * its in-flight measurement back into the cleared histograms.
+ */
+void micro_scheduler_reset_timing_histograms(void);
+
 #ifdef __cplusplus
 }
 #endif

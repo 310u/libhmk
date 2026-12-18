@@ -104,6 +104,13 @@ void matrix_reset_scan_diagnostics(void) {
   matrix_diag_reset_count++;
 }
 
+void matrix_reset_scan_diagnostics_preserve_schedule(void) {
+  memset(&mock_matrix_diag, 0, sizeof(mock_matrix_diag));
+  matrix_diag_reset_count++;
+}
+
+void micro_scheduler_reset_timing_histograms(void) {}
+
 const kalman_config_t *matrix_get_kalman_config(void) {
   return &mock_kalman_config;
 }

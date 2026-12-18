@@ -18,6 +18,7 @@
 
 #include "at32f402_405.h"
 #include "analog_scan.h"
+#include "scan_profile.h"
 
 #if !defined(HMK_ADC_HW_TRIGGER)
 #define HMK_ADC_HW_TRIGGER 0
@@ -1180,12 +1181,19 @@ static inline void analog_note_mux_step(void) {
 #endif
 
 void DMA1_Channel1_IRQHandler(void) {
+#if HMK_SCAN_PROFILE
+  const uint32_t profile_start_cycle = scan_profile_isr_enter();
+#endif
 #if ANALOG_PHASE2_FAULT_HANDLING
   if (dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
     dma_flag_clear(DMA1_DTERR1_FLAG);
     dma_flag_clear(DMA1_FDT1_FLAG);
     analog_dma_error_count++;
     analog_fault_pending = true;
+#if HMK_SCAN_PROFILE
+    scan_profile_dma_isr_exit(profile_start_cycle,
+                              SCAN_PROFILE_DMA_IRQ_ERROR);
+#endif
     return;
   }
 #endif
@@ -1286,11 +1294,24 @@ void DMA1_Channel1_IRQHandler(void) {
                                    board_cycle_count() - start);
     }
 #endif
+#if HMK_SCAN_PROFILE
+    scan_profile_dma_isr_exit(profile_start_cycle,
+                              SCAN_PROFILE_DMA_IRQ_NORMAL);
+#endif
   }
+#if HMK_SCAN_PROFILE
+  else {
+    scan_profile_dma_isr_exit(profile_start_cycle,
+                              SCAN_PROFILE_DMA_IRQ_OTHER);
+  }
+#endif
 }
 
 #if ADC_NUM_MUX_INPUTS > 0
 void TMR6_GLOBAL_IRQHandler(void) {
+#if HMK_SCAN_PROFILE
+  const uint32_t profile_start_cycle = scan_profile_isr_enter();
+#endif
   if (tmr_interrupt_flag_get(TMR6, TMR_OVF_INT) == SET) {
     // Clear the timer overflow flag
     tmr_flag_clear(TMR6, TMR_OVF_INT);
@@ -1309,6 +1330,9 @@ void TMR6_GLOBAL_IRQHandler(void) {
     }
 #endif
   }
+#if HMK_SCAN_PROFILE
+  scan_profile_timer_isr_exit(profile_start_cycle);
+#endif
 }
 #endif
 

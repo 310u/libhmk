@@ -299,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           git_sha=$(git rev-parse HEAD)
-          for suffix in hw dma hw_dma; do
+          for suffix in hw dma hw_dma hw_profile hw_dma_profile; do
             env="mochiko40he_matrix_16k_${suffix}"
             staging=".pio/artifacts/${env}"
             mkdir -p "$staging"
@@ -310,6 +310,7 @@ jobs:
             {
               printf 'git_sha=%s\n' "$git_sha"
               printf 'env=%s\n' "$env"
+              printf 'clock_hz=216000000\n'
               printf 'build_flags:\n%s\n' "$flags"
             } > "${staging}/build-info.txt"
           done
@@ -350,6 +351,30 @@ jobs:
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma/SHA256SUMS
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma/build-info.txt
 
+      - name: Archive Matrix 16k HW Profile Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-profile
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_profile/mochiko40he_matrix_16k_hw_profile.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_profile/mochiko40he_matrix_16k_hw_profile.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_profile/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_profile/build-info.txt
+
+      - name: Archive Matrix 16k HW+DMA Profile Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-profile
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/mochiko40he_matrix_16k_hw_dma_profile.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/mochiko40he_matrix_16k_hw_dma_profile.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/build-info.txt
+
   release:
     name: Create Releast Draft
     if: github.ref_type == 'tag'
@@ -366,7 +391,9 @@ jobs:
           # Phase-2 comparison artifacts are CI-only; keep them out of releases.
           rm -rf firmware-mochiko40he-matrix-16k-hw \
             firmware-mochiko40he-matrix-16k-dma \
-            firmware-mochiko40he-matrix-16k-hw-dma
+            firmware-mochiko40he-matrix-16k-hw-dma \
+            firmware-mochiko40he-matrix-16k-hw-profile \
+            firmware-mochiko40he-matrix-16k-hw-dma-profile
           zip -r firmware.zip firmware-*
 
       - name: Create Release Draft

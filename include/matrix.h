@@ -477,6 +477,26 @@ const matrix_scan_diagnostics_t *matrix_get_scan_diagnostics(void);
 void matrix_reset_scan_diagnostics(void);
 
 /**
+ * @brief Reset matrix scan diagnostics without disturbing the schedule
+ *
+ * Same as matrix_reset_scan_diagnostics(), except the last-seen and
+ * next-processing generations are preserved so a diagnostics reset does not
+ * change which analog generation is processed next.
+ *
+ * @return None
+ */
+void matrix_reset_scan_diagnostics_preserve_schedule(void);
+
+/**
+ * @brief Get the next scheduled matrix processing generation
+ *
+ * Non-destructive read of the generation matrix_task() is waiting for.
+ *
+ * @return Next processing generation
+ */
+uint32_t matrix_get_next_processing_generation(void);
+
+/**
  * @brief Get a timing histogram by index
  *
  * Index 0 returns the fast scan duration histogram and index 1 returns the fast

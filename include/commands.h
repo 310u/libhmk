@@ -17,6 +17,7 @@
 
 #include "common.h"
 #include "eeconfig.h"
+#include "scan_profile.h"
 #include "scan_timing.h"
 #include "usb_descriptors.h"
 
@@ -92,6 +93,10 @@ typedef enum {
 
 #if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER
   COMMAND_GET_ADC_HW_FAILURE = 169,
+#endif
+
+#if HMK_SCAN_PROFILE
+  COMMAND_GET_SCAN_PROFILE = 170,
 #endif
   COMMAND_UNKNOWN = 255,
 } command_id_t;
