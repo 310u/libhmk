@@ -427,9 +427,7 @@ jobs:
         if: matrix.keyboard == 'mochiko40he'
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-mochiko40he-matrix-16k-hw-dma-lite \
-            firmware-mochiko40he-matrix-16k-hw-dma-audit \
-            firmware-mochiko40he-matrix-16k-hw-dma-mux
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite
           if-no-files-found: error
           path: |
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.bin
