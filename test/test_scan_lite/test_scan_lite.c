@@ -115,6 +115,27 @@ static void test_dma_anomaly_not_sampled(void) {
   TEST_ASSERT_TRUE((flags & SCAN_LITE_FLAG_SNAPSHOT_VALID) != 0u);
 }
 
+static void test_dma_snapshot_after_repeated_reset(void) {
+  uint8_t snapshot[SCAN_LITE_SNAPSHOT_BYTES];
+  scan_lite_dma_sample(0u, 999u);
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    scan_lite_reset_all();
+    (void)test_commit_snapshot(snapshot);
+    TEST_ASSERT_EQUAL_UINT32(
+        0u, test_get_u32(snapshot, SCAN_LITE_SNAPSHOT_STATE_FLAGS_OFFSET) &
+                SCAN_LITE_FLAG_READ_FAILED);
+    TEST_ASSERT_EQUAL_UINT32(
+        0u, test_get_u32(snapshot, SCAN_LITE_SNAPSHOT_DMA_SAMPLE_COUNT_OFFSET));
+
+    scan_lite_dma_sample(3u, 500u);
+    (void)test_commit_snapshot(snapshot);
+    TEST_ASSERT_EQUAL_UINT32(
+        1u, test_get_u32(snapshot, SCAN_LITE_SNAPSHOT_DMA_SAMPLE_COUNT_OFFSET));
+    TEST_ASSERT_EQUAL_UINT32(
+        500u, test_get_u32(snapshot, SCAN_LITE_SNAPSHOT_DMA_SAMPLE_SUM_OFFSET));
+  }
+}
+
 // Consistent DMA read: succeeds normally, fails (bounded) while the
 // sequence counter is stuck odd, as if the ISR never finished a sample.
 static void test_dma_consistent_read_and_failure(void) {
@@ -261,6 +282,7 @@ int main(void) {
   RUN_TEST(test_dma_thinning_63_and_step_rotation);
   RUN_TEST(test_dma_thinning_phase_shift);
   RUN_TEST(test_dma_anomaly_not_sampled);
+  RUN_TEST(test_dma_snapshot_after_repeated_reset);
   RUN_TEST(test_dma_consistent_read_and_failure);
   RUN_TEST(test_cycle_delta_wrap_and_threshold);
   RUN_TEST(test_fast_sample_pairs);
