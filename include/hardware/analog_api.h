@@ -223,6 +223,14 @@ uint16_t analog_read_raw(uint8_t index);
  */
 const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void);
 
+#if defined(HMK_ADC_CLOCK_AUDIT) && HMK_ADC_CLOCK_AUDIT || \
+    defined(HMK_ADC_MUX_TIMER_DMA) && HMK_ADC_MUX_TIMER_DMA
+#include "mux_dma.h"
+// Fill the runtime half of a command-172 snapshot (audit values and
+// counters live in mux_dma_state).
+void analog_mux_dma_snapshot_source(mux_dma_snapshot_source_t *source);
+#endif
+
 #if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER
 #include "hmk_adc_timing.h"
 const hmk_adc_failure_t *analog_get_hw_failure(void);

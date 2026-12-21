@@ -941,9 +941,10 @@ class ScanProfileTest(unittest.TestCase):
         appended = (
             list(scan_rate_diag.PROFILE_CSV_COLUMNS)
             + list(scan_rate_diag.LITE_CSV_COLUMNS)
+            + list(scan_rate_diag.MUX_CSV_COLUMNS)
         )
         self.assertEqual(header[len(legacy_columns):], appended)
-        # Profile and lite columns stay blank in legacy mode.
+        # Profile, lite and mux columns stay blank in legacy mode.
         self.assertEqual(rows[1][len(legacy_columns):],
                          [""] * len(appended))
         self.assertEqual(rows[2][len(legacy_columns):],
@@ -1662,7 +1663,8 @@ class ScanLiteTest(unittest.TestCase):
             header,
             list(scan_rate_diag.CSV_COLUMNS)
             + list(scan_rate_diag.PROFILE_CSV_COLUMNS)
-            + list(scan_rate_diag.LITE_CSV_COLUMNS),
+            + list(scan_rate_diag.LITE_CSV_COLUMNS)
+            + list(scan_rate_diag.MUX_CSV_COLUMNS),
         )
         self.assertEqual(rows[0]["lite_build_mode"], "L")
         self.assertEqual(rows[0]["dma_sample_count"], "")  # baseline
@@ -1739,6 +1741,702 @@ class ScanLiteTest(unittest.TestCase):
         self.assertEqual(task_rows[0]["calls_since_reset"], "100")
         self.assertEqual(task_rows[0]["sample_count_window"], "")
         self.assertEqual(task_rows[0]["measured"], "1")
+
+
+MUX_CLOCK_HZ = 216_000_000
+
+# Frozen Phase 3-C snapshot field order (48 u32LE), spelled out here so
+# a reordering in the implementation cannot pass unnoticed.
+MUX_FIELD_ORDER = (
+    "version", "mode", "state_flags", "reset_id", "snapshot_id",
+    "clock_hz", "hclk_hz", "pclk1_hz", "pclk2_hz", "tmr2_hz",
+    "adc_hz", "adc_div_field", "cctrl_after_div_set",
+    "cctrl_after_reset", "cctrl_after_reapply", "cctrl_after_cal",
+    "cctrl_runtime", "spt1_raw", "spt2_raw", "osq1_raw", "osq2_raw",
+    "osq3_raw", "seq_len", "sample_time_code", "tmr_period_n",
+    "tmr_compare_k", "requested_delay_us", "computed_wait_cycles",
+    "observed_wait_cycles", "gpio_dma_remaining", "adc_dma_remaining",
+    "half_count", "full_count", "irq_entries", "published_generations",
+    "rejected_frames", "error_count", "fallback_count", "fault_reason",
+    "max_isr_cycles", "full_scan_generation", "adc_start_path",
+    "matrix_scan_count", "missed_generation_count",
+    "device_cycle_count", "gpio_dma_error_count", "recovery_count",
+    "reserved0",
+)
+
+
+def mux_snapshot_bytes(scale=1, snapshot_id=1, reset_id=7, **overrides):
+    # One scale unit is a 1 s window at 216 MHz: 32000 published
+    # generations, 32000 half + 32000 full, 64000 IRQ entries.
+    fields = {
+        "version": 1,
+        "mode": 1,
+        "state_flags": 0b11,
+        "reset_id": reset_id,
+        "snapshot_id": snapshot_id,
+        "clock_hz": MUX_CLOCK_HZ,
+        "hclk_hz": MUX_CLOCK_HZ,
+        "pclk1_hz": 108_000_000,
+        "pclk2_hz": 216_000_000,
+        "tmr2_hz": 216_000_000,
+        "adc_hz": 54_000_000,
+        "adc_div_field": 3,
+        "cctrl_after_div_set": 0x11,
+        "cctrl_after_reset": 0x22,
+        "cctrl_after_reapply": 0x33,
+        "cctrl_after_cal": 0x44,
+        "cctrl_runtime": 0x55,
+        "spt1_raw": 1,
+        "spt2_raw": 2,
+        "osq1_raw": 3,
+        "osq2_raw": 4,
+        "osq3_raw": 5,
+        "seq_len": 8,
+        "sample_time_code": 6,
+        "tmr_period_n": 6750,
+        "tmr_compare_k": 100,
+        "requested_delay_us": 5,
+        "computed_wait_cycles": 1080,
+        "observed_wait_cycles": 0,  # unmeasured
+        "gpio_dma_remaining": 7,
+        "adc_dma_remaining": 3,
+        "half_count": 32000 * scale,
+        "full_count": 32000 * scale,
+        "irq_entries": 64000 * scale,
+        "published_generations": 32000 * scale,
+        "rejected_frames": 0,
+        "error_count": 0,
+        "fallback_count": 0,
+        "fault_reason": 0,
+        "max_isr_cycles": 500,
+        "full_scan_generation": 32000 * scale,
+        "adc_start_path": 1,
+        "matrix_scan_count": 16000 * scale,
+        "missed_generation_count": 0,
+        "device_cycle_count": scale * MUX_CLOCK_HZ,
+        "gpio_dma_error_count": 0,
+        "recovery_count": 0,
+        "reserved0": 0,
+    }
+    fields.update(overrides)
+    return struct.pack(
+        "<" + "I" * len(MUX_FIELD_ORDER),
+        *[fields[name] & 0xFFFFFFFF for name in MUX_FIELD_ORDER],
+    )
+
+
+def parsed_mux_snapshot(scale=1, snapshot_id=1, host=None, **overrides):
+    snapshot = scan_rate_diag.parse_mux_snapshot(
+        mux_snapshot_bytes(scale, snapshot_id, **overrides)
+    )
+    snapshot["host_timestamp_mid"] = host
+    return snapshot
+
+
+def mux_response(op, data=b"", page_index=0, page_count=1,
+                 snapshot_id=0, reset_id=7, version=1, data_bytes=None):
+    if data_bytes is None:
+        data_bytes = len(data)
+    header = struct.pack(
+        "<BBHHHII", version, op, page_index, page_count, data_bytes,
+        snapshot_id, reset_id,
+    )
+    payload = header + data.ljust(47, b"\x00")[:47]
+    return bytes([172]) + payload
+
+
+def mux_control_response(op, snapshot_id=0, reset_id=7, **overrides):
+    values = {
+        "features": 0x1F,  # supported|snapshot|reset|audit|mux_dma
+        "clock_hz": MUX_CLOCK_HZ,
+        "state_flags": 0b11,
+        "snapshot_bytes": 192,
+        "max_pages": 5,
+        "mode": 1,
+        "period_n": 6750,
+    }
+    values.update(overrides)
+    data = struct.pack(
+        "<IIIIHBBI",
+        values["features"], values["clock_hz"], values["state_flags"],
+        values["snapshot_bytes"], values["max_pages"], values["mode"],
+        0, values["period_n"],
+    )
+    return mux_response(op, data, snapshot_id=snapshot_id,
+                        reset_id=reset_id)
+
+
+class FakeMuxDevice:
+    """Scripted command-172 device; each commit takes the next snapshot."""
+
+    def __init__(self, snapshots=(), reset_id=7, unsupported=False,
+                 mode=1, features=0x1F):
+        self.snapshots = list(snapshots)
+        self.reset_id = reset_id
+        self.unsupported = unsupported
+        self.mode = mode
+        self.features = features
+        self.commands = []
+        self.ops = []
+        self.queue = []
+        self.current = None
+        self.commit_count = 0
+        self.corrupt_commit_index = None
+        self.corrupt_page = None
+        self.missing_page = None
+        self.short_page = None
+        self.fail_page_op = False
+
+    def _control(self, op, snapshot_id=0, reset_id=None, mode=None):
+        return mux_control_response(
+            op, snapshot_id=snapshot_id,
+            reset_id=self.reset_id if reset_id is None else reset_id,
+            mode=self.mode if mode is None else mode,
+            features=self.features,
+        )
+
+    def write(self, report):
+        self.commands.append(report[1])
+        if self.unsupported:
+            self.queue.append(bytes([255]) + bytes(63))
+            return len(report)
+        payload = report[2:]
+        op = payload[0]
+        self.ops.append(op)
+        if op == 0:
+            snapshot_id = (
+                struct.unpack_from("<I", self.current, 16)[0]
+                if self.current else 0
+            )
+            self.queue.append(self._control(op, snapshot_id=snapshot_id))
+        elif op == 1:
+            self.reset_id += 1
+            self.current = None
+            self.queue.append(self._control(op))
+        elif op == 2:
+            index = min(self.commit_count, len(self.snapshots) - 1)
+            self.current = self.snapshots[index]
+            self.commit_count += 1
+            snapshot_id = struct.unpack_from("<I", self.current, 16)[0]
+            reset_id = struct.unpack_from("<I", self.current, 12)[0]
+            mode = struct.unpack_from("<I", self.current, 4)[0]
+            self.queue.append(self._control(
+                op, snapshot_id=snapshot_id, reset_id=reset_id, mode=mode))
+        elif op == 3:
+            if self.fail_page_op:
+                self.queue.append(bytes([255]) + bytes(63))
+                return len(report)
+            page_index, expected_id = struct.unpack_from("<HI", payload, 1)
+            snapshot_id = struct.unpack_from("<I", self.current, 16)[0]
+            reset_id = struct.unpack_from("<I", self.current, 12)[0]
+            assert expected_id == snapshot_id
+            header_snapshot_id = snapshot_id
+            header_page_index = page_index
+            if (
+                self.corrupt_commit_index == self.commit_count - 1
+                and self.corrupt_page == page_index
+            ):
+                header_snapshot_id = snapshot_id + 999
+            if self.missing_page == page_index:
+                header_page_index = page_index + 1
+            start = page_index * 47
+            data = self.current[start:start + 47]
+            data_bytes = len(data)
+            if self.short_page == page_index:
+                data_bytes = len(data) - 1
+                data = data[:data_bytes]
+            self.queue.append(mux_response(
+                op, data, page_index=header_page_index, page_count=5,
+                snapshot_id=header_snapshot_id, reset_id=reset_id,
+                data_bytes=data_bytes))
+        return len(report)
+
+    def read(self, size, timeout_ms):
+        return self.queue.pop(0)
+
+
+class FakeClock:
+    """Deterministic monotonic clock; sleep() advances it."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def fake_clock_patches(clock):
+    return (
+        patch.object(scan_rate_diag.time, "monotonic", clock.monotonic),
+        patch.object(scan_rate_diag.time, "sleep", clock.sleep),
+    )
+
+
+class ScanMuxTest(unittest.TestCase):
+    def mux_args(self, **overrides):
+        args = SimpleNamespace(
+            duration=1.0, interval=1.0, reset=False, max_gap=5.0,
+            csv=None, task_csv=None, histograms=False, mux_dma=True,
+        )
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_parse_control_and_snapshot(self):
+        self.assertEqual(
+            list(scan_rate_diag.MUX_SNAPSHOT_FIELDS), list(MUX_FIELD_ORDER)
+        )
+        control = scan_rate_diag.parse_mux_control(
+            mux_control_response(0, snapshot_id=42), 0
+        )
+        self.assertEqual(control["features"], 0x1F)
+        self.assertEqual(control["clock_hz"], MUX_CLOCK_HZ)
+        self.assertEqual(control["snapshot_bytes"], 192)
+        self.assertEqual(control["max_pages"], 5)
+        self.assertEqual(control["mode"], 1)
+        self.assertEqual(control["period_n"], 6750)
+        self.assertEqual(control["snapshot_id"], 42)
+
+        # C0 audit mode is backed by the audit feature alone.
+        control = scan_rate_diag.parse_mux_control(
+            mux_control_response(0, mode=0, features=0xF), 0
+        )
+        self.assertEqual(control["mode"], 0)
+
+        snapshot = parsed_mux_snapshot(scale=2, snapshot_id=42)
+        self.assertEqual(snapshot["mode"], 1)
+        self.assertEqual(snapshot["adc_hz"], 54_000_000)
+        self.assertEqual(snapshot["adc_div_field"], 3)
+        self.assertEqual(snapshot["cctrl_after_reset"], 0x22)
+        self.assertEqual(snapshot["cctrl_runtime"], 0x55)
+        self.assertEqual(snapshot["tmr_period_n"], 6750)
+        self.assertEqual(snapshot["tmr_compare_k"], 100)
+        self.assertEqual(snapshot["requested_delay_us"], 5)
+        self.assertEqual(snapshot["observed_wait_cycles"], 0)
+        self.assertEqual(snapshot["published_generations"], 64000)
+        self.assertEqual(snapshot["device_cycle_count"], 2 * MUX_CLOCK_HZ)
+        self.assertEqual(snapshot["full_scan_generation"], 64000)
+        self.assertEqual(snapshot["matrix_scan_count"], 32000)
+
+    def test_parse_rejects_bad_version_mode_and_layout(self):
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_mux_header(mux_response(0, version=2))
+        self.assertEqual(ctx.exception.reason, "unsupported_mux_version")
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_mux_snapshot(
+                mux_snapshot_bytes(version=2)
+            )
+        self.assertEqual(ctx.exception.reason, "unsupported_mux_version")
+
+        # Mode must be 0 (C0) or 1 (C1), in control and snapshot alike.
+        for parse in (
+            lambda: scan_rate_diag.parse_mux_control(
+                mux_control_response(0, mode=2), 0),
+            lambda: scan_rate_diag.parse_mux_snapshot(
+                mux_snapshot_bytes(mode=2)),
+        ):
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                parse()
+            self.assertEqual(ctx.exception.reason, "unsupported_mux_mode")
+
+        for overrides in (
+            {"snapshot_bytes": 191},
+            {"snapshot_bytes": 196},
+            {"max_pages": 4},
+            {"max_pages": 6},
+            # C1 without the mux_dma feature bit.
+            {"features": 0xF},
+            # C0 without the audit feature bit.
+            {"mode": 0, "features": 0x17},
+            # Without supported/snapshot.
+            {"features": 0x1C},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                    scan_rate_diag.parse_mux_control(
+                        mux_control_response(0, **overrides), 0
+                    )
+                self.assertEqual(
+                    ctx.exception.reason, "unsupported_mux_layout"
+                )
+
+    def test_fetch_snapshot_all_pages(self):
+        device = FakeMuxDevice([mux_snapshot_bytes(scale=3, snapshot_id=9)])
+        snapshot = scan_rate_diag.fetch_mux_snapshot(device)
+        self.assertEqual(snapshot["snapshot_id"], 9)
+        self.assertEqual(snapshot["published_generations"], 96000)
+        self.assertEqual(device.ops, [2] + [3] * 5)
+        self.assertEqual(set(device.commands), {172})
+
+    def test_page_missing_mixed_and_short(self):
+        for attribute, reason in (
+            ("missing_page", "page_missing"),
+            ("short_page", "page_short"),
+        ):
+            device = FakeMuxDevice(
+                [mux_snapshot_bytes(scale=1, snapshot_id=9)]
+            )
+            setattr(device, attribute, 2)
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.fetch_mux_snapshot(device)
+            self.assertEqual(ctx.exception.reason, reason)
+
+        # A page from another snapshot must not be mixed in.
+        device = FakeMuxDevice([mux_snapshot_bytes(scale=1, snapshot_id=9)])
+        device.corrupt_commit_index = 0
+        device.corrupt_page = 3
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_snapshot(device)
+        self.assertEqual(ctx.exception.reason, "snapshot_id_mismatch")
+
+        # A 255 to a page read is a window failure, not "unsupported".
+        device = FakeMuxDevice([mux_snapshot_bytes(scale=1, snapshot_id=9)])
+        device.fail_page_op = True
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_snapshot(device)
+        self.assertNotIsInstance(
+            ctx.exception, scan_rate_diag.MuxUnsupportedError
+        )
+        self.assertEqual(ctx.exception.reason, "page_read_failed")
+
+    def test_unsupported_firmware_255(self):
+        device = FakeMuxDevice(unsupported=True)
+        with self.assertRaises(scan_rate_diag.MuxUnsupportedError):
+            scan_rate_diag.mux_control(device, 0)
+
+        # run_mux_mode explains, exits nonzero and writes no CSV
+        # (unsupported values are never treated as zero).
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "mux.csv")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_mux_mode(
+                    FakeMuxDevice(unsupported=True),
+                    self.mux_args(csv=csv_path),
+                )
+            self.assertEqual(exit_code, 1)
+            self.assertIn("does not support", stderr.getvalue())
+            self.assertIn("--mux-dma", stderr.getvalue())
+            self.assertIn("172", stderr.getvalue())
+            self.assertFalse(os.path.exists(csv_path))
+
+    def test_valid_window_and_weighted_summary(self):
+        snapshots = [
+            parsed_mux_snapshot(scale=1, snapshot_id=1, host=0.0),
+            parsed_mux_snapshot(scale=2, snapshot_id=2, host=1.0),
+            # 2 s window with the same counter deltas as the 1 s one.
+            parsed_mux_snapshot(
+                scale=3, snapshot_id=3, host=3.0,
+                device_cycle_count=4 * MUX_CLOCK_HZ,
+            ),
+        ]
+        windows = scan_rate_diag.compute_mux_windows(snapshots)
+        window = windows[0]
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        self.assertAlmostEqual(window["host_dt"], 1.0)
+        self.assertAlmostEqual(window["device_dt"], 1.0)
+        self.assertEqual(window["delta_published"], 32000)
+        self.assertEqual(window["delta_half"], 32000)
+        self.assertEqual(window["delta_full"], 32000)
+        self.assertEqual(window["delta_irq"], 64000)
+        self.assertAlmostEqual(window["published_hz"], 32000.0)
+        self.assertAlmostEqual(window["half_hz"], 32000.0)
+        self.assertAlmostEqual(window["full_hz"], 32000.0)
+        self.assertAlmostEqual(window["irq_hz"], 64000.0)
+        self.assertIsNone(window["exclude_reason"])
+        self.assertTrue(windows[1]["valid"], windows[1]["invalid_reason"])
+        self.assertAlmostEqual(windows[1]["published_hz"], 16000.0)
+
+        summary = scan_rate_diag.summarize_mux(windows)
+        self.assertEqual(summary["valid_windows"], 2)
+        self.assertEqual(summary["mux_mode"], "C1")
+        self.assertAlmostEqual(summary["total_host_dt"], 3.0)
+        # Total delta / total valid time, not mean(32000, 16000).
+        self.assertAlmostEqual(summary["published_hz"], 64000 / 3.0)
+        self.assertNotAlmostEqual(summary["published_hz"], 24000.0)
+        self.assertAlmostEqual(summary["irq_hz"], 128000 / 3.0)
+
+        empty = scan_rate_diag.summarize_mux([])
+        self.assertEqual(empty["valid_windows"], 0)
+        self.assertIsNone(empty["published_hz"])
+
+    def test_window_exclusion_reasons(self):
+        previous = parsed_mux_snapshot(scale=1, snapshot_id=1, host=0.0)
+        cases = [
+            ("reset_id_changed", dict(reset_id=8)),
+            ("mode_changed", dict(mode=0)),
+            ("clock_hz_changed", dict(clock_hz=200_000_000)),
+            ("fault_latched",
+             dict(state_flags=0b11 | scan_rate_diag.MUX_STATE_FAULT_LATCHED)),
+            ("dma_error",
+             dict(state_flags=0b11 | scan_rate_diag.MUX_STATE_DMA_ERROR)),
+            ("hw_fallback",
+             dict(state_flags=0b11 | scan_rate_diag.MUX_STATE_HW_FALLBACK)),
+            ("clock_rejected",
+             dict(state_flags=0b11
+                  | scan_rate_diag.MUX_STATE_CLOCK_REJECTED)),
+            ("read_failed",
+             dict(state_flags=0b11 | scan_rate_diag.MUX_STATE_READ_FAILED)),
+            ("snapshot_invalid", dict(state_flags=0b10)),
+            ("error_count_increased", dict(error_count=1)),
+            ("fallback_count_increased", dict(fallback_count=1)),
+            ("rejected_frames_increased", dict(rejected_frames=1)),
+            ("counter_regression", dict(half_count=100)),
+            ("device_cycle_ambiguous",
+             dict(device_cycle_count=MUX_CLOCK_HZ + 2**31 + 1000)),
+            ("device_cycle_host_mismatch",
+             dict(device_cycle_count=MUX_CLOCK_HZ + MUX_CLOCK_HZ // 2)),
+        ]
+        for reason, overrides in cases:
+            with self.subTest(reason=reason):
+                current = parsed_mux_snapshot(
+                    scale=2, snapshot_id=2, host=1.0, **overrides
+                )
+                window = scan_rate_diag.compute_mux_window(
+                    previous, current
+                )
+                self.assertFalse(window["valid"])
+                self.assertIn(reason, window["reasons"])
+                self.assertEqual(window["exclude_reason"],
+                                 window["invalid_reason"])
+
+        # Duplicate and stale (regressed) snapshot ids are excluded.
+        for snapshot_id, reason in (
+            (1, "snapshot_id_duplicate"),
+            (0, "snapshot_id_regression"),
+        ):
+            current = parsed_mux_snapshot(
+                scale=2, snapshot_id=snapshot_id, host=1.0
+            )
+            window = scan_rate_diag.compute_mux_window(previous, current)
+            self.assertFalse(window["valid"])
+            self.assertIn(reason, window["reasons"])
+
+    def test_baseline_read_failed_is_retried(self):
+        snapshots = [
+            mux_snapshot_bytes(
+                scale=1, snapshot_id=1,
+                state_flags=0b11 | scan_rate_diag.MUX_STATE_READ_FAILED,
+            ),
+            mux_snapshot_bytes(scale=1, snapshot_id=2),
+        ]
+        device = FakeMuxDevice(snapshots)
+        baseline = scan_rate_diag.fetch_mux_baseline(device)
+        self.assertEqual(baseline["snapshot_id"], 2)
+        self.assertEqual(device.commit_count, 2)
+
+    def test_reset_flow_uses_mux_reset_and_baseline(self):
+        snapshots = [
+            mux_snapshot_bytes(scale=1, snapshot_id=10, reset_id=8),
+            mux_snapshot_bytes(scale=2, snapshot_id=11, reset_id=8),
+        ]
+        device = FakeMuxDevice(snapshots, reset_id=7)
+        clock = FakeClock()
+        monotonic_patch, sleep_patch = fake_clock_patches(clock)
+        with monotonic_patch, sleep_patch, redirect_stdout(io.StringIO()):
+            samples, windows = scan_rate_diag.collect_mux_samples(
+                device, duration=1.0, interval=1.0, reset=True,
+                max_gap=5.0,
+            )
+        # query, reset, baseline commit+pages, window commit+pages.
+        self.assertEqual(device.ops, [0, 1] + [2] + [3] * 5 + [2] + [3] * 5)
+        self.assertEqual(set(device.commands), {172})
+        self.assertEqual(samples[0]["mux"]["reset_id"], 8)
+        self.assertEqual(len(windows), 1)
+        self.assertTrue(windows[0]["valid"], windows[0]["invalid_reason"])
+        self.assertAlmostEqual(windows[0]["published_hz"], 32000.0)
+
+        # --reset without the reset feature bit fails before resetting.
+        device = FakeMuxDevice(snapshots, features=0x1B)
+        with redirect_stdout(io.StringIO()):
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.collect_mux_samples(
+                    device, duration=1.0, interval=1.0, reset=True,
+                )
+        self.assertEqual(ctx.exception.reason, "unsupported_mux_features")
+        self.assertEqual(device.ops, [0])
+
+    def test_failed_window_rebaselines(self):
+        snapshots = [
+            mux_snapshot_bytes(scale=1, snapshot_id=1),
+            mux_snapshot_bytes(scale=2, snapshot_id=2),
+            mux_snapshot_bytes(scale=3, snapshot_id=3),
+            mux_snapshot_bytes(scale=4, snapshot_id=4),
+        ]
+        device = FakeMuxDevice(snapshots)
+        device.corrupt_commit_index = 1  # first window fetch
+        device.corrupt_page = 0
+        clock = FakeClock()
+        monotonic_patch, sleep_patch = fake_clock_patches(clock)
+        with monotonic_patch, sleep_patch, redirect_stdout(io.StringIO()):
+            samples, windows = scan_rate_diag.collect_mux_samples(
+                device, duration=3.0, interval=1.0, reset=False,
+                max_gap=5.0,
+            )
+        self.assertEqual(len(samples), 4)
+        self.assertEqual([w["window_id"] for w in windows], [1, 3])
+        self.assertFalse(windows[0]["valid"])
+        self.assertEqual(windows[0]["exclude_reason"],
+                         "snapshot_id_mismatch")
+        self.assertTrue(windows[1]["valid"], windows[1]["invalid_reason"])
+        # The failed row has unknown values, not zeros.
+        self.assertIsNone(samples[1]["generation"])
+        self.assertIsNone(samples[1]["mux"])
+
+    def test_all_windows_invalid_is_failure(self):
+        fault = 0b11 | scan_rate_diag.MUX_STATE_FAULT_LATCHED
+        snapshots = [
+            mux_snapshot_bytes(scale=1, snapshot_id=1),
+            mux_snapshot_bytes(scale=2, snapshot_id=2,
+                               state_flags=fault, error_count=1),
+            mux_snapshot_bytes(scale=3, snapshot_id=3,
+                               state_flags=fault, error_count=2),
+        ]
+        clock = FakeClock()
+        monotonic_patch, sleep_patch = fake_clock_patches(clock)
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "mux.csv")
+            stderr = io.StringIO()
+            with (
+                monotonic_patch, sleep_patch,
+                redirect_stdout(io.StringIO()), redirect_stderr(stderr),
+            ):
+                exit_code = scan_rate_diag.run_mux_mode(
+                    FakeMuxDevice(snapshots),
+                    self.mux_args(duration=2.0, csv=csv_path),
+                )
+            self.assertEqual(exit_code, 1)
+            self.assertIn("all mux-dma windows were excluded",
+                          stderr.getvalue())
+            with open(csv_path, newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([row["valid"] for row in rows[1:]], ["0", "0"])
+            self.assertIn("fault_latched", rows[1]["exclude_reason"])
+            self.assertEqual(rows[1]["exclude_reason"],
+                             rows[1]["invalid_reason"])
+
+    def test_argparse_exclusion_and_task_csv(self):
+        for argv in (
+            ["prog", "--profile", "--mux-dma"],
+            ["prog", "--lite", "--mux-dma"],
+            ["prog", "--mux-dma", "--task-csv", "tasks.csv"],
+            ["prog", "--mux-dma", "--bootloader"],
+        ):
+            with self.subTest(argv=argv):
+                with patch("sys.argv", argv), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        scan_rate_diag.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_mux_csv_and_observed_blank(self):
+        previous = parsed_mux_snapshot(
+            scale=1, snapshot_id=1, host=0.0, observed_wait_cycles=999
+        )
+        current = parsed_mux_snapshot(scale=2, snapshot_id=2, host=1.0)
+        window = scan_rate_diag.compute_mux_window(previous, current)
+        samples = [
+            scan_rate_diag.make_mux_sample(previous),
+            scan_rate_diag.make_mux_sample(current, window=window),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "mux.csv")
+            scan_rate_diag.write_csv(csv_path, samples, [window])
+            with open(csv_path, newline="") as f:
+                reader = csv.DictReader(f)
+                header = reader.fieldnames
+                rows = list(reader)
+
+        self.assertEqual(
+            header,
+            list(scan_rate_diag.CSV_COLUMNS)
+            + list(scan_rate_diag.PROFILE_CSV_COLUMNS)
+            + list(scan_rate_diag.LITE_CSV_COLUMNS)
+            + list(scan_rate_diag.MUX_CSV_COLUMNS),
+        )
+        # Baseline: snapshot fields only, no window diff yet.
+        self.assertEqual(rows[0]["mode"], "1")
+        self.assertEqual(rows[0]["observed_wait_cycles"], "999")
+        self.assertEqual(rows[0]["delta_published"], "")
+        self.assertEqual(rows[0]["published_hz"], "")
+
+        self.assertEqual(rows[1]["reset_id"], "7")
+        self.assertEqual(rows[1]["snapshot_id"], "2")
+        self.assertEqual(rows[1]["clock_hz"], str(MUX_CLOCK_HZ))
+        self.assertEqual(rows[1]["mode"], "1")
+        self.assertEqual(rows[1]["state_flags"], "3")
+        self.assertEqual(rows[1]["device_cycle_count"],
+                         str(2 * MUX_CLOCK_HZ))
+        self.assertEqual(rows[1]["adc_hz"], "54000000")
+        self.assertEqual(rows[1]["adc_div_field"], "3")
+        self.assertEqual(rows[1]["cctrl_after_reset"], str(0x22))
+        self.assertEqual(rows[1]["cctrl_runtime"], str(0x55))
+        self.assertEqual(rows[1]["tmr_period_n"], "6750")
+        self.assertEqual(rows[1]["tmr_compare_k"], "100")
+        self.assertEqual(rows[1]["requested_delay_us"], "5")
+        # 0 means unmeasured: blank, never a measured zero.
+        self.assertEqual(rows[1]["observed_wait_cycles"], "")
+        self.assertEqual(rows[1]["gpio_dma_remaining"], "7")
+        self.assertEqual(rows[1]["adc_dma_remaining"], "3")
+        self.assertEqual(rows[1]["half_count"], "64000")
+        self.assertEqual(rows[1]["full_count"], "64000")
+        self.assertEqual(rows[1]["irq_entries"], "128000")
+        self.assertEqual(rows[1]["published_generations"], "64000")
+        self.assertEqual(rows[1]["rejected_frames"], "0")
+        self.assertEqual(rows[1]["error_count"], "0")
+        self.assertEqual(rows[1]["fallback_count"], "0")
+        self.assertEqual(rows[1]["fault_reason"], "0")
+        self.assertEqual(rows[1]["max_isr_cycles"], "500")
+        self.assertEqual(rows[1]["full_scan_generation"], "64000")
+        self.assertEqual(rows[1]["adc_start_path"], "1")
+        self.assertEqual(rows[1]["delta_published"], "32000")
+        self.assertEqual(rows[1]["delta_half"], "32000")
+        self.assertEqual(rows[1]["delta_full"], "32000")
+        self.assertEqual(rows[1]["delta_irq"], "64000")
+        self.assertAlmostEqual(float(rows[1]["published_hz"]), 32000.0)
+        self.assertAlmostEqual(float(rows[1]["half_hz"]), 32000.0)
+        self.assertAlmostEqual(float(rows[1]["full_hz"]), 32000.0)
+        self.assertAlmostEqual(float(rows[1]["irq_hz"]), 64000.0)
+        self.assertEqual(rows[1]["valid"], "1")
+        self.assertEqual(rows[1]["exclude_reason"], "")
+        # Lite and profile-diff columns stay blank in mux rows.
+        self.assertEqual(rows[1]["lite_build_mode"], "")
+        self.assertEqual(rows[1]["dma_irq_count"], "")
+
+    def test_mux_single_snapshot_and_summary_notes(self):
+        device = FakeMuxDevice(
+            [mux_snapshot_bytes(scale=1, snapshot_id=5, mode=0)],
+            mode=0, features=0xF,
+        )
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_mode(
+                device, self.mux_args(duration=0)
+            )
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(device.ops, [0, 2] + [3] * 5)
+        self.assertIn("C0 (audit)", stdout.getvalue())
+        self.assertIn("N/A (unmeasured)", stdout.getvalue())
+
+        snapshots = [
+            mux_snapshot_bytes(scale=1, snapshot_id=1),
+            mux_snapshot_bytes(scale=2, snapshot_id=2),
+        ]
+        clock = FakeClock()
+        monotonic_patch, sleep_patch = fake_clock_patches(clock)
+        stdout = io.StringIO()
+        with monotonic_patch, sleep_patch, redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_mode(
+                FakeMuxDevice(snapshots), self.mux_args(duration=1.0)
+            )
+        self.assertEqual(exit_code, 0)
+        output = stdout.getvalue()
+        self.assertIn("C1 (mux DMA)", output)
+        self.assertIn("8x delta-G", output)
+        self.assertIn("not guaranteed", output)
+        self.assertIn("published_hz", output)
 
 
 if __name__ == "__main__":

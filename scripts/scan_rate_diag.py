@@ -23,6 +23,14 @@ build modes I/F/L) and estimates DMA body cost from stride samples;
 it is mutually exclusive with --profile.  Firmware without command 171
 (including D/Full diagnostic builds) answers 255 and --lite exits
 nonzero without treating any value as zero.
+
+--mux-dma uses the Phase 3-C mux DMA snapshot API (command 172, modes
+C0 audit / C1 mux DMA); it is mutually exclusive with --profile and
+--lite and cannot be combined with --task-csv.  Firmware without
+command 172 answers 255 and --mux-dma exits nonzero without writing a
+CSV.  C1 rates are direct published/half/full/irq counter deltas over
+host time; the command-171 8x delta-G DMA estimate is not used.  This
+measurement does not guarantee Raw 32 kHz / Actual 16 kHz.
 """
 
 import argparse
@@ -46,6 +54,7 @@ COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168
 COMMAND_GET_ADC_HW_FAILURE = 169
 COMMAND_SCAN_PROFILE = 170
 COMMAND_SCAN_PROFILE_LITE = 171
+COMMAND_GET_MUX_DMA = 172
 COMMAND_UNKNOWN = 255
 
 # Phase 3-A scan profile protocol (command 170).  Only used with --profile;
@@ -159,6 +168,102 @@ LITE_TASK_NAMES = (
     "scheduler_other",
 )
 
+# Phase 3-C mux DMA protocol (command 172).  Only used with --mux-dma;
+# firmware without it answers COMMAND_UNKNOWN (255) to the query.  The
+# request/response framing matches command 171: buf[0]=172, buf[1]=op,
+# page requests carry page_index u16LE + expected_snapshot_id u32LE,
+# and the 63-byte response payload is a 16-byte header plus up to 47
+# data bytes.  Query/reset/commit data is a 24-byte control block; the
+# snapshot is 48 u32LE fields (192 bytes) over 5 pages.
+MUX_VERSION = 1
+MUX_OP_QUERY = 0
+MUX_OP_RESET = 1
+MUX_OP_COMMIT = 2
+MUX_OP_PAGE = 3
+MUX_HEADER_SIZE = 16  # within the 63-byte payload, same shape as 171
+MUX_PAGE_DATA_SIZE = RAW_HID_EP_SIZE - 1 - MUX_HEADER_SIZE  # 47
+MUX_SNAPSHOT_BYTES = 192
+MUX_PAGE_COUNT = 5  # ceil(192 / 47)
+MUX_CONTROL_BYTES = 24
+# A device-cycle delta implying a device interval this far from the
+# host interval (relative, with an absolute floor for fetch latency)
+# means the u32 cycle counter wrapped more than once or is unusable.
+MUX_CYCLE_HOST_TOLERANCE = 0.20
+MUX_CYCLE_HOST_TOLERANCE_S = 0.05
+
+MUX_FEATURE_SUPPORTED = 1 << 0
+MUX_FEATURE_SNAPSHOT = 1 << 1
+MUX_FEATURE_RESET = 1 << 2
+MUX_FEATURE_AUDIT = 1 << 3
+MUX_FEATURE_MUX_DMA = 1 << 4
+
+MUX_STATE_SNAPSHOT_VALID = 1 << 0
+MUX_STATE_CLOCK_VALID = 1 << 1
+MUX_STATE_READ_FAILED = 1 << 2
+MUX_STATE_DMA_ERROR = 1 << 3
+MUX_STATE_HW_FALLBACK = 1 << 4
+MUX_STATE_FAULT_LATCHED = 1 << 5
+MUX_STATE_CLOCK_REJECTED = 1 << 6
+
+# mode: 0=C0 (audit), 1=C1 (mux DMA).
+MUX_MODE_LABELS = {0: "C0", 1: "C1"}
+MUX_MODE_DESCRIPTIONS = {
+    0: "C0 (audit)",
+    1: "C1 (mux DMA)",
+}
+
+# Snapshot field order (48 u32LE values, frozen protocol).
+MUX_SNAPSHOT_FIELDS = (
+    "version",
+    "mode",
+    "state_flags",
+    "reset_id",
+    "snapshot_id",
+    "clock_hz",
+    "hclk_hz",
+    "pclk1_hz",
+    "pclk2_hz",
+    "tmr2_hz",
+    "adc_hz",
+    "adc_div_field",
+    "cctrl_after_div_set",
+    "cctrl_after_reset",
+    "cctrl_after_reapply",
+    "cctrl_after_cal",
+    "cctrl_runtime",
+    "spt1_raw",
+    "spt2_raw",
+    "osq1_raw",
+    "osq2_raw",
+    "osq3_raw",
+    "seq_len",
+    "sample_time_code",
+    "tmr_period_n",
+    "tmr_compare_k",
+    "requested_delay_us",
+    "computed_wait_cycles",
+    "observed_wait_cycles",
+    "gpio_dma_remaining",
+    "adc_dma_remaining",
+    "half_count",
+    "full_count",
+    "irq_entries",
+    "published_generations",
+    "rejected_frames",
+    "error_count",
+    "fallback_count",
+    "fault_reason",
+    "max_isr_cycles",
+    "full_scan_generation",
+    "adc_start_path",
+    "matrix_scan_count",
+    "missed_generation_count",
+    "device_cycle_count",
+    "gpio_dma_error_count",
+    "recovery_count",
+    "reserved0",
+)
+
 HISTOGRAM_NAMES = (
     "fast_duration",
     "fast_period",
@@ -239,7 +344,55 @@ LITE_CSV_COLUMNS = (
     "lite_note",
 )
 
-ALL_CSV_COLUMNS = CSV_COLUMNS + PROFILE_CSV_COLUMNS + LITE_CSV_COLUMNS
+# Columns appended after the lite columns for --mux-dma windows.  The
+# legacy/profile/lite column order is unchanged; these stay blank in
+# other modes.  reset_id/snapshot_id/clock_hz reuse the profile columns
+# (elapsed_cycles carries the raw device_cycle_count), and valid /
+# exclude_reason reuse the legacy/profile columns.  The snapshot fields
+# come first, then the host-time window deltas and rates.
+# observed_wait_cycles is blank when the firmware reports 0 (unmeasured),
+# never a measured zero.
+MUX_CSV_COLUMNS = (
+    "mode",
+    "state_flags",
+    "device_cycle_count",
+    "adc_hz",
+    "adc_div_field",
+    "cctrl_after_reset",
+    "cctrl_runtime",
+    "tmr_period_n",
+    "tmr_compare_k",
+    "requested_delay_us",
+    "observed_wait_cycles",
+    "gpio_dma_remaining",
+    "adc_dma_remaining",
+    "half_count",
+    "full_count",
+    "irq_entries",
+    "published_generations",
+    "rejected_frames",
+    "error_count",
+    "fallback_count",
+    "fault_reason",
+    "max_isr_cycles",
+    "full_scan_generation",
+    "adc_start_path",
+    "delta_published",
+    "delta_half",
+    "delta_full",
+    "delta_irq",
+    "published_hz",
+    "half_hz",
+    "full_hz",
+    "irq_hz",
+)
+# Snapshot-backed prefix of MUX_CSV_COLUMNS; the rest are window diffs.
+MUX_SNAPSHOT_CSV_FIELDS = MUX_CSV_COLUMNS[:24]
+MUX_WINDOW_CSV_FIELDS = MUX_CSV_COLUMNS[24:]
+
+ALL_CSV_COLUMNS = (
+    CSV_COLUMNS + PROFILE_CSV_COLUMNS + LITE_CSV_COLUMNS + MUX_CSV_COLUMNS
+)
 
 # Longitudinal per-task CSV (--task-csv).  "calls" and the other count
 # columns without a suffix are window deltas; maximum values are never
@@ -982,6 +1135,350 @@ def lite_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
     if not flags & LITE_STATE_SNAPSHOT_VALID:
         return "snapshot_invalid"
     if not flags & LITE_STATE_CLOCK_VALID:
+        return "clock_invalid"
+    if snapshot["clock_hz"] <= 0:
+        return "clock_hz_zero"
+    return None
+
+
+class MuxUnsupportedError(ProfileError):
+    """Firmware answered 255 to command 172: no mux DMA support."""
+
+    def __init__(self):
+        super().__init__(
+            "mux_dma_unsupported",
+            "firmware does not support the mux DMA command "
+            f"{COMMAND_GET_MUX_DMA} (answered {COMMAND_UNKNOWN})",
+        )
+
+
+def mux_mode_label(mode) -> str:
+    return MUX_MODE_LABELS.get(mode, f"unknown({mode})")
+
+
+def mux_mode_description(mode, features=None) -> str:
+    """C0/C1 identification from mode, cross-checked by features."""
+    description = MUX_MODE_DESCRIPTIONS.get(mode, f"unknown mode {mode}")
+    if features is not None:
+        kinds = []
+        if features & MUX_FEATURE_AUDIT:
+            kinds.append("audit")
+        if features & MUX_FEATURE_MUX_DMA:
+            kinds.append("mux_dma")
+        description += (
+            f" [features: {'+'.join(kinds) if kinds else 'none'}]"
+        )
+    return description
+
+
+def _mux_read_response(device, timeout_ms: int = 1000,
+                       op: int = MUX_OP_QUERY) -> bytes:
+    data = device.read(RAW_HID_EP_SIZE, timeout_ms)
+    if not data:
+        raise ProfileError(
+            "timeout", "No response from device (timeout) for mux DMA"
+        )
+    if len(data) < RAW_HID_EP_SIZE:
+        raise ProfileError(
+            "short_response", f"Short mux DMA response: {len(data)} bytes"
+        )
+    response = bytes(data)
+    if response[0] == COMMAND_UNKNOWN:
+        # 255 to the initial query means no mux DMA support.  After a
+        # successful query the same answer means that operation failed
+        # (e.g. a page read whose expected snapshot_id no longer
+        # matches), which excludes the window instead of aborting as
+        # "unsupported".
+        if op == MUX_OP_QUERY:
+            raise MuxUnsupportedError()
+        reasons = {
+            MUX_OP_RESET: "reset_failed",
+            MUX_OP_COMMIT: "commit_failed",
+            MUX_OP_PAGE: "page_read_failed",
+        }
+        raise ProfileError(
+            reasons.get(op, "mux_op_failed"),
+            f"Mux DMA op {op} failed (firmware answered "
+            f"{COMMAND_UNKNOWN})",
+        )
+    if response[0] != COMMAND_GET_MUX_DMA:
+        raise ProfileError(
+            "unexpected_command",
+            f"Unexpected response command id: {response[0]} "
+            f"(expected {COMMAND_GET_MUX_DMA})",
+        )
+    return response
+
+
+def parse_mux_header(response: bytes) -> dict:
+    """Parse the 16-byte page header inside the 63-byte payload."""
+    if len(response) < RAW_HID_EP_SIZE:
+        raise ProfileError(
+            "short_response", f"Short mux DMA response: {len(response)} bytes"
+        )
+    if response[0] == COMMAND_UNKNOWN:
+        raise MuxUnsupportedError()
+    if response[0] != COMMAND_GET_MUX_DMA:
+        raise ProfileError(
+            "unexpected_command",
+            f"Unexpected response command id: {response[0]} "
+            f"(expected {COMMAND_GET_MUX_DMA})",
+        )
+    payload = response[1:]
+    version, op, page_index, page_count, data_bytes, snapshot_id, reset_id = (
+        struct.unpack_from("<BBHHHII", payload, 0)
+    )
+    if version != MUX_VERSION:
+        raise ProfileError(
+            "unsupported_mux_version",
+            f"Unsupported mux DMA version: {version} "
+            f"(expected {MUX_VERSION})",
+        )
+    if data_bytes > MUX_PAGE_DATA_SIZE:
+        raise ProfileError(
+            "page_data_too_large",
+            f"Mux DMA page claims {data_bytes} data bytes "
+            f"(max {MUX_PAGE_DATA_SIZE})",
+        )
+    return {
+        "version": version,
+        "op": op,
+        "page_index": page_index,
+        "page_count": page_count,
+        "data_bytes": data_bytes,
+        "snapshot_id": snapshot_id,
+        "reset_id": reset_id,
+        "data": payload[MUX_HEADER_SIZE : MUX_HEADER_SIZE + data_bytes],
+    }
+
+
+def parse_mux_control(response: bytes, expected_op: int) -> dict:
+    """Parse a query/reset/commit response (24-byte control data).
+
+    Layout, mode, feature/mode consistency and the frozen snapshot
+    geometry (192 bytes, 5 pages) are validated strictly; anything else
+    is a different protocol than the one frozen for Phase 3-C.
+    """
+    header = parse_mux_header(response)
+    if header["op"] != expected_op:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {expected_op})",
+        )
+    if header["data_bytes"] != MUX_CONTROL_BYTES:
+        raise ProfileError(
+            "unsupported_mux_layout",
+            f"Mux DMA control data is {header['data_bytes']} bytes "
+            f"(expected {MUX_CONTROL_BYTES})",
+        )
+    features, clock_hz, state_flags, snapshot_bytes = struct.unpack_from(
+        "<IIII", header["data"], 0
+    )
+    max_pages, mode, reserved = struct.unpack_from(
+        "<HBB", header["data"], 16
+    )
+    period_n = struct.unpack_from("<I", header["data"], 20)[0]
+    control = {
+        "op": header["op"],
+        "page_index": header["page_index"],
+        "page_count": header["page_count"],
+        "snapshot_id": header["snapshot_id"],
+        "reset_id": header["reset_id"],
+        "features": features,
+        "clock_hz": clock_hz,
+        "state_flags": state_flags,
+        "snapshot_bytes": snapshot_bytes,
+        "max_pages": max_pages,
+        "mode": mode,
+        "reserved": reserved,
+        "period_n": period_n,
+    }
+    if mode not in MUX_MODE_LABELS:
+        raise ProfileError(
+            "unsupported_mux_mode",
+            f"Unsupported mux DMA mode: {mode} (expected 0=C0 or 1=C1)",
+        )
+    # The mode must be backed by its feature bit: C0 needs audit, C1
+    # needs mux_dma.  Both bits may be set; neither may contradict.
+    mode_feature = (
+        MUX_FEATURE_AUDIT if mode == 0 else MUX_FEATURE_MUX_DMA
+    )
+    required_features = (
+        MUX_FEATURE_SUPPORTED | MUX_FEATURE_SNAPSHOT | mode_feature
+    )
+    if (
+        snapshot_bytes != MUX_SNAPSHOT_BYTES
+        or max_pages != MUX_PAGE_COUNT
+        or features & required_features != required_features
+    ):
+        raise ProfileError(
+            "unsupported_mux_layout",
+            "Unsupported mux DMA layout: "
+            f"features=0x{features:08X} mode={mode} "
+            f"snapshot_bytes={snapshot_bytes} max_pages={max_pages} "
+            f"(expected features including 0x{required_features:08X}, "
+            f"{MUX_SNAPSHOT_BYTES} bytes, {MUX_PAGE_COUNT} pages)",
+        )
+    return control
+
+
+def mux_control(device, op: int, timeout_ms: int = 1000) -> dict:
+    send_command(device, COMMAND_GET_MUX_DMA, bytes([op]))
+    return parse_mux_control(_mux_read_response(device, timeout_ms, op), op)
+
+
+def parse_mux_snapshot(data: bytes) -> dict:
+    """Parse the reassembled 192-byte mux DMA snapshot (48 u32LE)."""
+    if len(data) < MUX_SNAPSHOT_BYTES:
+        raise ProfileError(
+            "short_snapshot",
+            f"Mux DMA snapshot too short: {len(data)} bytes "
+            f"(expected {MUX_SNAPSHOT_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_SNAPSHOT_FIELDS), data, 0
+    )
+    snapshot = dict(zip(MUX_SNAPSHOT_FIELDS, values))
+    if snapshot["version"] != MUX_VERSION:
+        raise ProfileError(
+            "unsupported_mux_version",
+            f"Unsupported mux DMA snapshot version: "
+            f"{snapshot['version']} (expected {MUX_VERSION})",
+        )
+    if snapshot["mode"] not in MUX_MODE_LABELS:
+        raise ProfileError(
+            "unsupported_mux_mode",
+            f"Unsupported mux DMA snapshot mode: {snapshot['mode']} "
+            "(expected 0=C0 or 1=C1)",
+        )
+    # Aliases so the common/profile CSV columns can be reused; these
+    # are the raw values, not derived estimates.
+    snapshot["elapsed_cycles"] = snapshot["device_cycle_count"]
+    snapshot["generation"] = snapshot["full_scan_generation"]
+    snapshot["overload_missed"] = snapshot["missed_generation_count"]
+    snapshot["host_timestamp_mid"] = None
+    snapshot["fetch_round_trip_s"] = 0.0
+    snapshot["control"] = None
+    return snapshot
+
+
+def fetch_mux_snapshot(device, timeout_ms: int = 1000) -> dict:
+    """Commit one mux DMA snapshot and read all of its pages.
+
+    Every page must belong to the committed snapshot_id/reset_id;
+    mixed, missing, short or stale pages raise ProfileError with the
+    exclude reason.  The returned snapshot carries host_timestamp_mid
+    (midpoint of the commit request/response) and fetch_round_trip_s
+    for host-time rates.
+    """
+    fetch_start = time.monotonic()
+    send_command(device, COMMAND_GET_MUX_DMA, bytes([MUX_OP_COMMIT]))
+    commit_response = _mux_read_response(device, timeout_ms, MUX_OP_COMMIT)
+    commit_receive = time.monotonic()
+    control = parse_mux_control(commit_response, MUX_OP_COMMIT)
+    snapshot_id = control["snapshot_id"]
+    reset_id = control["reset_id"]
+
+    pages = []
+    for page_index in range(MUX_PAGE_COUNT):
+        payload = struct.pack("<BHI", MUX_OP_PAGE, page_index, snapshot_id)
+        send_command(device, COMMAND_GET_MUX_DMA, payload)
+        header = parse_mux_header(
+            _mux_read_response(device, timeout_ms, MUX_OP_PAGE)
+        )
+        if header["op"] != MUX_OP_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Mux DMA page op mismatch: got {header['op']} "
+                f"(expected {MUX_OP_PAGE})",
+            )
+        if header["snapshot_id"] != snapshot_id:
+            raise ProfileError(
+                "snapshot_id_mismatch",
+                f"Mux DMA page {page_index} belongs to snapshot "
+                f"{header['snapshot_id']} (expected {snapshot_id}); "
+                "pages from different snapshots must not be mixed",
+            )
+        if header["reset_id"] != reset_id:
+            raise ProfileError(
+                "reset_id_mismatch",
+                f"Mux DMA page {page_index} belongs to reset "
+                f"{header['reset_id']} (expected {reset_id})",
+            )
+        if header["page_count"] != MUX_PAGE_COUNT:
+            raise ProfileError(
+                "page_count_mismatch",
+                f"Mux DMA page_count {header['page_count']} "
+                f"(expected {MUX_PAGE_COUNT})",
+            )
+        if header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Mux DMA page missing/out of order: requested "
+                f"{page_index}, got {header['page_index']}",
+            )
+        expected_bytes = min(
+            MUX_PAGE_DATA_SIZE,
+            MUX_SNAPSHOT_BYTES - page_index * MUX_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Mux DMA page {page_index} has "
+                f"{header['data_bytes']} data bytes "
+                f"(expected {expected_bytes})",
+            )
+        pages.append(header["data"])
+
+    snapshot = parse_mux_snapshot(b"".join(pages))
+    if snapshot["snapshot_id"] != snapshot_id:
+        raise ProfileError(
+            "snapshot_id_mismatch",
+            f"Mux DMA snapshot body id {snapshot['snapshot_id']} does "
+            f"not match committed snapshot {snapshot_id}",
+        )
+    if snapshot["reset_id"] != reset_id:
+        raise ProfileError(
+            "reset_id_mismatch",
+            f"Mux DMA snapshot body reset_id {snapshot['reset_id']} "
+            f"does not match committed reset {reset_id}",
+        )
+    if snapshot["mode"] != control["mode"]:
+        raise ProfileError(
+            "mode_mismatch",
+            f"Mux DMA snapshot mode {snapshot['mode']} does not match "
+            f"commit mode {control['mode']}",
+        )
+    if snapshot["clock_hz"] != control["clock_hz"]:
+        raise ProfileError(
+            "clock_hz_mismatch",
+            f"Mux DMA snapshot clock_hz {snapshot['clock_hz']} does "
+            f"not match commit clock_hz {control['clock_hz']}",
+        )
+    snapshot["host_timestamp_mid"] = (fetch_start + commit_receive) / 2.0
+    snapshot["fetch_round_trip_s"] = time.monotonic() - fetch_start
+    snapshot["control"] = control
+    return snapshot
+
+
+def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
+    """Reason a mux DMA snapshot cannot serve as a baseline, or None.
+
+    Sticky error flags (DMA error, fallback, latched fault, ...) do
+    not make a baseline unusable by themselves; window validation
+    localizes them by flag/counter transitions.  A read failure, a
+    missing snapshot/clock validity flag or a zero clock means the
+    values themselves cannot be trusted.
+    """
+    flags = snapshot["state_flags"]
+    # READ_FAILED describes this capture, so neither endpoint of a
+    # delta (including the initial baseline) may carry it.
+    if flags & MUX_STATE_READ_FAILED:
+        return "read_failed"
+    if not flags & MUX_STATE_SNAPSHOT_VALID:
+        return "snapshot_invalid"
+    if not flags & MUX_STATE_CLOCK_VALID:
         return "clock_invalid"
     if snapshot["clock_hz"] <= 0:
         return "clock_hz_zero"
@@ -2159,6 +2656,221 @@ def summarize_lite(windows: list[dict]) -> dict:
     }
 
 
+# Cumulative mux DMA counters that must never regress within one reset
+# generation.  A regression means the generation changed under us (or a
+# counter wrapped, which cannot happen in a 30-60 s measurement), so
+# the window is excluded instead of wrapping the delta around.
+# Remaining-count and configuration fields are not cumulative and are
+# deliberately absent.
+MUX_COUNTER_FIELDS = (
+    "half_count",
+    "full_count",
+    "irq_entries",
+    "published_generations",
+    "rejected_frames",
+    "error_count",
+    "fallback_count",
+    "max_isr_cycles",
+    "full_scan_generation",
+    "matrix_scan_count",
+    "missed_generation_count",
+    "gpio_dma_error_count",
+    "recovery_count",
+)
+
+
+def compute_mux_window(
+    previous: dict,
+    current: dict,
+    window_id: int = 1,
+    max_gap: float | None = None,
+) -> dict:
+    """Diff two mux DMA snapshots from the same reset generation.
+
+    Rates are direct counter deltas over host time (the commit
+    midpoint interval); the device cycle counter is only a cross-check
+    that the window spans the time the host thinks it does.  In
+    particular the command-171 8x delta-G DMA estimate is never used
+    here.  Any integrity problem excludes the window with a reason
+    instead of silently repairing the numbers.
+    """
+    reasons = []
+
+    def exclude(reason):
+        if reason not in reasons:
+            reasons.append(reason)
+
+    prev_flags = previous["state_flags"]
+    cur_flags = current["state_flags"]
+
+    for snapshot in (previous, current):
+        issue = mux_snapshot_intrinsic_issue(snapshot)
+        if issue is not None:
+            exclude(issue)
+    for bit, reason in (
+        (MUX_STATE_DMA_ERROR, "dma_error"),
+        (MUX_STATE_HW_FALLBACK, "hw_fallback"),
+        (MUX_STATE_FAULT_LATCHED, "fault_latched"),
+        (MUX_STATE_CLOCK_REJECTED, "clock_rejected"),
+    ):
+        if _flag_newly_set(prev_flags, cur_flags, bit):
+            exclude(reason)
+    if current["reset_id"] != previous["reset_id"]:
+        exclude("reset_id_changed")
+    if current["mode"] != previous["mode"]:
+        exclude("mode_changed")
+    if current["clock_hz"] != previous["clock_hz"]:
+        exclude("clock_hz_changed")
+    if current["snapshot_id"] == previous["snapshot_id"]:
+        exclude("snapshot_id_duplicate")
+    elif current["snapshot_id"] < previous["snapshot_id"]:
+        exclude("snapshot_id_regression")
+
+    regression_fields = [
+        field
+        for field in MUX_COUNTER_FIELDS
+        if current[field] < previous[field]
+    ]
+    if regression_fields:
+        exclude("counter_regression")
+    for field, reason in (
+        ("error_count", "error_count_increased"),
+        ("fallback_count", "fallback_count_increased"),
+        ("rejected_frames", "rejected_frames_increased"),
+        ("gpio_dma_error_count", "gpio_dma_error_count_increased"),
+    ):
+        if current[field] > previous[field]:
+            exclude(reason)
+
+    host_dt = None
+    if (
+        previous.get("host_timestamp_mid") is not None
+        and current.get("host_timestamp_mid") is not None
+    ):
+        host_dt = current["host_timestamp_mid"] - previous["host_timestamp_mid"]
+        if host_dt <= 0:
+            exclude("non_positive_host_dt")
+        elif max_gap is not None and host_dt > max_gap:
+            exclude("long_gap")
+
+    clock_hz = current["clock_hz"]
+    d_device_cycles = uint32_delta(
+        current["device_cycle_count"], previous["device_cycle_count"]
+    )
+    device_dt = None
+    if d_device_cycles == 0:
+        exclude("device_cycle_zero")
+    elif d_device_cycles > 2**31:
+        # More than half the u32 range cannot be told apart from a
+        # backwards/reset cycle counter or multiple wraps.
+        exclude("device_cycle_ambiguous")
+    elif clock_hz > 0:
+        device_dt = d_device_cycles / clock_hz
+        if host_dt is not None and host_dt > 0:
+            tolerance = max(
+                MUX_CYCLE_HOST_TOLERANCE * host_dt,
+                MUX_CYCLE_HOST_TOLERANCE_S,
+            )
+            if abs(device_dt - host_dt) > tolerance:
+                exclude("device_cycle_host_mismatch")
+
+    def delta(field):
+        return current[field] - previous[field]
+
+    def rate(value):
+        return value / host_dt if host_dt is not None and host_dt > 0 else None
+
+    delta_published = delta("published_generations")
+    delta_half = delta("half_count")
+    delta_full = delta("full_count")
+    delta_irq = delta("irq_entries")
+
+    invalid_reason = ";".join(reasons) if reasons else None
+    return {
+        "window_id": window_id,
+        "dt": host_dt,
+        "host_dt": host_dt,
+        "device_dt": device_dt,
+        "d_device_cycles": d_device_cycles,
+        "mode": current["mode"],
+        "mux_mode": mux_mode_label(current["mode"]),
+        "reset_id": current["reset_id"],
+        "snapshot_id": current["snapshot_id"],
+        "clock_hz": clock_hz,
+        "delta_published": delta_published,
+        "delta_half": delta_half,
+        "delta_full": delta_full,
+        "delta_irq": delta_irq,
+        "published_hz": rate(delta_published),
+        "half_hz": rate(delta_half),
+        "full_hz": rate(delta_full),
+        "irq_hz": rate(delta_irq),
+        "valid": invalid_reason is None,
+        "invalid_reason": invalid_reason,
+        "exclude_reason": invalid_reason,
+        "reasons": reasons,
+        "regression_fields": regression_fields,
+        "tasks": [],
+    }
+
+
+def compute_mux_windows(
+    snapshots: list[dict], max_gap: float | None = None
+) -> list[dict]:
+    return [
+        compute_mux_window(previous, current, index + 1, max_gap)
+        for index, (previous, current) in enumerate(
+            zip(snapshots, snapshots[1:])
+        )
+    ]
+
+
+def summarize_mux(windows: list[dict]) -> dict:
+    """Recompute the summary from valid-window totals.
+
+    Rates are total counter deltas over total valid host time, never a
+    mean of per-window rates.
+    """
+    valid = [window for window in windows if window["valid"]]
+    total_host_dt = sum((window["host_dt"] or 0.0 for window in valid), 0.0)
+    total_device_dt = sum(
+        (window["device_dt"] or 0.0 for window in valid), 0.0
+    )
+    totals = {
+        field: sum(window[field] for window in valid)
+        for field in (
+            "delta_published",
+            "delta_half",
+            "delta_full",
+            "delta_irq",
+        )
+    }
+    modes = {window["mux_mode"] for window in valid}
+    return {
+        "valid_windows": len(valid),
+        "invalid_windows": len(windows) - len(valid),
+        "mux_mode": modes.pop() if len(modes) == 1 else None,
+        "total_dt": total_host_dt,
+        "total_host_dt": total_host_dt,
+        "total_device_dt": total_device_dt,
+        **totals,
+        "published_hz": (
+            totals["delta_published"] / total_host_dt
+            if total_host_dt > 0
+            else None
+        ),
+        "half_hz": (
+            totals["delta_half"] / total_host_dt if total_host_dt > 0 else None
+        ),
+        "full_hz": (
+            totals["delta_full"] / total_host_dt if total_host_dt > 0 else None
+        ),
+        "irq_hz": (
+            totals["delta_irq"] / total_host_dt if total_host_dt > 0 else None
+        ),
+    }
+
+
 def collect_matrix_samples(device, duration: float, interval: float) -> list[dict]:
     samples = []
     first_timestamp = None
@@ -2547,6 +3259,204 @@ def collect_lite_samples(device, duration: float, interval: float,
     return samples, windows
 
 
+def make_mux_sample(snapshot: dict | None, window: dict | None = None,
+                    error_reason: str | None = None,
+                    timestamp_mid: float | None = None,
+                    round_trip_s: float = 0.0) -> dict:
+    if snapshot is None:
+        # A failed fetch: values stay unknown (blank in CSV), never zero.
+        return {
+            "timestamp_mid": timestamp_mid,
+            "round_trip_s": round_trip_s,
+            "generation": None,
+            "matrix_scan_count": None,
+            "overload_missed": None,
+            "divider": None,
+            "mux": None,
+            "profile_window": window,
+            "profile_error_reason": error_reason,
+        }
+    return {
+        "timestamp_mid": snapshot.get("host_timestamp_mid"),
+        "round_trip_s": snapshot.get("fetch_round_trip_s", 0.0),
+        "generation": snapshot["full_scan_generation"],
+        "matrix_scan_count": snapshot["matrix_scan_count"],
+        "overload_missed": snapshot["missed_generation_count"],
+        "divider": None,
+        "mux": snapshot,
+        "profile_window": window,
+        "profile_error_reason": None,
+    }
+
+
+def fetch_mux_baseline(device, expected_reset_id: int | None = None,
+                       expected_mode: int | None = None,
+                       attempts: int = 3) -> dict:
+    """First usable mux DMA snapshot; pre-baseline waiting is not measured.
+
+    A baseline carrying read_failed (or another intrinsic issue) is
+    retried, mirroring fetch_lite_baseline, instead of poisoning the
+    first window.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            snapshot = fetch_mux_snapshot(device)
+        except MuxUnsupportedError:
+            raise
+        except ProfileError as exc:
+            last_error = exc
+        else:
+            if (
+                expected_reset_id is not None
+                and snapshot["reset_id"] != expected_reset_id
+            ):
+                last_error = ProfileError(
+                    "reset_id_mismatch",
+                    f"Baseline reset_id {snapshot['reset_id']} does not "
+                    f"match reset response {expected_reset_id}",
+                )
+            elif (
+                expected_mode is not None
+                and snapshot["mode"] != expected_mode
+            ):
+                last_error = ProfileError(
+                    "mode_mismatch",
+                    f"Baseline mode {snapshot['mode']} does not match "
+                    f"query mode {expected_mode}",
+                )
+            else:
+                issue = mux_snapshot_intrinsic_issue(snapshot)
+                if issue is None:
+                    return snapshot
+                last_error = ProfileError(
+                    issue, f"Baseline snapshot is not usable: {issue}"
+                )
+        if attempt + 1 < attempts:
+            time.sleep(0.05)
+    raise ProfileError(
+        last_error.reason if last_error else "baseline_failed",
+        f"Could not obtain a valid baseline snapshot: {last_error}",
+    )
+
+
+def collect_mux_samples(device, duration: float, interval: float,
+                        reset: bool = False,
+                        max_gap: float | None = None,
+                        on_window=None):
+    """Query (and optionally reset), baseline, then poll mux snapshots.
+
+    Returns (samples, windows).  A failed snapshot fetch excludes that
+    window with its reason and the next good snapshot becomes a fresh
+    baseline, so an excluded period is never folded into a later window.
+    """
+    control = mux_control(device, MUX_OP_QUERY)
+    if reset and not control["features"] & MUX_FEATURE_RESET:
+        raise ProfileError(
+            "unsupported_mux_features",
+            f"Firmware mux DMA features 0x{control['features']:08X} "
+            "lack the reset bit required by --reset",
+        )
+    print(
+        "Mux DMA: "
+        f"mode={mux_mode_description(control['mode'], control['features'])} "
+        f"features=0x{control['features']:08X} "
+        f"clock_hz={control['clock_hz']} "
+        f"state_flags=0x{control['state_flags']:08X} "
+        f"snapshot_bytes={control['snapshot_bytes']} "
+        f"max_pages={control['max_pages']} "
+        f"period_n={control['period_n']}"
+    )
+    expected_reset_id = None
+    if reset:
+        reset_control = mux_control(device, MUX_OP_RESET)
+        if reset_control["mode"] != control["mode"]:
+            raise ProfileError(
+                "mode_mismatch",
+                f"Mux DMA mode changed across reset: "
+                f"{control['mode']} -> {reset_control['mode']}",
+            )
+        expected_reset_id = reset_control["reset_id"]
+        print(f"Mux DMA counters reset (reset_id={expected_reset_id}).")
+
+    baseline = fetch_mux_baseline(
+        device, expected_reset_id, expected_mode=control["mode"]
+    )
+    samples = [make_mux_sample(baseline)]
+    windows = []
+    if duration <= 0:
+        return samples, windows
+
+    previous = baseline
+    anchor = baseline.get("host_timestamp_mid") or time.monotonic()
+    window_id = 0
+    while window_id * interval < duration:
+        window_id += 1
+        delay = anchor + window_id * interval - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        attempt_start = time.monotonic()
+        try:
+            current = fetch_mux_snapshot(device)
+        except MuxUnsupportedError:
+            raise
+        except ProfileError as exc:
+            window = {
+                "window_id": window_id,
+                "valid": False,
+                "invalid_reason": exc.reason,
+                "exclude_reason": exc.reason,
+                "reasons": [exc.reason],
+                "tasks": [],
+            }
+            windows.append(window)
+            samples.append(
+                make_mux_sample(
+                    None,
+                    window=window,
+                    error_reason=exc.reason,
+                    timestamp_mid=attempt_start,
+                    round_trip_s=time.monotonic() - attempt_start,
+                )
+            )
+            previous = None
+            if on_window is not None:
+                on_window(window)
+            continue
+        if previous is None:
+            # Fresh baseline after an excluded window; no diff is taken
+            # across the gap.
+            issue = mux_snapshot_intrinsic_issue(current)
+            if issue is not None:
+                window = {
+                    "window_id": window_id,
+                    "valid": False,
+                    "invalid_reason": issue,
+                    "exclude_reason": issue,
+                    "reasons": [issue],
+                    "tasks": [],
+                }
+                windows.append(window)
+                samples.append(make_mux_sample(current, window=window))
+                if on_window is not None:
+                    on_window(window)
+                continue
+            samples.append(make_mux_sample(current))
+            previous = current
+            print(
+                f"[mux-dma] re-baseline snapshot_id={current['snapshot_id']} "
+                f"reset_id={current['reset_id']}"
+            )
+            continue
+        window = compute_mux_window(previous, current, window_id, max_gap)
+        windows.append(window)
+        samples.append(make_mux_sample(current, window=window))
+        previous = current
+        if on_window is not None:
+            on_window(window)
+    return samples, windows
+
+
 def _csv_cell(value):
     if value is None:
         return ""
@@ -2582,7 +3492,9 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                 sample["overload_missed"],
                 sample["divider"],
             ]
-            is_profile = "profile" in sample or "lite" in sample
+            is_profile = (
+                "profile" in sample or "lite" in sample or "mux" in sample
+            )
             if is_profile:
                 window = sample.get("profile_window")
             elif index == 0:
@@ -2608,7 +3520,9 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                     ]
                 )
             snapshot = (
-                sample.get("profile") or sample.get("lite")
+                sample.get("profile")
+                or sample.get("lite")
+                or sample.get("mux")
                 if is_profile
                 else None
             )
@@ -2678,6 +3592,21 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                 )
             else:
                 row.extend([""] * len(LITE_CSV_COLUMNS))
+            if snapshot is not None and "published_generations" in snapshot:
+                for field in MUX_SNAPSHOT_CSV_FIELDS:
+                    value = snapshot.get(field)
+                    if field == "observed_wait_cycles" and value == 0:
+                        # 0 means unmeasured, not a measured zero.
+                        value = None
+                    row.append(value)
+            else:
+                row.extend([""] * len(MUX_SNAPSHOT_CSV_FIELDS))
+            if window is not None and "delta_published" in window:
+                row.extend(
+                    window.get(field) for field in MUX_WINDOW_CSV_FIELDS
+                )
+            else:
+                row.extend([""] * len(MUX_WINDOW_CSV_FIELDS))
             writer.writerow([_csv_cell(value) for value in row])
 
 
@@ -2934,6 +3863,104 @@ def print_lite_summary(summary: dict):
         "  frac_windows_ge_15840   : "
         f"{_fmt(summary['frac_windows_ge_15840'], '.4f')}"
     )
+
+
+def print_mux_window(window: dict):
+    window_id = window.get("window_id", "?")
+    if not window.get("valid"):
+        print(
+            f"[mux-dma window {window_id}] INVALID "
+            f"exclude_reason={window.get('invalid_reason')}"
+        )
+        if "published_hz" not in window:
+            return
+    print(
+        f"[mux-dma window {window_id}] "
+        f"mode={window.get('mux_mode')} "
+        f"host_dt={_fmt(window.get('host_dt'), '.3f')}s "
+        f"device_dt={_fmt(window.get('device_dt'), '.3f')}s "
+        f"published={_fmt(window.get('published_hz'))}Hz "
+        f"half={_fmt(window.get('half_hz'))}Hz "
+        f"full={_fmt(window.get('full_hz'))}Hz "
+        f"irq={_fmt(window.get('irq_hz'))}Hz "
+        f"(deltas {window.get('delta_published')}/"
+        f"{window.get('delta_half')}/{window.get('delta_full')}/"
+        f"{window.get('delta_irq')})"
+    )
+
+
+def print_mux_snapshot(snapshot: dict):
+    print("=== Mux DMA Snapshot ===")
+    print(
+        f"  mode                  : "
+        f"{mux_mode_description(snapshot['mode'])}"
+    )
+    print(f"  reset_id              : {snapshot['reset_id']}")
+    print(f"  snapshot_id           : {snapshot['snapshot_id']}")
+    print(f"  state_flags           : 0x{snapshot['state_flags']:08X}")
+    print(f"  clock_hz              : {snapshot['clock_hz']}")
+    print(f"  adc_hz                : {snapshot['adc_hz']}")
+    print(f"  adc_div_field         : {snapshot['adc_div_field']}")
+    print(f"  cctrl_after_reset     : 0x{snapshot['cctrl_after_reset']:08X}")
+    print(f"  cctrl_runtime         : 0x{snapshot['cctrl_runtime']:08X}")
+    print(f"  tmr_period_n          : {snapshot['tmr_period_n']}")
+    print(f"  tmr_compare_k         : {snapshot['tmr_compare_k']}")
+    print(f"  requested_delay_us    : {snapshot['requested_delay_us']}")
+    observed = snapshot["observed_wait_cycles"]
+    print(
+        "  observed_wait_cycles  : "
+        + ("N/A (unmeasured)" if observed == 0 else str(observed))
+    )
+    print(f"  gpio_dma_remaining    : {snapshot['gpio_dma_remaining']}")
+    print(f"  adc_dma_remaining     : {snapshot['adc_dma_remaining']}")
+    print(f"  half_count            : {snapshot['half_count']}")
+    print(f"  full_count            : {snapshot['full_count']}")
+    print(f"  irq_entries           : {snapshot['irq_entries']}")
+    print(
+        f"  published_generations : {snapshot['published_generations']}"
+    )
+    print(f"  rejected_frames       : {snapshot['rejected_frames']}")
+    print(f"  error_count           : {snapshot['error_count']}")
+    print(f"  fallback_count        : {snapshot['fallback_count']}")
+    print(f"  fault_reason          : {snapshot['fault_reason']}")
+    print(f"  max_isr_cycles        : {snapshot['max_isr_cycles']}")
+    print(
+        f"  full_scan_generation  : {snapshot['full_scan_generation']}"
+    )
+    print(f"  adc_start_path        : {snapshot['adc_start_path']}")
+    print(f"  device_cycle_count    : {snapshot['device_cycle_count']}")
+
+
+def print_mux_summary(summary: dict):
+    print("=== Scan Rate Summary (mux-dma) ===")
+    print(f"  mode                    : {summary['mux_mode']}")
+    print(
+        "  time basis              : host time; device_cycle_count is "
+        "a cross-check only"
+    )
+    print(
+        "  note                    : C1 rates are direct counter "
+        "deltas; the command-171 8x delta-G DMA estimate is not used"
+    )
+    print(
+        "  note                    : Raw 32 kHz / Actual 16 kHz are "
+        "not guaranteed by this measurement"
+    )
+    print(f"  valid_windows           : {summary['valid_windows']}")
+    print(f"  invalid_windows         : {summary['invalid_windows']}")
+    print(f"  total_host_dt_s         : {_fmt(summary['total_host_dt'], '.6f')}")
+    print(
+        f"  total_device_dt_s       : "
+        f"{_fmt(summary['total_device_dt'], '.6f')}"
+    )
+    print(f"  delta_published         : {summary['delta_published']}")
+    print(f"  delta_half              : {summary['delta_half']}")
+    print(f"  delta_full              : {summary['delta_full']}")
+    print(f"  delta_irq               : {summary['delta_irq']}")
+    print(f"  published_hz            : {_fmt(summary['published_hz'])}")
+    print(f"  half_hz                 : {_fmt(summary['half_hz'])}")
+    print(f"  full_hz                 : {_fmt(summary['full_hz'])}")
+    print(f"  irq_hz                  : {_fmt(summary['irq_hz'])}")
 
 
 def print_scan_summary(summary: dict):
@@ -3246,6 +4273,55 @@ def run_lite_mode(device, args) -> int:
     return 0
 
 
+def run_mux_mode(device, args) -> int:
+    """--mux-dma measurement; returns the process exit code."""
+    try:
+        samples, windows = collect_mux_samples(
+            device,
+            args.duration,
+            args.interval,
+            reset=args.reset,
+            max_gap=getattr(args, "max_gap", None),
+            on_window=print_mux_window,
+        )
+    except MuxUnsupportedError:
+        print(
+            "Error: this firmware does not support the mux DMA "
+            f"command {COMMAND_GET_MUX_DMA} required by --mux-dma "
+            f"(it answered {COMMAND_UNKNOWN}). Flash a Phase 3-C "
+            "C0/C1 build, or re-run without --mux-dma. No mux DMA "
+            "values were treated as zero and no CSV was written.",
+            file=sys.stderr,
+        )
+        return 1
+    except ProfileError as exc:
+        print(f"Error: mux DMA failed ({exc.reason}): {exc}",
+              file=sys.stderr)
+        return 1
+
+    if args.csv:
+        write_csv(args.csv, samples, windows)
+
+    if args.duration <= 0:
+        print_mux_snapshot(samples[0]["mux"])
+        if getattr(args, "histograms", False):
+            print_histograms(query_histograms(device))
+        return 0
+
+    summary = summarize_mux(windows)
+    print_mux_summary(summary)
+    if getattr(args, "histograms", False):
+        print_histograms(query_histograms(device))
+    if summary["valid_windows"] == 0:
+        print(
+            "Error: all mux-dma windows were excluded; "
+            "this measurement is not valid.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Query libhmk keyboard scan-rate diagnostics via Raw HID"
@@ -3323,6 +4399,16 @@ def main():
         "build modes I/F/L); with --reset this performs the Lite reset "
         "instead of the legacy matrix/analog resets",
     )
+    profile_group.add_argument(
+        "--mux-dma",
+        action="store_true",
+        help="Use the Phase 3-C mux DMA snapshot API (command 172, "
+        "modes C0 audit / C1 mux DMA); with --reset this performs the "
+        "mux DMA reset instead of the legacy matrix/analog resets. "
+        "C1 rates are direct counter deltas over host time and do not "
+        "use the command-171 8x delta-G DMA estimate; Raw 32 kHz / "
+        "Actual 16 kHz are not guaranteed",
+    )
     parser.add_argument(
         "--task-csv",
         metavar="PATH",
@@ -3342,15 +4428,19 @@ def main():
             args.max_gap = max(3.0 * args.interval, 5.0)
     elif not args.max_gap > 0:
         parser.error("--max-gap must be > 0")
+    if getattr(args, "mux_dma", False) and getattr(args, "task_csv", None):
+        parser.error("--task-csv cannot be combined with --mux-dma")
     if getattr(args, "task_csv", None) and not (
         getattr(args, "profile", False) or getattr(args, "lite", False)
     ):
         parser.error("--task-csv requires --profile or --lite")
     if (
-        getattr(args, "profile", False) or getattr(args, "lite", False)
+        getattr(args, "profile", False)
+        or getattr(args, "lite", False)
+        or getattr(args, "mux_dma", False)
     ) and (args.bootloader or args.diagnostic_mode):
         parser.error(
-            "--profile/--lite cannot be combined with "
+            "--profile/--lite/--mux-dma cannot be combined with "
             "--bootloader/--diagnostic-mode"
         )
 
@@ -3401,6 +4491,12 @@ def main():
 
     if getattr(args, "lite", False):
         exit_code = run_lite_mode(device, args)
+        if exit_code:
+            raise SystemExit(exit_code)
+        return
+
+    if getattr(args, "mux_dma", False):
+        exit_code = run_mux_mode(device, args)
         if exit_code:
             raise SystemExit(exit_code)
         return

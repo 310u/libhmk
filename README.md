@@ -429,9 +429,13 @@ CI は `mochiko40he` 向け16kHz比較バリアントをビルドし、毎回個
 | **I** | `mochiko40he_matrix_16k_hw_dma_lite_irq` | `firmware-mochiko40he-matrix-16k-hw-dma-lite-irq` | `mochiko40he_matrix_16k_hw_dma_lite_irq.bin` | Lite (decimated) profile, IRQ side only (`dma_stride=63`) / lite（間引き）計測、IRQ側のみ（`dma_stride=63`） | Command 171 / `scan_rate_diag.py --lite` |
 | **F** | `mochiko40he_matrix_16k_hw_dma_lite_fg` | `firmware-mochiko40he-matrix-16k-hw-dma-lite-fg` | `mochiko40he_matrix_16k_hw_dma_lite_fg.bin` | Lite (decimated) profile, foreground side only (`fg_stride=16`) / lite（間引き）計測、foreground側のみ（`fg_stride=16`） | Command 171 / `scan_rate_diag.py --lite` |
 | **L** | `mochiko40he_matrix_16k_hw_dma_lite` | `firmware-mochiko40he-matrix-16k-hw-dma-lite` | `mochiko40he_matrix_16k_hw_dma_lite.bin` | Lite (decimated) profile, both sides (`dma_stride=63`, `fg_stride=16`) / lite（間引き）計測、両側（`dma_stride=63`、`fg_stride=16`） | Command 171 / `scan_rate_diag.py --lite` |
+| **C0** | `mochiko40he_matrix_16k_hw_dma_audit` | `firmware-mochiko40he-matrix-16k-hw-dma-audit` | `mochiko40he_matrix_16k_hw_dma_audit.bin` | Phase 3-C0: L route + ADC divider audit (divider re-applied after reset, readback validated <=28 MHz / <=PCLK2, startup refused otherwise) / Phase 3-C0。L経路＋ADC分周監査（リセット後に分周再設定・読戻し検証、超過・不明時は起動拒否） | Command 172 / `scan_rate_diag.py --mux-dma` (171 `--lite` also available) |
+| **C1** | `mochiko40he_matrix_16k_hw_dma_mux` | `firmware-mochiko40he-matrix-16k-hw-dma-mux` | `mochiko40he_matrix_16k_hw_dma_mux.bin` | Phase 3-C1: TMR2 overflow -> DMA2 CH1 GPIOC SCR ring, CH1 compare TRGOUT, 112-halfword ADC DMA; safe-side N=1944/K=540 at 216 MHz, Raw 32 kHz / Actual 16 kHz NOT guaranteed / Phase 3-C1。MUX切替DMA化、安全側周期、Raw32k/Actual16k未保証 | Command 172 / `scan_rate_diag.py --mux-dma` (171 DMA features not advertised) |
 
 > [!WARNING]
 > The Phase 3-A2 lite variants (I/F/L) are build-tested only and not yet validated on physical hardware.
+> The Phase 3-C C0/C1 variants are likewise build-tested only: TRGOUT waveform, DMA2 contention and ADC divider reset behaviour are not yet validated on physical hardware. C2 (`_mux_fast`) is not provided.
+> Phase 3-C の C0/C1 もビルド検証のみで、TRGOUT波形・DMA2競合・ADC分周リセット挙動は実機未確認です。C2（`_mux_fast`）は未提供です。
 > Phase 3-A2 の lite バリアント（I/F/L）はビルド検証のみで、実機未確認です。
 
 #### Phase 3-A2 measurement procedure / Phase 3-A2 測定手順概要

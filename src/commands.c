@@ -27,6 +27,7 @@
 #include "micro_scheduler.h"
 #include "profile_runtime.h"
 #include "rgb.h"
+#include "mux_dma.h"
 #include "scan_lite.h"
 #include "scan_profile.h"
 #include "trackball.h"
@@ -961,6 +962,54 @@ void command_process(const uint8_t *buf) {
           ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
       success = scan_lite_command_read_page(page_index, expected_snapshot_id,
                                             out_buf + 1);
+      break;
+    }
+    default: {
+      success = false;
+      break;
+    }
+    }
+    break;
+  }
+#endif
+#if HMK_MUX_DMA_ENABLED
+  case COMMAND_GET_MUX_DMA: {
+    // Same payload shape as commands 170/171.
+    switch (buf[1]) {
+    case MUX_DMA_OP_QUERY: {
+      success = mux_dma_command_query(out_buf + 1);
+      break;
+    }
+    case MUX_DMA_OP_RESET: {
+      matrix_reset_scan_diagnostics_preserve_schedule();
+      analog_reset_scan_diagnostics();
+      micro_scheduler_reset_timing_histograms();
+#if HMK_SCAN_LITE_ENABLED
+      scan_lite_reset_all();
+#endif
+      mux_dma_reset_diagnostics();
+      success = mux_dma_command_reset_response(out_buf + 1);
+      break;
+    }
+    case MUX_DMA_OP_COMMIT: {
+      matrix_refresh_scan_diagnostics();
+      const matrix_scan_diagnostics_t *matrix_diag =
+          matrix_get_scan_diagnostics();
+      mux_dma_snapshot_source_t source;
+      analog_mux_dma_snapshot_source(&source);
+      source.matrix_scan_count = matrix_diag->scan_count;
+      source.missed_generation_count = matrix_diag->missed_generation_count;
+      success = mux_dma_command_commit(&source, out_buf + 1);
+      break;
+    }
+    case MUX_DMA_OP_PAGE: {
+      const uint16_t page_index =
+          (uint16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
+      const uint32_t expected_snapshot_id =
+          (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) |
+          ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
+      success = mux_dma_command_read_page(page_index, expected_snapshot_id,
+                                          out_buf + 1);
       break;
     }
     default: {

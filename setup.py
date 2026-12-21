@@ -528,6 +528,28 @@ if __name__ == "__main__":
                     "-DHMK_SCAN_LITE_FG=1",
                 ],
             ),
+            # Phase 3-C: C0 clock-audit build (L route + divider audit,
+            # command 172) and C1 MUX timer-DMA build (no Lite IRQ, so
+            # command 171 DMA features are not advertised).  C2 _mux_fast
+            # is intentionally not provided yet.
+            (
+                "_hw_dma_audit",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_SCAN_LITE_IRQ=1",
+                    "-DHMK_SCAN_LITE_FG=1",
+                    "-DHMK_ADC_CLOCK_AUDIT=1",
+                ],
+            ),
+            (
+                "_hw_dma_mux",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_ADC_MUX_TIMER_DMA=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -610,6 +632,8 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma_lite_irq",
                     f"env:{keyboard}_matrix_16k_hw_dma_lite_fg",
                     f"env:{keyboard}_matrix_16k_hw_dma_lite",
+                    f"env:{keyboard}_matrix_16k_hw_dma_audit",
+                    f"env:{keyboard}_matrix_16k_hw_dma_mux",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -884,6 +908,14 @@ if __name__ == "__main__":
             "-DHMK_SCAN_LITE_IRQ=1",
             "-DHMK_SCAN_LITE_FG=1",
             "-DMATRIX_16K_TIMING_HISTOGRAM=1",
+        ],
+    )
+    pio_config["env:native_test_mux_dma"] = native_test_env(
+        "test_mux_dma",
+        "+<mux_dma.c>",
+        [
+            "-DHMK_ADC_MUX_TIMER_DMA=1",
+            "-DHMK_16K_EXPERIMENT_BOARD=1",
         ],
     )
     pio_config["env:native_test_adc_timing"] = native_test_env(

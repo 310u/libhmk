@@ -300,7 +300,8 @@ jobs:
           set -euo pipefail
           git_sha=$(git rev-parse HEAD)
           for suffix in hw dma hw_dma hw_profile hw_dma_profile \
-              hw_dma_lite_irq hw_dma_lite_fg hw_dma_lite; do
+              hw_dma_lite_irq hw_dma_lite_fg hw_dma_lite \
+              hw_dma_audit hw_dma_mux; do
             env="mochiko40he_matrix_16k_${suffix}"
             staging=".pio/artifacts/${env}"
             mkdir -p "$staging"
@@ -321,6 +322,8 @@ jobs:
               hw_dma_lite_irq) identifier=I;    dma_stride=63;  fg_stride=n/a ;;
               hw_dma_lite_fg)  identifier=F;    dma_stride=n/a; fg_stride=16 ;;
               hw_dma_lite)     identifier=L;    dma_stride=63;  fg_stride=16 ;;
+              hw_dma_audit)    identifier=C0;   dma_stride=63;  fg_stride=16 ;;
+              hw_dma_mux)      identifier=C1;   dma_stride=n/a; fg_stride=n/a ;;
               *) echo "unknown matrix 16k suffix: $suffix" >&2; exit 1 ;;
             esac
             {
@@ -424,13 +427,41 @@ jobs:
         if: matrix.keyboard == 'mochiko40he'
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-mochiko40he-matrix-16k-hw-dma-lite
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite \
+            firmware-mochiko40he-matrix-16k-hw-dma-audit \
+            firmware-mochiko40he-matrix-16k-hw-dma-mux
           if-no-files-found: error
           path: |
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.bin
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.elf
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/SHA256SUMS
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/build-info.txt
+
+      # Phase 3-C C0/C1 diagnostic builds, archived like D/L.  C2
+      # (_mux_fast) does not exist yet.
+      - name: Archive Matrix 16k HW+DMA Audit Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-audit
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_audit/mochiko40he_matrix_16k_hw_dma_audit.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_audit/mochiko40he_matrix_16k_hw_dma_audit.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_audit/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_audit/build-info.txt
+
+      - name: Archive Matrix 16k HW+DMA Mux Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-mux
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/mochiko40he_matrix_16k_hw_dma_mux.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/mochiko40he_matrix_16k_hw_dma_mux.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/build-info.txt
 
   release:
     name: Create Releast Draft

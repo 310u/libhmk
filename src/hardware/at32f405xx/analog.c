@@ -18,6 +18,7 @@
 
 #include "at32f402_405.h"
 #include "analog_scan.h"
+#include "mux_dma.h"
 #include "scan_lite.h"
 #include "scan_profile.h"
 
@@ -33,6 +34,14 @@
 #if HMK_ADC_HW_TRIGGER && (ADC_NUM_MUX_INPUTS != 5 || ADC_NUM_RAW_INPUTS != 2 || \
                            ADC_NUM_MUX_SELECT_PINS != 3 || defined(MOCHIKO_R22))
 #error "HMK_ADC_HW_TRIGGER requires 5 mux + 2 raw inputs, 3 select pins, non-R22"
+#endif
+#if HMK_MUX_DMA_ENABLED && (!HMK_ADC_HW_TRIGGER || !HMK_16K_EXPERIMENT_BOARD || \
+                            ADC_NUM_MUX_INPUTS != 5 || ADC_NUM_RAW_INPUTS != 2 || \
+                            ADC_NUM_MUX_SELECT_PINS != 3 || defined(MOCHIKO_R22))
+#error "Phase 3-C requires HW trigger, 5 mux + 2 raw, 3 select pins, non-R22"
+#endif
+#if HMK_ADC_MUX_TIMER_DMA && (HMK_SCAN_LITE_IRQ || HMK_SCAN_PROFILE)
+#error "C1 must not advertise the 171 DMA feature or Full profile"
 #endif
 #if HMK_ADC_HW_TRIGGER || HMK_ADC_DMA_FAST
 #include "hmk_adc_timing.h"
@@ -308,6 +317,22 @@ volatile m22_diagnostics analog_m22_diagnostics;
 // Buffer for DMA transfer
 __attribute__((aligned(8))) static volatile uint16_t
     adc_buffer[ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS];
+#if HMK_ADC_MUX_TIMER_DMA
+// C1: 2 frames x 8 steps x 7 ranks, half/full completion per frame.
+// Static SRAM, 4-byte aligned; never on the ISR stack.
+__attribute__((aligned(4))) static volatile uint16_t
+    analog_mux_frames[2][MUX_DMA_STEPS][MUX_DMA_LANES];
+static uint16_t analog_mux_staging[MUX_DMA_STEPS][MUX_DMA_LANES];
+static uint32_t analog_mux_scr_ring[MUX_DMA_STEPS];
+static volatile bool analog_mux_active = false;
+static volatile bool analog_mux_validated = false;
+static bool analog_mux_recovery_tried = false;
+static bool analog_mux_force_step_route = false;
+static uint32_t analog_mux_period_n = 0u;
+static uint32_t analog_mux_compare_k = 0u;
+static dma_init_type analog_mux_dma_struct;
+static tmr_output_config_type analog_mux_output_struct;
+#endif
 static analog_scan_diagnostics_t analog_scan_diagnostics;
 static volatile uint16_t analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
 #if MATRIX_16K_TIMING_HISTOGRAM
@@ -429,6 +454,68 @@ static void analog_update_mux_scan_delay_in_diagnostics(void) {
 }
 #endif
 
+#if HMK_MUX_DMA_ENABLED
+// Phase 3-C clock audit.  The historical order (divider set, then
+// adc_reset) is reproduced only to record both CCTRL values; the divider
+// is re-applied and validated before the ADC is enabled, so no conversion
+// ever runs on an unverified divider.  Returns false (startup refused)
+// when ADCCLK would exceed 28 MHz or PCLK2, or is unknown.
+static bool analog_mux_audit_clock(void) {
+  mux_dma_audit_t *audit = &mux_dma_state.audit;
+  crm_clocks_freq_type clocks;
+  crm_clocks_freq_get(&clocks);
+  audit->hclk_hz = clocks.ahb_freq;
+  audit->pclk1_hz = clocks.apb1_freq;
+  audit->pclk2_hz = clocks.apb2_freq;
+  audit->tmr2_hz = hmk_adc_timer_clock_hz(clocks.ahb_freq, clocks.apb1_freq);
+  audit->requested_delay_us = analog_mux_sample_delay_us;
+  audit->seq_len = ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS;
+  audit->sample_time_code = (uint32_t)ADC_NUM_SAMPLE_CYCLES;
+  audit->clock_valid = false;
+  audit->clock_rejected = false;
+
+  adc_clock_div_set(ADC_DIV_8);
+  audit->cctrl_after_div_set = ADCCOM->cctrl;
+  adc_reset(ADC1);
+  audit->cctrl_after_reset = ADCCOM->cctrl;
+  // Final order: clock enable -> ADC reset -> divider set -> readback.
+  adc_clock_div_set(ADC_DIV_8);
+  audit->cctrl_after_reapply = ADCCOM->cctrl;
+  audit->adc_div_field = ADCCOM->cctrl_bit.adcdiv;
+  uint32_t adc_hz = 0u;
+  if (audit->adc_div_field != (uint32_t)ADC_DIV_8 ||
+      !mux_dma_adc_clock_validate(audit->hclk_hz, audit->pclk2_hz,
+                                  audit->adc_div_field, &adc_hz)) {
+    audit->adc_hz = adc_hz;
+    audit->clock_rejected = true;
+    mux_dma_note_fault(MUX_DMA_FAULT_CLOCK_REJECTED);
+    return false;
+  }
+  audit->adc_hz = adc_hz;
+  audit->clock_valid = true;
+  return true;
+}
+
+static void analog_mux_audit_capture_config(void) {
+  mux_dma_audit_t *audit = &mux_dma_state.audit;
+  audit->spt1_raw = ADC1->spt1;
+  audit->spt2_raw = ADC1->spt2;
+  audit->osq1_raw = ADC1->osq1;
+  audit->osq2_raw = ADC1->osq2;
+  audit->osq3_raw = ADC1->osq3;
+}
+
+#if HMK_ADC_MUX_TIMER_DMA
+// Runtime pin check: C1 is wired for PC1/PC2/PC3 on one port only.
+static bool analog_mux_pins_ok(void) {
+  return analog_mux_scr_ready && analog_mux_scr_port == GPIOC &&
+         mux_select_pins[0] == GPIO_PINS_1 &&
+         mux_select_pins[1] == GPIO_PINS_2 &&
+         mux_select_pins[2] == GPIO_PINS_3;
+}
+#endif
+#endif // HMK_MUX_DMA_ENABLED
+
 #if defined(MOCHIKO_R22)
 static void analog_m22_record_adc(enum m22_fault_stage stage,
                                   uint8_t result) {
@@ -545,6 +632,12 @@ static bool analog_init_common(bool use_hw) {
 #if !HMK_ADC_HW_TRIGGER
   (void)use_hw;
 #endif
+#if HMK_ADC_MUX_TIMER_DMA
+  const bool mux_route = use_hw && !analog_mux_force_step_route;
+#else
+  const bool mux_route = false;
+  (void)mux_route;
+#endif
   adc_initialized = false;
 #if ADC_NUM_MUX_INPUTS > 0
   current_mux_channel = 0u;
@@ -562,6 +655,11 @@ static bool analog_init_common(bool use_hw) {
   // Enable peripheral clocks
   crm_periph_clock_enable(CRM_ADC1_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_DMA1_PERIPH_CLOCK, TRUE);
+#if HMK_ADC_MUX_TIMER_DMA
+  if (mux_route) {
+    crm_periph_clock_enable(CRM_DMA2_PERIPH_CLOCK, TRUE);
+  }
+#endif
   crm_periph_clock_enable(CRM_GPIOA_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_GPIOC_PERIPH_CLOCK, TRUE);
@@ -583,7 +681,13 @@ static bool analog_init_common(bool use_hw) {
   analog_dma_isr_thin_counter = 0u;
   analog_timer_isr_thin_counter = 0u;
 #endif
+#if HMK_ADC_MUX_TIMER_DMA
+  if (!mux_route) {
+    analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
+  }
+#else
   analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
+#endif
   analog_update_mux_scan_delay_in_diagnostics();
 #if ADC_NUM_MUX_INPUTS > 0
   analog_mux_delay_reconfigure_pending = false;
@@ -591,8 +695,16 @@ static bool analog_init_common(bool use_hw) {
 #endif
 
   // Initialize the ADC peripheral
+#if HMK_MUX_DMA_ENABLED
+  if (!analog_mux_audit_clock()) {
+    // Over-spec or unknown ADCCLK: refuse to start.  No conversion has
+    // run on the unverified divider.
+    return false;
+  }
+#else
   adc_clock_div_set(ADC_DIV_8);
   adc_reset(ADC1);
+#endif
   adc_base_default_para_init(&adc_base_struct);
   adc_base_struct.sequence_mode = TRUE;
   adc_base_struct.repeat_mode = FALSE;
@@ -658,6 +770,10 @@ static bool analog_init_common(bool use_hw) {
   }
 #endif
 
+#if HMK_MUX_DMA_ENABLED
+  analog_mux_audit_capture_config();
+#endif
+
   // Configure the ADC trigger source. The HW path keeps the external
   // trigger disabled until TMR2 is fully configured (tmr_base_init raises a
   // software overflow that must not reach the ADC).
@@ -675,9 +791,17 @@ static bool analog_init_common(bool use_hw) {
   // Initialize the DMA peripheral
   dma_reset(DMA1_CHANNEL1);
   dma_default_para_init(&dma_init_struct);
+#if HMK_ADC_MUX_TIMER_DMA
+  dma_init_struct.buffer_size =
+      mux_route ? MUX_DMA_FRAME_HALFWORDS
+                : (ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS);
+  dma_init_struct.memory_base_addr =
+      mux_route ? (uint32_t)analog_mux_frames : (uint32_t)adc_buffer;
+#else
   dma_init_struct.buffer_size = ADC_NUM_MUX_INPUTS + ADC_NUM_RAW_INPUTS;
-  dma_init_struct.direction = DMA_DIR_PERIPHERAL_TO_MEMORY;
   dma_init_struct.memory_base_addr = (uint32_t)adc_buffer;
+#endif
+  dma_init_struct.direction = DMA_DIR_PERIPHERAL_TO_MEMORY;
   dma_init_struct.memory_data_width = DMA_MEMORY_DATA_WIDTH_HALFWORD;
   dma_init_struct.memory_inc_enable = TRUE;
   dma_init_struct.peripheral_base_addr = (uint32_t)&ADC1->odt;
@@ -692,6 +816,11 @@ static bool analog_init_common(bool use_hw) {
   dmamux_init(DMA1MUX_CHANNEL1, DMAMUX_DMAREQ_ID_ADC1);
   // Enable DMA transfer complete interrupt
   dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, TRUE);
+#if HMK_ADC_MUX_TIMER_DMA
+  if (mux_route) {
+    dma_interrupt_enable(DMA1_CHANNEL1, DMA_HDT_INT, TRUE);
+  }
+#endif
 #if ANALOG_PHASE2_FAULT_HANDLING
   dma_interrupt_enable(DMA1_CHANNEL1, DMA_DTERR_INT, TRUE);
 #endif
@@ -711,11 +840,107 @@ static bool analog_init_common(bool use_hw) {
     crm_clocks_freq_get(&clocks);
     analog_hw_timer_hz =
         hmk_adc_timer_clock_hz(clocks.ahb_freq, clocks.apb1_freq);
+#if HMK_ADC_MUX_TIMER_DMA
+    if (mux_route) {
+      // C1: continuous TMR2.  Overflow requests DMA2 CH1 (GPIO SCR ring),
+      // CH1 compare drives TRGOUT into the ADC.  No TMR2 IRQ, no external
+      // pin AF change.  Initial safe-side timing: N=1944/K=540 at 216 MHz.
+      if (!analog_mux_pins_ok()) {
+        mux_dma_note_fault(MUX_DMA_FAULT_PIN_CONFIG);
+        return false;
+      }
+      uint32_t period_n = 0u;
+      uint32_t compare_k = 0u;
+      if (!mux_dma_timing(analog_hw_timer_hz, analog_mux_sample_delay_us,
+                          mux_dma_state.audit.adc_hz,
+                          (uint32_t)ADC_NUM_SAMPLE_CYCLES, &period_n,
+                          &compare_k)) {
+        mux_dma_note_fault(MUX_DMA_FAULT_STARTUP);
+        return false;
+      }
+      analog_mux_period_n = period_n;
+      analog_mux_compare_k = compare_k;
+      mux_dma_state.audit.tmr_period_n = period_n;
+      mux_dma_state.audit.tmr_compare_k = compare_k;
+      mux_dma_state.audit.computed_wait_cycles = compare_k;
+      uint8_t ring_order[MUX_DMA_STEPS];
+      mux_dma_ring_order(ring_order);
+      for (uint32_t i = 0u; i < MUX_DMA_STEPS; i++) {
+        analog_mux_scr_ring[i] = analog_mux_scr_masks[ring_order[i]];
+      }
+      // CPU pre-sets step 0 while everything is stopped; the first compare
+      // acquires step 0 and the first overflow advances to step 1.
+      analog_mux_scr_port->scr = analog_mux_scr_masks[0];
+      current_mux_channel = 0u;
+
+      tmr_reset(TMR2);
+      tmr_counter_enable(TMR2, FALSE);
+      tmr_dma_request_enable(TMR2, TMR_OVERFLOW_DMA_REQUEST, FALSE);
+      tmr_base_init(TMR2, period_n - 1u, 0u);
+      tmr_cnt_dir_set(TMR2, TMR_COUNT_UP);
+      tmr_one_cycle_mode_enable(TMR2, FALSE);
+      tmr_output_default_para_init(&analog_mux_output_struct);
+      analog_mux_output_struct.oc_mode = TMR_OUTPUT_CONTROL_PWM_MODE_A;
+      analog_mux_output_struct.oc_output_state = FALSE;
+      analog_mux_output_struct.occ_output_state = FALSE;
+      tmr_output_channel_config(TMR2, TMR_SELECT_CHANNEL_1,
+                                &analog_mux_output_struct);
+      tmr_channel_value_set(TMR2, TMR_SELECT_CHANNEL_1, compare_k);
+      tmr_output_channel_buffer_enable(TMR2, TMR_SELECT_CHANNEL_1, FALSE);
+      tmr_primary_mode_select(TMR2, TMR_PRIMARY_SEL_COMPARE);
+      tmr_interrupt_enable(TMR2, TMR_OVF_INT, FALSE);
+      tmr_interrupt_enable(TMR2, TMR_C1_INT, FALSE);
+      tmr_flag_clear(TMR2, TMR_OVF_FLAG);
+      tmr_flag_clear(TMR2, TMR_C1_INT);
+      tmr_counter_value_set(TMR2, 0u);
+
+      // GPIO ring DMA: memory -> GPIOC SCR, 32-bit, circular.  Only the
+      // transfer-error interrupt is enabled.
+      dma_reset(DMA2_CHANNEL1);
+      dma_default_para_init(&analog_mux_dma_struct);
+      analog_mux_dma_struct.buffer_size = MUX_DMA_STEPS;
+      analog_mux_dma_struct.direction = DMA_DIR_MEMORY_TO_PERIPHERAL;
+      analog_mux_dma_struct.memory_base_addr = (uint32_t)analog_mux_scr_ring;
+      analog_mux_dma_struct.memory_data_width = DMA_MEMORY_DATA_WIDTH_WORD;
+      analog_mux_dma_struct.memory_inc_enable = TRUE;
+      analog_mux_dma_struct.peripheral_base_addr =
+          (uint32_t)&analog_mux_scr_port->scr;
+      analog_mux_dma_struct.peripheral_data_width =
+          DMA_PERIPHERAL_DATA_WIDTH_WORD;
+      analog_mux_dma_struct.peripheral_inc_enable = FALSE;
+      analog_mux_dma_struct.priority = DMA_PRIORITY_HIGH;
+      analog_mux_dma_struct.loop_mode_enable = TRUE;
+      dma_init(DMA2_CHANNEL1, &analog_mux_dma_struct);
+      dmamux_enable(DMA2, TRUE);
+      dmamux_init(DMA2MUX_CHANNEL1, DMAMUX_DMAREQ_ID_TMR2_OVERFLOW);
+      dma_interrupt_enable(DMA2_CHANNEL1, DMA_FDT_INT, FALSE);
+      dma_interrupt_enable(DMA2_CHANNEL1, DMA_HDT_INT, FALSE);
+      dma_interrupt_enable(DMA2_CHANNEL1, DMA_DTERR_INT, TRUE);
+      dma_flag_clear(DMA2_FDT1_FLAG);
+      dma_flag_clear(DMA2_HDT1_FLAG);
+      dma_flag_clear(DMA2_DTERR1_FLAG);
+      dma_flag_clear(DMA2_GL1_FLAG);
+      NVIC_ClearPendingIRQ(DMA2_Channel1_IRQn);
+      NVIC_ClearPendingIRQ(DMA1_Channel1_IRQn);
+      dma_flag_clear(DMA1_HDT1_FLAG);
+      // Route TRGOUT only after the synthetic update was cleared; TMR2
+      // stays stopped through ADC enable and calibration.
+      adc_ordinary_conversion_trigger_set(
+          ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT, TRUE);
+      hw_stage = HMK_ADC_CAL_PREP_TIMEOUT;
+    } else
+#endif
+    {
     uint32_t period = 0u;
     if (!hmk_adc_hw_trigger_period(analog_hw_timer_hz,
                                    analog_mux_sample_delay_us, 0u, &period)) {
       return false;
     }
+#if HMK_MUX_DMA_ENABLED
+    mux_dma_state.audit.tmr_period_n = period + 1u;
+    mux_dma_state.audit.tmr_compare_k = 0u;
+    mux_dma_state.audit.computed_wait_cycles = period + 1u;
+#endif
     // Order matters: tmr_base_init software-triggers overflow to reload
     // PR/DIV, so it runs before TRGOUT selection and with the ADC external
     // trigger still disabled. No TMR2 interrupt is used.
@@ -733,6 +958,7 @@ static bool analog_init_common(bool use_hw) {
     adc_ordinary_conversion_trigger_set(
         ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT, TRUE);
     hw_stage = HMK_ADC_CAL_PREP_TIMEOUT;
+    }
   } else
 #endif
   {
@@ -757,6 +983,12 @@ static bool analog_init_common(bool use_hw) {
                   ANALOG_IRQ_SUBPRIORITY);
   nvic_irq_enable(DMA1_Channel1_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
                   ANALOG_IRQ_SUBPRIORITY);
+#if HMK_ADC_MUX_TIMER_DMA
+  if (mux_route) {
+    nvic_irq_enable(DMA2_Channel1_IRQn, ANALOG_IRQ_PREEMPT_PRIORITY,
+                    ANALOG_IRQ_SUBPRIORITY);
+  }
+#endif
 #if ADC_NUM_MUX_INPUTS > 0
 #if HMK_ADC_HW_TRIGGER
   if (!use_hw)
@@ -842,6 +1074,9 @@ static bool analog_init_common(bool use_hw) {
     }
   }
 
+#if HMK_MUX_DMA_ENABLED
+  mux_dma_state.audit.cctrl_after_cal = ADCCOM->cctrl;
+#endif
   // Enable DMA after ADC initialization
   dma_channel_enable(DMA1_CHANNEL1, TRUE);
 #if defined(MOCHIKO_R22)
@@ -853,6 +1088,16 @@ static bool analog_init_common(bool use_hw) {
     hw_stage = HMK_ADC_FIRST_SCAN_TIMEOUT;
     tmr_counter_value_set(TMR2, 0u);
     hw_first_start = board_cycle_count();
+#if HMK_ADC_MUX_TIMER_DMA
+    if (mux_route) {
+      // Publish state, arm both DMAs, start TMR2 last.
+      mux_dma_state.expect_half = true;
+      analog_mux_validated = false;
+      analog_mux_active = true;
+      dma_channel_enable(DMA2_CHANNEL1, TRUE);
+      tmr_dma_request_enable(TMR2, TMR_OVERFLOW_DMA_REQUEST, TRUE);
+    }
+#endif
     tmr_counter_enable(TMR2, TRUE);
   } else
 #endif
@@ -942,6 +1187,11 @@ static void analog_capture_hw_failure(void) {
 static void analog_phase2_stop(void) {
   NVIC_DisableIRQ(DMA1_Channel1_IRQn);
   NVIC_DisableIRQ(TMR6_GLOBAL_IRQn);
+#if HMK_ADC_MUX_TIMER_DMA
+  NVIC_DisableIRQ(DMA2_Channel1_IRQn);
+  analog_mux_active = false;
+  analog_mux_validated = false;
+#endif
 #if HMK_ADC_HW_TRIGGER
   analog_hw_active = false;
 #endif
@@ -952,7 +1202,24 @@ static void analog_phase2_stop(void) {
   adc_ordinary_conversion_trigger_set(ADC1, ADC12_ORDINARY_TRIG_TMR2TRGOUT,
                                       FALSE);
   tmr_counter_enable(TMR2, FALSE);
+#if HMK_ADC_MUX_TIMER_DMA
+  tmr_dma_request_enable(TMR2, TMR_OVERFLOW_DMA_REQUEST, FALSE);
+  // Bounded stop of the GPIO ring DMA after its request source is off.
+  dma_channel_enable(DMA2_CHANNEL1, FALSE);
+  for (uint32_t spin = 0u; spin < 1000u; spin++) {
+    if (DMA2_CHANNEL1->ctrl_bit.chen == 0u) {
+      break;
+    }
+  }
+  dma_interrupt_enable(DMA2_CHANNEL1, DMA_DTERR_INT, FALSE);
+  dma_flag_clear(DMA2_FDT1_FLAG);
+  dma_flag_clear(DMA2_HDT1_FLAG);
+  dma_flag_clear(DMA2_DTERR1_FLAG);
+  dma_flag_clear(DMA2_GL1_FLAG);
+  NVIC_ClearPendingIRQ(DMA2_Channel1_IRQn);
+#endif
   tmr_flag_clear(TMR2, TMR_OVF_FLAG);
+  tmr_flag_clear(TMR2, TMR_C1_INT);
 #endif
 #if ADC_NUM_MUX_INPUTS > 0
   tmr_counter_enable(TMR6, FALSE);
@@ -962,6 +1229,8 @@ static void analog_phase2_stop(void) {
 #endif
   dma_channel_enable(DMA1_CHANNEL1, FALSE);
   dma_interrupt_enable(DMA1_CHANNEL1, DMA_FDT_INT, FALSE);
+  dma_interrupt_enable(DMA1_CHANNEL1, DMA_HDT_INT, FALSE);
+  dma_flag_clear(DMA1_HDT1_FLAG);
   dma_interrupt_enable(DMA1_CHANNEL1, DMA_DTERR_INT, FALSE);
   dma_flag_clear(DMA1_FDT1_FLAG);
   dma_flag_clear(DMA1_DTERR1_FLAG);
@@ -984,6 +1253,35 @@ static bool analog_phase2_start_legacy(void) {
   analog_phase2_stop();
   return false;
 }
+#if HMK_ADC_MUX_TIMER_DMA
+// Both routes failed: release keys, centre the joystick axes, keep the
+// diagnostic command alive.  No automatic retry loop.
+static void analog_mux_publish_neutral(void) {
+  static const uint16_t neutral[MUX_DMA_LANES] = {0u, 0u, 0u, 0u,
+                                                  0u, 2048u, 2048u};
+  analog_scan_reset();
+  for (uint32_t step = 0u; step < MUX_DMA_STEPS; step++) {
+    analog_scan_store_samples(neutral, (uint8_t)step);
+  }
+  analog_scan_record_full_scan_generation();
+}
+// One recovery attempt on the divider-verified C0 per-step route.
+static bool analog_mux_recover_c0(uint16_t delay_us) {
+  analog_mux_force_step_route = true;
+  const bool ok = hmk_adc_try_hw(&analog_hw_active, analog_init_common);
+  analog_mux_force_step_route = false;
+  if (!ok) {
+    analog_phase2_stop();
+    analog_mux_publish_neutral();
+    return false;
+  }
+  hw_stage = HMK_ADC_RUNTIME_STALL;
+  analog_adc_start_path = 1u;
+  analog_set_mux_sample_delay_us(delay_us);
+  mux_dma_note_recovery();
+  return true;
+}
+#endif
 #endif
 
 void analog_init(void) {
@@ -993,7 +1291,23 @@ void analog_init(void) {
   }
   analog_m22_init_progress = 0u;
   (void)analog_init_common(NULL, NULL, NULL);
+#elif HMK_ADC_MUX_TIMER_DMA
+  mux_dma_init();
+  if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
+    hw_stage = HMK_ADC_RUNTIME_STALL;
+    analog_adc_start_path = 3u; // C1 mux timer-DMA route
+  } else {
+    analog_capture_hw_failure();
+    analog_phase2_stop();
+    analog_hw_fallback_count++;
+    mux_dma_note_fallback();
+    analog_mux_recovery_tried = true;
+    (void)analog_mux_recover_c0(analog_mux_sample_delay_us);
+  }
 #elif HMK_ADC_HW_TRIGGER
+#if HMK_MUX_DMA_ENABLED
+  mux_dma_init();
+#endif
   if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
     hw_stage = HMK_ADC_RUNTIME_STALL;
     analog_adc_start_path = 1u;
@@ -1001,6 +1315,9 @@ void analog_init(void) {
     analog_capture_hw_failure();
     analog_phase2_stop();
     analog_hw_fallback_count++;
+#if HMK_MUX_DMA_ENABLED
+    mux_dma_note_fallback();
+#endif
     analog_adc_start_path = 2u;
     (void)analog_phase2_start_legacy();
   }
@@ -1025,6 +1342,28 @@ enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
 
 void analog_task(void) {
 #if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
+#if HMK_ADC_MUX_TIMER_DMA
+  // hmkconf MUX wait change: stop at a safe boundary and reconfigure both
+  // DMAs and the phase; the period extends when the request does not fit.
+  if (analog_mux_active && analog_mux_delay_reconfigure_pending &&
+      !analog_fault_pending) {
+    const uint16_t delay_us = analog_mux_sample_delay_us;
+    analog_mux_delay_reconfigure_pending = false;
+    analog_phase2_stop();
+    analog_mux_sample_delay_us = delay_us;
+    if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
+      hw_stage = HMK_ADC_RUNTIME_STALL;
+      analog_adc_start_path = 3u;
+    } else {
+      analog_phase2_stop();
+      analog_hw_fallback_count++;
+      mux_dma_note_fallback();
+      analog_mux_recovery_tried = true;
+      (void)analog_mux_recover_c0(delay_us);
+    }
+    return;
+  }
+#endif
   if (!adc_initialized && !analog_fault_pending) {
     return;
   }
@@ -1048,11 +1387,37 @@ void analog_task(void) {
   }
   const uint16_t delay_us = analog_mux_sample_delay_us;
   const bool was_hw = analog_adc_start_path == 1u;
+#if HMK_ADC_MUX_TIMER_DMA
+  const bool was_mux = analog_adc_start_path == 3u;
+#else
+  const bool was_mux = false;
+#endif
 #if HMK_ADC_HW_TRIGGER
-  if (was_hw)
+  if (was_hw || was_mux)
     analog_capture_hw_failure();
 #endif
+  if (stalled && !analog_fault_pending) {
+#if HMK_MUX_DMA_ENABLED
+    mux_dma_note_fault(MUX_DMA_FAULT_TIMEOUT);
+#endif
+  }
   analog_phase2_stop();
+#if HMK_ADC_MUX_TIMER_DMA
+  if (was_mux) {
+    // Publish stopped above; recover once on the C0 route.
+    analog_hw_fallback_count++;
+    mux_dma_note_fallback();
+    if (!analog_mux_recovery_tried) {
+      analog_mux_recovery_tried = true;
+      (void)analog_mux_recover_c0(delay_us);
+    } else {
+      analog_mux_publish_neutral();
+    }
+  } else if (was_hw && analog_mux_recovery_tried) {
+    // C0 recovery route also failed: release keys, centre joystick.
+    analog_mux_publish_neutral();
+  } else
+#endif
   if (was_hw) {
     // HW path failed at runtime: fall back to TMR6 and mark the run so
     // performance results from it are excluded.
@@ -1106,6 +1471,27 @@ const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void) {
 #endif
   return &analog_scan_diagnostics;
 }
+
+#if HMK_MUX_DMA_ENABLED
+void analog_mux_dma_snapshot_source(mux_dma_snapshot_source_t *source) {
+  source->cctrl_runtime = ADCCOM->cctrl;
+#if HMK_ADC_MUX_TIMER_DMA
+  source->gpio_dma_remaining =
+      analog_mux_active ? dma_data_number_get(DMA2_CHANNEL1) : 0u;
+#else
+  source->gpio_dma_remaining = 0u;
+#endif
+  source->adc_dma_remaining = dma_data_number_get(DMA1_CHANNEL1);
+  source->full_scan_generation = analog_scan_get_full_scan_generation();
+  source->adc_start_path = analog_adc_start_path;
+  source->device_cycle_count = board_cycle_count();
+#if defined(F_CPU) && F_CPU > 0
+  source->clock_hz = (uint32_t)F_CPU;
+#else
+  source->clock_hz = 0u;
+#endif
+}
+#endif
 
 const scan_timing_histogram_t *analog_get_timing_histogram(uint8_t index) {
 #if MATRIX_16K_TIMING_HISTOGRAM
@@ -1181,7 +1567,90 @@ static inline void analog_note_mux_step(void) {
 }
 #endif
 
+#if HMK_ADC_MUX_TIMER_DMA
+// C1 block ISR: exclusive branch, the per-step MUX write / TMR2 restart /
+// 7-sample copy below never runs on this route.  Each half/full completion
+// is one full 8-step frame; only validated frames are published.
+static void analog_mux_dma_isr(void) {
+  const uint32_t start_cycle = board_cycle_count();
+  mux_dma_state.irq_entries++;
+  const bool error_flag = dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET;
+  const bool half_flag = dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET;
+  const bool full_flag = dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET;
+  const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
+  const uint32_t gpio_remaining = dma_data_number_get(DMA2_CHANNEL1);
+  dma_flag_clear(DMA1_DTERR1_FLAG);
+  dma_flag_clear(DMA1_HDT1_FLAG);
+  dma_flag_clear(DMA1_FDT1_FLAG);
+  dma_flag_clear(DMA1_GL1_FLAG);
+
+  const uint32_t fault = mux_dma_validate_irq(
+      error_flag, half_flag, full_flag, mux_dma_state.expect_half,
+      adc_remaining, gpio_remaining);
+  if (fault != MUX_DMA_FAULT_NONE || analog_fault_pending) {
+    mux_dma_state.rejected_frames++;
+    if (fault != MUX_DMA_FAULT_NONE) {
+      mux_dma_note_fault(fault);
+    }
+    analog_dma_error_count++;
+    analog_fault_pending = true;
+    return;
+  }
+  mux_dma_state.expect_half = !half_flag;
+  if (half_flag) {
+    mux_dma_state.half_count++;
+  } else {
+    mux_dma_state.full_count++;
+  }
+  const volatile uint16_t *completed =
+      &analog_mux_frames[half_flag ? 0u : 1u][0][0];
+  mux_dma_stage_frame(analog_mux_staging, completed);
+  // Overwrite guard: if the next completion already landed while copying,
+  // the staged frame may be torn; reject instead of publishing.
+  if (dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET ||
+      dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET ||
+      dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
+    mux_dma_state.rejected_frames++;
+    mux_dma_note_fault(MUX_DMA_FAULT_BOTH_FLAGS);
+    analog_dma_error_count++;
+    analog_fault_pending = true;
+    return;
+  }
+  for (uint32_t step = 0u; step < MUX_DMA_STEPS; step++) {
+    analog_scan_store_samples(analog_mux_staging[step], (uint8_t)step);
+  }
+  analog_record_full_scan_cycle(board_cycle_count());
+  analog_scan_record_full_scan_generation();
+  mux_dma_state.published_generations++;
+  analog_mux_validated = true;
+  adc_initialized = true;
+  const uint32_t elapsed = board_cycle_count() - start_cycle;
+  if (elapsed > mux_dma_state.max_isr_cycles) {
+    mux_dma_state.max_isr_cycles = elapsed;
+  }
+}
+
+void DMA2_Channel1_IRQHandler(void) {
+  if (dma_interrupt_flag_get(DMA2_DTERR1_FLAG) == SET) {
+    dma_flag_clear(DMA2_DTERR1_FLAG);
+    dma_flag_clear(DMA2_FDT1_FLAG);
+    dma_flag_clear(DMA2_HDT1_FLAG);
+    dma_flag_clear(DMA2_GL1_FLAG);
+    mux_dma_state.gpio_dma_error_count++;
+    mux_dma_note_fault(MUX_DMA_FAULT_GPIO_DMA_ERROR);
+    analog_dma_error_count++;
+    analog_fault_pending = true;
+  }
+}
+#endif // HMK_ADC_MUX_TIMER_DMA
+
 void DMA1_Channel1_IRQHandler(void) {
+#if HMK_ADC_MUX_TIMER_DMA
+  if (analog_mux_active) {
+    analog_mux_dma_isr();
+    return;
+  }
+#endif
 #if HMK_SCAN_PROFILE
   const uint32_t profile_start_cycle = scan_profile_isr_enter();
 #endif

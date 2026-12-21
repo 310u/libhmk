@@ -17,6 +17,7 @@
 
 #include "common.h"
 #include "eeconfig.h"
+#include "mux_dma.h"
 #include "scan_profile.h"
 #include "scan_timing.h"
 #include "usb_descriptors.h"
@@ -102,6 +103,10 @@ typedef enum {
 #if defined(HMK_SCAN_LITE_IRQ) && HMK_SCAN_LITE_IRQ || \
     defined(HMK_SCAN_LITE_FG) && HMK_SCAN_LITE_FG
   COMMAND_GET_SCAN_LITE = 171,
+#endif
+
+#if HMK_MUX_DMA_ENABLED
+  COMMAND_GET_MUX_DMA = 172,
 #endif
   COMMAND_UNKNOWN = 255,
 } command_id_t;
