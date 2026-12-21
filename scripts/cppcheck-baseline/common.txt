@@ -161,7 +161,7 @@ knownConditionTrueFalse:src/hardware/at32f405xx/timer.c:35
 constVariablePointer:src/hid.c:260
 unsignedLessThanZero:src/layout.c:251
 redundantInitialization:src/layout.c:356
-constVariablePointer:src/matrix.c:430
-knownConditionTrueFalse:src/matrix.c:761
+constVariablePointer:src/matrix.c:436
+knownConditionTrueFalse:src/matrix.c:770
 variableScope:src/rgb_animated.c:258
 constVariablePointer:src/xinput.c:565

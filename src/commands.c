@@ -27,6 +27,7 @@
 #include "micro_scheduler.h"
 #include "profile_runtime.h"
 #include "rgb.h"
+#include "scan_lite.h"
 #include "scan_profile.h"
 #include "trackball.h"
 #include "tusb.h"
@@ -823,6 +824,9 @@ void command_process(const uint8_t *buf) {
 #if HMK_SCAN_PROFILE
     scan_profile_reset_all();
 #endif
+#if HMK_SCAN_LITE_ENABLED
+    scan_lite_reset_all();
+#endif
     break;
   }
   case COMMAND_GET_ANALOG_SCAN_DIAGNOSTICS: {
@@ -843,6 +847,9 @@ void command_process(const uint8_t *buf) {
     analog_reset_scan_diagnostics();
 #if HMK_SCAN_PROFILE
     scan_profile_reset_all();
+#endif
+#if HMK_SCAN_LITE_ENABLED
+    scan_lite_reset_all();
 #endif
     break;
   }
@@ -899,6 +906,61 @@ void command_process(const uint8_t *buf) {
       success = scan_profile_command_read_page(page_index,
                                                expected_snapshot_id,
                                                out_buf + 1);
+      break;
+    }
+    default: {
+      success = false;
+      break;
+    }
+    }
+    break;
+  }
+#endif
+#if HMK_SCAN_LITE_ENABLED
+  case COMMAND_GET_SCAN_LITE: {
+    // Same payload shape as command 170: [0]=op, PAGE adds
+    // [1:3]=page_index u16LE, [3:7]=expected_snapshot_id u32LE.
+    switch (buf[1]) {
+    case SCAN_LITE_OP_QUERY: {
+      success = scan_lite_command_query(out_buf + 1);
+      break;
+    }
+    case SCAN_LITE_OP_RESET: {
+      matrix_reset_scan_diagnostics_preserve_schedule();
+      analog_reset_scan_diagnostics();
+      micro_scheduler_reset_timing_histograms();
+      scan_lite_reset_all();
+      success = scan_lite_command_reset_response(out_buf + 1);
+      break;
+    }
+    case SCAN_LITE_OP_COMMIT: {
+      matrix_refresh_scan_diagnostics();
+      const matrix_scan_diagnostics_t *matrix_diag =
+          matrix_get_scan_diagnostics();
+      const analog_scan_diagnostics_t *analog_diag =
+          analog_get_scan_diagnostics();
+      const scan_lite_snapshot_source_t source = {
+          .generation = matrix_diag->full_scan_generation,
+          .matrix_scan_count = matrix_diag->scan_count,
+          .missed_generation_count = matrix_diag->missed_generation_count,
+          .matrix_processing_divider =
+              matrix_diag->matrix_processing_divider,
+          .adc_start_path = analog_diag->adc_start_path,
+          .hw_fallback_count = analog_diag->hw_fallback_count,
+          .analog_dma_error_count = analog_diag->dma_error_count,
+          .diagnostic_mode_active = diagnostic_mode_is_active(),
+      };
+      success = scan_lite_command_commit(&source, out_buf + 1);
+      break;
+    }
+    case SCAN_LITE_OP_PAGE: {
+      const uint16_t page_index =
+          (uint16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
+      const uint32_t expected_snapshot_id =
+          (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) |
+          ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
+      success = scan_lite_command_read_page(page_index, expected_snapshot_id,
+                                            out_buf + 1);
       break;
     }
     default: {

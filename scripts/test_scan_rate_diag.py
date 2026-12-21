@@ -938,15 +938,16 @@ class ScanProfileTest(unittest.TestCase):
         header = rows[0]
         legacy_columns = list(scan_rate_diag.CSV_COLUMNS)
         self.assertEqual(header[:len(legacy_columns)], legacy_columns)
-        self.assertEqual(
-            header[len(legacy_columns):],
-            list(scan_rate_diag.PROFILE_CSV_COLUMNS),
+        appended = (
+            list(scan_rate_diag.PROFILE_CSV_COLUMNS)
+            + list(scan_rate_diag.LITE_CSV_COLUMNS)
         )
-        # Profile columns stay blank in legacy mode.
+        self.assertEqual(header[len(legacy_columns):], appended)
+        # Profile and lite columns stay blank in legacy mode.
         self.assertEqual(rows[1][len(legacy_columns):],
-                         [""] * len(scan_rate_diag.PROFILE_CSV_COLUMNS))
+                         [""] * len(appended))
         self.assertEqual(rows[2][len(legacy_columns):],
-                         [""] * len(scan_rate_diag.PROFILE_CSV_COLUMNS))
+                         [""] * len(appended))
 
     def test_profile_csv_and_task_csv(self):
         previous = parsed_snapshot(scale=1, snapshot_id=1, host=0.0)
@@ -1005,6 +1006,716 @@ class ScanProfileTest(unittest.TestCase):
         self.assertEqual(fast["delay_ge_period_count"], "3")
         self.assertEqual(fast["matrix_deadline_crossed_count"], "1")
         self.assertEqual(fast["budget_break_count"], "3")
+        # Lite append columns stay blank in profile task rows.
+        self.assertEqual(fast["sample_count_window"], "")
+        self.assertEqual(fast["mean_wall_cycles_sample"], "")
+        self.assertEqual(fast["measured"], "")
+        # Lite CSV columns stay blank in profile rows.
+        self.assertEqual(rows[1]["lite_build_mode"], "")
+        self.assertEqual(rows[1]["dma_body_pct_est"], "")
+
+
+LITE_CLOCK_HZ = 216_000_000
+
+
+def lite_snapshot_bytes(scale=1, snapshot_id=1, reset_id=7, **overrides):
+    # One scale unit is a 1 s window: elapsed 216M cycles, dG 32000,
+    # DMA sampled mean 500 cycles (508 samples/step), fast mean
+    # 5000 cycles.  scale=0 is a just-reset baseline.
+    fields = {
+        "cycle": scale * LITE_CLOCK_HZ,
+        "generation": 32000 * scale,
+        "matrix_scan_count": 16000 * scale,
+        "overload_missed": 0,
+        "divider": 2,
+        "clock_hz": LITE_CLOCK_HZ,
+        "state_flags": 0b11,
+        "reset_id": reset_id,
+        "snapshot_id": snapshot_id,
+        "adc_start_path": 1,
+        "hw_fallback_count": 0,
+        "analog_dma_error_count": 0,
+        "read_width_cycles": 100,
+        "diagnostic_mode": 0,
+        "dma_sample_count": 4064 * scale,
+        "dma_sample_cycles_sum": 2_032_000 * scale,
+        "dma_sample_max_since_reset": 600,
+        "dma_anomaly_count": 0,
+        "fast_sample_count": 1000 * scale,
+        "fast_duration_cycles_sum": 5_000_000 * scale,
+        "fast_duration_max_since_reset": 8000,
+        "fast_pair_count": 999 * scale,
+        "fast_period_cycles_sum": 13_500_000 * scale,
+        "fast_period_max_since_reset": 30000,
+        "fast_gap_cycles_sum": 8_500_000 * scale,
+        "fast_gap_max_since_reset": 20000,
+        "fast_period_gt_62p5_count": 250 * scale,
+    }
+    step_counts = overrides.pop(
+        "dma_step_sample_counts", [508 * scale] * 8
+    )
+    step_sums = overrides.pop(
+        "dma_step_sample_cycles_sums", [254_000 * scale] * 8
+    )
+    task_overrides = overrides.pop("task_overrides", {})
+    fields.update(overrides)
+    layout = [
+        ("cycle", 0), ("generation", 4), ("matrix_scan_count", 8),
+        ("overload_missed", 12), ("divider", 16), ("clock_hz", 20),
+        ("state_flags", 24), ("reset_id", 28), ("snapshot_id", 32),
+        ("adc_start_path", 36), ("hw_fallback_count", 40),
+        ("analog_dma_error_count", 44), ("read_width_cycles", 48),
+        ("diagnostic_mode", 52), ("dma_sample_count", 56),
+        ("dma_sample_cycles_sum", 60), ("dma_sample_max_since_reset", 64),
+        ("dma_anomaly_count", 132), ("fast_sample_count", 136),
+        ("fast_duration_cycles_sum", 140),
+        ("fast_duration_max_since_reset", 144), ("fast_pair_count", 148),
+        ("fast_period_cycles_sum", 152),
+        ("fast_period_max_since_reset", 156), ("fast_gap_cycles_sum", 160),
+        ("fast_gap_max_since_reset", 164),
+        ("fast_period_gt_62p5_count", 168),
+    ]
+    data = bytearray(364)
+    for name, offset in layout:
+        struct.pack_into("<I", data, offset, fields[name] & 0xFFFFFFFF)
+    for step in range(8):
+        struct.pack_into("<I", data, 68 + 4 * step,
+                         step_counts[step] & 0xFFFFFFFF)
+        struct.pack_into("<I", data, 100 + 4 * step,
+                         step_sums[step] & 0xFFFFFFFF)
+    for task_id in range(8):
+        base = 172 + task_id * 24
+        task = {
+            "calls": (100 + task_id * 10) * scale,
+            "sample_count": 50 * scale,
+            "sample_cycles_sum": 50_000 * scale,
+            "sample_max_since_reset": 2000 + task_id,
+            "budget_breaks": task_id * scale,
+            "flags": 1,
+        }
+        task.update(task_overrides.get(task_id, {}))
+        for offset, name in enumerate(
+            ("calls", "sample_count", "sample_cycles_sum",
+             "sample_max_since_reset", "budget_breaks", "flags")
+        ):
+            struct.pack_into("<I", data, base + 4 * offset,
+                             task[name] & 0xFFFFFFFF)
+    return bytes(data)
+
+
+def parsed_lite_snapshot(scale=1, snapshot_id=1, host=None, build_mode=3,
+                         **overrides):
+    snapshot = scan_rate_diag.parse_lite_snapshot(
+        lite_snapshot_bytes(scale, snapshot_id, **overrides)
+    )
+    snapshot["host_timestamp_mid"] = host
+    snapshot["build_mode"] = build_mode
+    return snapshot
+
+
+def lite_response(op, data=b"", page_index=0, page_count=1,
+                  snapshot_id=0, reset_id=7, version=1, data_bytes=None):
+    if data_bytes is None:
+        data_bytes = len(data)
+    header = struct.pack(
+        "<BBHHHII", version, op, page_index, page_count, data_bytes,
+        snapshot_id, reset_id,
+    )
+    payload = header + data.ljust(47, b"\x00")[:47]
+    return bytes([171]) + payload
+
+
+def lite_control_response(op, snapshot_id=0, reset_id=7, **overrides):
+    values = {
+        "features": 0x3F,  # supported|snapshot|reset|tasks|irq|fg
+        "clock_hz": LITE_CLOCK_HZ,
+        "state_flags": 0b11,
+        "snapshot_bytes": 364,
+        "max_pages": 8,
+        "task_count": 8,
+        "record_size": 24,
+        "build_mode": 3,
+        "dma_stride": 63,
+        "fg_stride": 16,
+    }
+    values.update(overrides)
+    data = struct.pack(
+        "<IIIIHBBBBBB",
+        values["features"], values["clock_hz"], values["state_flags"],
+        values["snapshot_bytes"], values["max_pages"], values["task_count"],
+        values["record_size"], values["build_mode"], values["dma_stride"],
+        values["fg_stride"], 0,
+    )
+    return lite_response(op, data, snapshot_id=snapshot_id,
+                         reset_id=reset_id)
+
+
+class FakeLiteDevice:
+    """Scripted command-171 device; each commit takes the next snapshot."""
+
+    def __init__(self, snapshots=(), reset_id=7, unsupported=False,
+                 build_mode=3):
+        self.snapshots = list(snapshots)
+        self.reset_id = reset_id
+        self.unsupported = unsupported
+        self.build_mode = build_mode
+        self.commands = []
+        self.ops = []
+        self.queue = []
+        self.current = None
+        self.commit_count = 0
+        self.corrupt_commit_index = None
+        self.corrupt_page = None
+        self.missing_page = None
+        self.short_page = None
+        self.fail_page_op = False
+        self.read_mode = None
+
+    def write(self, report):
+        self.commands.append(report[1])
+        if self.unsupported:
+            self.queue.append(bytes([255]) + bytes(63))
+            return len(report)
+        payload = report[2:]
+        op = payload[0]
+        self.ops.append(op)
+        if op == 0:
+            snapshot_id = (
+                struct.unpack_from("<I", self.current, 32)[0]
+                if self.current else 0
+            )
+            self.queue.append(lite_control_response(
+                op, snapshot_id=snapshot_id, reset_id=self.reset_id,
+                build_mode=self.build_mode))
+        elif op == 1:
+            self.reset_id += 1
+            self.current = None
+            self.queue.append(lite_control_response(
+                op, snapshot_id=0, reset_id=self.reset_id,
+                build_mode=self.build_mode))
+        elif op == 2:
+            index = min(self.commit_count, len(self.snapshots) - 1)
+            self.current = self.snapshots[index]
+            self.commit_count += 1
+            snapshot_id = struct.unpack_from("<I", self.current, 32)[0]
+            reset_id = struct.unpack_from("<I", self.current, 28)[0]
+            self.queue.append(lite_control_response(
+                op, snapshot_id=snapshot_id, reset_id=reset_id,
+                build_mode=self.build_mode))
+        elif op == 3:
+            if self.fail_page_op:
+                self.queue.append(bytes([255]) + bytes(63))
+                return len(report)
+            page_index, expected_id = struct.unpack_from("<HI", payload, 1)
+            snapshot_id = struct.unpack_from("<I", self.current, 32)[0]
+            reset_id = struct.unpack_from("<I", self.current, 28)[0]
+            assert expected_id == snapshot_id
+            header_snapshot_id = snapshot_id
+            header_page_index = page_index
+            if (
+                self.corrupt_commit_index == self.commit_count - 1
+                and self.corrupt_page == page_index
+            ):
+                header_snapshot_id = snapshot_id + 999
+            if self.missing_page == page_index:
+                header_page_index = page_index + 1
+            start = page_index * 47
+            data = self.current[start:start + 47]
+            data_bytes = len(data)
+            if self.short_page == page_index:
+                data_bytes = len(data) - 1
+                data = data[:data_bytes]
+            self.queue.append(lite_response(
+                op, data, page_index=header_page_index, page_count=8,
+                snapshot_id=header_snapshot_id, reset_id=reset_id,
+                data_bytes=data_bytes))
+        return len(report)
+
+    def read(self, size, timeout_ms):
+        if self.read_mode == "timeout":
+            return []
+        if self.read_mode == "short":
+            return bytes(10)
+        return self.queue.pop(0)
+
+
+class ScanLiteTest(unittest.TestCase):
+    def lite_args(self, **overrides):
+        args = SimpleNamespace(
+            duration=0.02, interval=0.01, reset=False, max_gap=None,
+            csv=None, task_csv=None, histograms=False, profile=False,
+            lite=True,
+        )
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_parse_control_snapshot_and_build_modes(self):
+        for build_mode, label in ((1, "I"), (2, "F"), (3, "L")):
+            control = scan_rate_diag.parse_lite_control(
+                lite_control_response(0, snapshot_id=42, build_mode=build_mode),
+                0,
+            )
+            self.assertEqual(control["build_mode"], build_mode)
+            self.assertEqual(
+                scan_rate_diag.lite_build_mode_label(build_mode), label
+            )
+            self.assertIn(
+                label,
+                scan_rate_diag.lite_build_mode_description(
+                    build_mode, control["features"]
+                ),
+            )
+        control = scan_rate_diag.parse_lite_control(
+            lite_control_response(0, snapshot_id=42, reset_id=7), 0
+        )
+        self.assertEqual(control["snapshot_bytes"], 364)
+        self.assertEqual(control["max_pages"], 8)
+        self.assertEqual(control["task_count"], 8)
+        self.assertEqual(control["record_size"], 24)
+        self.assertEqual(control["dma_stride"], 63)
+        self.assertEqual(control["fg_stride"], 16)
+
+        snapshot = parsed_lite_snapshot(scale=2, snapshot_id=42)
+        self.assertEqual(snapshot["cycle"], 2 * LITE_CLOCK_HZ)
+        self.assertEqual(snapshot["generation"], 64000)
+        self.assertEqual(snapshot["dma_step_sample_counts"], [1016] * 8)
+        self.assertEqual(snapshot["dma_step_sample_cycles_sums"],
+                         [508_000] * 8)
+        self.assertEqual(snapshot["fast_period_gt_62p5_count"], 500)
+        self.assertEqual(
+            [task["task_name"] for task in snapshot["tasks"]],
+            list(scan_rate_diag.LITE_TASK_NAMES),
+        )
+        self.assertTrue(all(task["measured"] for task in snapshot["tasks"]))
+
+    def test_parse_rejects_bad_version_and_layout(self):
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_lite_header(lite_response(0, version=2))
+        self.assertEqual(ctx.exception.reason, "unsupported_lite_version")
+        for overrides in (
+            {"snapshot_bytes": 360},
+            {"build_mode": 9},
+            {"dma_stride": 32},
+            {"task_count": 15},
+            {"record_size": 56},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                    scan_rate_diag.parse_lite_control(
+                        lite_control_response(0, **overrides), 0
+                    )
+                self.assertEqual(ctx.exception.reason,
+                                 "unsupported_lite_layout")
+
+    def test_calculation_example(self):
+        # 1 s, elapsed 216,000,000, dG 32,000, DMA mean 500 cycles:
+        # completions 256,000, body 59.2593 %.
+        previous = parsed_lite_snapshot(scale=1, snapshot_id=1, host=0.0)
+        current = parsed_lite_snapshot(scale=2, snapshot_id=2, host=1.0)
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        self.assertEqual(window["d_elapsed_cycles"], 216_000_000)
+        self.assertEqual(window["dG"], 32000)
+        self.assertEqual(window["dma_completions_est"], 256_000)
+        self.assertAlmostEqual(window["dma_mean_sample_cycles"], 500.0)
+        self.assertAlmostEqual(window["dma_body_pct_est"], 59.259259,
+                               places=5)
+        self.assertEqual(window["dma_step_sample_counts"], [508] * 8)
+        self.assertAlmostEqual(window["raw_hz"], 32000.0)       # host
+        self.assertAlmostEqual(window["actual_hz"], 16000.0)    # host
+        self.assertAlmostEqual(window["raw_hz_device"], 32000.0)
+        self.assertAlmostEqual(window["actual_hz_device"], 16000.0)
+        self.assertAlmostEqual(window["fast_wall_us_sample_mean"],
+                               5000 * 1e6 / LITE_CLOCK_HZ)
+        self.assertAlmostEqual(window["period_gt_62p5_sample_frac"],
+                               250 / 999)
+        self.assertIsNone(window["lite_note"])
+
+    def test_cycle_wrap_window(self):
+        previous = parsed_lite_snapshot(
+            scale=1, snapshot_id=1, host=0.0,
+            cycle=2**32 - LITE_CLOCK_HZ // 2,
+        )
+        current = parsed_lite_snapshot(
+            scale=2, snapshot_id=2, host=1.0, cycle=LITE_CLOCK_HZ // 2
+        )
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        self.assertEqual(window["d_elapsed_cycles"], LITE_CLOCK_HZ)
+        self.assertAlmostEqual(window["dma_body_pct_est"], 59.259259,
+                               places=5)
+
+    def test_zero_samples_are_na_not_zero(self):
+        previous = parsed_lite_snapshot(scale=0, snapshot_id=1, host=0.0)
+        current = parsed_lite_snapshot(
+            scale=1, snapshot_id=2, host=1.0,
+            dma_sample_count=0, dma_sample_cycles_sum=0,
+            dma_step_sample_counts=[0] * 8,
+            dma_step_sample_cycles_sums=[0] * 8,
+            fast_sample_count=0, fast_duration_cycles_sum=0,
+            fast_pair_count=0, fast_period_gt_62p5_count=0,
+        )
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        self.assertIsNone(window["dma_mean_sample_cycles"])
+        self.assertIsNone(window["dma_body_pct_est"])
+        self.assertIsNone(window["fast_wall_us_sample_mean"])
+        self.assertIsNone(window["period_gt_62p5_sample_frac"])
+        self.assertIn("dma_no_samples", window["lite_note"])
+        self.assertIn("fast_no_samples", window["lite_note"])
+        summary = scan_rate_diag.summarize_lite([window])
+        self.assertIsNone(summary["dma_body_pct_est"])
+        self.assertIsNone(summary["fast_wall_us_sample_mean"])
+
+    def test_step_missing_holds_estimate(self):
+        previous = parsed_lite_snapshot(scale=0, snapshot_id=1, host=0.0)
+        current = parsed_lite_snapshot(
+            scale=1, snapshot_id=2, host=1.0,
+            dma_sample_count=508 * 7,
+            dma_sample_cycles_sum=254_000 * 7,
+            dma_step_sample_counts=[508] * 7 + [0],
+            dma_step_sample_cycles_sums=[254_000] * 7 + [0],
+        )
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        self.assertIsNone(window["dma_mean_sample_cycles"])
+        self.assertIsNone(window["dma_body_pct_est"])
+        self.assertIn("dma_step_missing:7", window["lite_note"])
+
+    def test_step_skew_uses_equal_weight_mean(self):
+        previous = parsed_lite_snapshot(scale=0, snapshot_id=1, host=0.0)
+        step_counts = [800] + [100] * 7
+        step_sums = [80_000] + [20_000] * 7  # step means 100, 200 x7
+        current = parsed_lite_snapshot(
+            scale=1, snapshot_id=2, host=1.0,
+            dma_sample_count=sum(step_counts),
+            dma_sample_cycles_sum=sum(step_sums),
+            dma_step_sample_counts=step_counts,
+            dma_step_sample_cycles_sums=step_sums,
+        )
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+        # Equal-weight mean, not the pooled 220000/1500 = 146.67.
+        self.assertAlmostEqual(window["dma_mean_sample_cycles"], 187.5)
+        self.assertIn("dma_step_weighted", window["lite_note"])
+
+    def test_fetch_pages_missing_corrupt_short(self):
+        device = FakeLiteDevice([lite_snapshot_bytes(scale=3, snapshot_id=9)])
+        snapshot = scan_rate_diag.fetch_lite_snapshot(device)
+        self.assertEqual(snapshot["snapshot_id"], 9)
+        self.assertEqual(snapshot["build_mode"], 3)
+        self.assertEqual(device.ops, [2] + [3] * 8)
+        self.assertEqual(set(device.commands), {171})
+
+        for attribute, reason in (
+            ("missing_page", "page_missing"),
+            ("short_page", "page_short"),
+        ):
+            device = FakeLiteDevice(
+                [lite_snapshot_bytes(scale=1, snapshot_id=9)]
+            )
+            setattr(device, attribute, 4)
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.fetch_lite_snapshot(device)
+            self.assertEqual(ctx.exception.reason, reason)
+
+        device = FakeLiteDevice([lite_snapshot_bytes(scale=1, snapshot_id=9)])
+        device.corrupt_commit_index = 0
+        device.corrupt_page = 5
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_lite_snapshot(device)
+        self.assertEqual(ctx.exception.reason, "snapshot_id_mismatch")
+
+    def test_snapshot_regression_long_gap_elapsed_ambiguous(self):
+        previous = parsed_lite_snapshot(scale=1, snapshot_id=5, host=0.0)
+        old = parsed_lite_snapshot(scale=2, snapshot_id=4, host=1.0)
+        window = scan_rate_diag.compute_lite_window(previous, old)
+        self.assertFalse(window["valid"])
+        self.assertIn("snapshot_id_regression", window["reasons"])
+
+        duplicate = parsed_lite_snapshot(scale=2, snapshot_id=5, host=1.0)
+        window = scan_rate_diag.compute_lite_window(previous, duplicate)
+        self.assertIn("snapshot_id_duplicate", window["reasons"])
+
+        # Host interval over 15 s is a long dropout; 10 s is not.
+        current = parsed_lite_snapshot(scale=2, snapshot_id=6, host=16.0)
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertFalse(window["valid"])
+        self.assertIn("long_gap", window["reasons"])
+        current = parsed_lite_snapshot(scale=2, snapshot_id=6, host=10.0)
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertTrue(window["valid"], window["invalid_reason"])
+
+        current = parsed_lite_snapshot(
+            scale=2, snapshot_id=6, host=1.0,
+            cycle=LITE_CLOCK_HZ + 2**31,
+        )
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        self.assertFalse(window["valid"])
+        self.assertIn("elapsed_ambiguous", window["reasons"])
+
+    def test_window_exclusion_reasons(self):
+        previous = parsed_lite_snapshot(scale=1, snapshot_id=1, host=0.0)
+        cases = [
+            ("reset_id_changed", dict(reset_id=8)),
+            ("clock_hz_changed", dict(clock_hz=200_000_000)),
+            ("divider_changed", dict(divider=4)),
+            ("hw_fallback", dict(hw_fallback_count=1)),
+            ("analog_dma_error", dict(analog_dma_error_count=1)),
+            ("dma_anomaly", dict(dma_anomaly_count=1)),
+            ("read_failed", dict(state_flags=0b111)),
+            ("snapshot_invalid", dict(state_flags=0b10)),
+        ]
+        for reason, overrides in cases:
+            with self.subTest(reason=reason):
+                current = parsed_lite_snapshot(
+                    scale=2, snapshot_id=2, host=1.0, **overrides
+                )
+                window = scan_rate_diag.compute_lite_window(previous, current)
+                self.assertFalse(window["valid"])
+                self.assertIn(reason, window["reasons"])
+                self.assertEqual(window["exclude_reason"],
+                                 window["invalid_reason"])
+
+    def test_unsupported_firmware_255(self):
+        device = FakeLiteDevice(unsupported=True)
+        with self.assertRaises(scan_rate_diag.LiteUnsupportedError):
+            scan_rate_diag.lite_control(device, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "lite.csv")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_lite_mode(
+                    FakeLiteDevice(unsupported=True),
+                    self.lite_args(csv=csv_path),
+                )
+            self.assertEqual(exit_code, 1)
+            self.assertIn("does not support", stderr.getvalue())
+            self.assertIn("--lite", stderr.getvalue())
+            self.assertIn("D/Full", stderr.getvalue())
+            self.assertFalse(os.path.exists(csv_path))
+
+        # A 255 to a page read is a window failure, not "unsupported".
+        device = FakeLiteDevice([lite_snapshot_bytes(scale=1, snapshot_id=9)])
+        device.fail_page_op = True
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_lite_snapshot(device)
+        self.assertNotIsInstance(
+            ctx.exception, scan_rate_diag.LiteUnsupportedError
+        )
+        self.assertEqual(ctx.exception.reason, "page_read_failed")
+
+    def test_argparse_exclusion_and_task_csv_alone(self):
+        for argv in (
+            ["prog", "--profile", "--lite"],
+            ["prog", "--task-csv", "tasks.csv"],
+            ["prog", "--lite", "--bootloader"],
+        ):
+            with self.subTest(argv=argv):
+                with patch("sys.argv", argv), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        scan_rate_diag.main()
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_reset_flow_uses_lite_reset_and_baseline(self):
+        snapshots = [
+            lite_snapshot_bytes(scale=1, snapshot_id=10, reset_id=8),
+            lite_snapshot_bytes(scale=2, snapshot_id=11, reset_id=8),
+        ]
+        device = FakeLiteDevice(snapshots, reset_id=7)
+        with redirect_stdout(io.StringIO()):
+            samples, windows = scan_rate_diag.collect_lite_samples(
+                device, duration=0.01, interval=0.01, reset=True,
+            )
+        self.assertEqual(device.ops, [0, 1] + [2] + [3] * 8 + [2] + [3] * 8)
+        self.assertEqual(set(device.commands), {171})
+        self.assertEqual(samples[0]["lite"]["reset_id"], 8)
+        self.assertEqual(len(windows), 1)
+        self.assertTrue(windows[0]["valid"], windows[0]["invalid_reason"])
+
+    def test_failed_window_rebaselines(self):
+        snapshots = [
+            lite_snapshot_bytes(scale=1, snapshot_id=1),
+            lite_snapshot_bytes(scale=2, snapshot_id=2),
+            lite_snapshot_bytes(scale=3, snapshot_id=3),
+            lite_snapshot_bytes(scale=4, snapshot_id=4),
+        ]
+        device = FakeLiteDevice(snapshots)
+        device.corrupt_commit_index = 1  # first window fetch
+        device.corrupt_page = 0
+        with redirect_stdout(io.StringIO()):
+            samples, windows = scan_rate_diag.collect_lite_samples(
+                device, duration=0.03, interval=0.01, reset=False,
+            )
+        self.assertEqual(len(samples), 4)
+        self.assertEqual([w["window_id"] for w in windows], [1, 3])
+        self.assertFalse(windows[0]["valid"])
+        self.assertEqual(windows[0]["exclude_reason"],
+                         "snapshot_id_mismatch")
+        self.assertTrue(windows[1]["valid"], windows[1]["invalid_reason"])
+        self.assertIsNone(samples[1]["generation"])
+        self.assertIsNone(samples[1]["lite"])
+
+    def test_all_windows_invalid_is_failure(self):
+        snapshots = [
+            lite_snapshot_bytes(scale=1, snapshot_id=1),
+            lite_snapshot_bytes(scale=2, snapshot_id=2, hw_fallback_count=1),
+            lite_snapshot_bytes(scale=3, snapshot_id=3, hw_fallback_count=2),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "lite.csv")
+            task_path = os.path.join(tmp, "tasks.csv")
+            stderr = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_lite_mode(
+                    FakeLiteDevice(snapshots),
+                    self.lite_args(csv=csv_path, task_csv=task_path),
+                )
+            self.assertEqual(exit_code, 1)
+            self.assertIn("all lite windows were excluded",
+                          stderr.getvalue())
+            with open(csv_path, newline="") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([row["valid"] for row in rows[1:]], ["0", "0"])
+            self.assertIn("hw_fallback", rows[1]["exclude_reason"])
+            with open(task_path, newline="") as f:
+                task_rows = list(csv.DictReader(f))
+            self.assertEqual(len(task_rows), 16)
+
+    def test_summary_is_weighted_not_mean_of_percentages(self):
+        # Window 1: 1 s, est 128M cycles (59.2593 %).
+        # Window 2: 2 s, dG 32000, mean 250 -> est 64M (14.8148 %).
+        snapshots = [
+            parsed_lite_snapshot(scale=1, snapshot_id=1, host=0.0),
+            parsed_lite_snapshot(scale=2, snapshot_id=2, host=1.0),
+            parsed_lite_snapshot(
+                scale=4, snapshot_id=3, host=3.0,
+                generation=96000, matrix_scan_count=48000,
+                dma_sample_count=4064 * 3,
+                dma_sample_cycles_sum=2_032_000 * 2 + 1_016_000,
+                dma_step_sample_counts=[508 * 3] * 8,
+                dma_step_sample_cycles_sums=[254_000 * 2 + 127_000] * 8,
+            ),
+        ]
+        windows = scan_rate_diag.compute_lite_windows(snapshots)
+        self.assertTrue(all(w["valid"] for w in windows),
+                        [w["invalid_reason"] for w in windows])
+        summary = scan_rate_diag.summarize_lite(windows)
+        # Total estimated cycles / total elapsed, not mean(59.26, 14.81).
+        self.assertAlmostEqual(
+            summary["dma_body_pct_est"],
+            100.0 * 192_000_000 / 648_000_000,
+        )
+        self.assertNotAlmostEqual(summary["dma_body_pct_est"], 37.037,
+                                  places=2)
+        self.assertAlmostEqual(summary["raw_hz_device"], 64000 / 3.0)
+        self.assertAlmostEqual(summary["actual_hz_device"], 32000 / 3.0)
+        self.assertEqual(summary["dma_estimate_windows"], 2)
+        self.assertEqual(summary["lite_build_mode"], "L")
+
+    def test_lite_csv_and_task_csv(self):
+        previous = parsed_lite_snapshot(scale=1, snapshot_id=1, host=0.0)
+        current = parsed_lite_snapshot(scale=2, snapshot_id=2, host=1.0)
+        window = scan_rate_diag.compute_lite_window(previous, current)
+        samples = [
+            scan_rate_diag.make_lite_sample(previous),
+            scan_rate_diag.make_lite_sample(current, window=window),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = os.path.join(tmp, "lite.csv")
+            task_path = os.path.join(tmp, "tasks.csv")
+            scan_rate_diag.write_csv(csv_path, samples, [window])
+            scan_rate_diag.write_task_csv(task_path, [window])
+            with open(csv_path, newline="") as f:
+                reader = csv.DictReader(f)
+                header = reader.fieldnames
+                rows = list(reader)
+            with open(task_path, newline="") as f:
+                task_rows = list(csv.DictReader(f))
+
+        self.assertEqual(
+            header,
+            list(scan_rate_diag.CSV_COLUMNS)
+            + list(scan_rate_diag.PROFILE_CSV_COLUMNS)
+            + list(scan_rate_diag.LITE_CSV_COLUMNS),
+        )
+        self.assertEqual(rows[0]["lite_build_mode"], "L")
+        self.assertEqual(rows[0]["dma_sample_count"], "")  # baseline
+        self.assertEqual(rows[1]["reset_id"], "7")
+        self.assertEqual(rows[1]["snapshot_id"], "2")
+        self.assertEqual(rows[1]["elapsed_cycles"], str(2 * LITE_CLOCK_HZ))
+        self.assertEqual(rows[1]["clock_hz"], str(LITE_CLOCK_HZ))
+        # Full-only profile diff columns stay blank in lite mode.
+        for column in ("dma_irq_count", "dma_cycles", "dma_pct",
+                       "fast_count", "fast_wall_cycles", "fast_net_cycles",
+                       "gap_cycles", "gap_irq_cycles",
+                       "period_gt_62p5_count", "budget_breaks",
+                       "unclassified_pct"):
+            self.assertEqual(rows[1][column], "", column)
+        self.assertEqual(rows[1]["lite_build_mode"], "L")
+        self.assertEqual(rows[1]["dma_sample_count"], "4064")
+        self.assertEqual(rows[1]["dma_sample_cycles_sum"], "2032000")
+        self.assertAlmostEqual(float(rows[1]["dma_mean_sample_cycles"]), 500.0)
+        self.assertEqual(rows[1]["dma_sample_max_since_reset"], "600")
+        self.assertEqual(rows[1]["dma_completions_est"], "256000")
+        self.assertAlmostEqual(float(rows[1]["dma_body_pct_est"]),
+                               59.259259, places=5)
+        self.assertEqual(rows[1]["dma_step_sample_counts"],
+                         ";".join(["508"] * 8))
+        self.assertEqual(rows[1]["fast_sample_count"], "1000")
+        self.assertAlmostEqual(float(rows[1]["actual_hz_device"]), 16000.0)
+        self.assertAlmostEqual(float(rows[1]["raw_hz_device"]), 32000.0)
+        self.assertEqual(rows[1]["valid"], "1")
+        self.assertEqual(rows[1]["exclude_reason"], "")
+
+        self.assertEqual(len(task_rows), 8)
+        self.assertEqual(list(task_rows[0].keys()),
+                         list(scan_rate_diag.TASK_CSV_COLUMNS))
+        usb = task_rows[1]
+        self.assertEqual(usb["task_name"], "scheduler_usb")
+        self.assertEqual(usb["calls"], "110")
+        self.assertEqual(usb["calls_since_reset"], "220")
+        self.assertEqual(usb["wall_cycles_window"], "50000")
+        self.assertEqual(usb["wall_cycles_since_reset"], "100000")
+        self.assertEqual(usb["max_wall_cycles_since_reset"], "2001")
+        self.assertEqual(usb["budget_break_count"], "1")
+        self.assertEqual(usb["sample_count_window"], "50")
+        self.assertAlmostEqual(float(usb["mean_wall_cycles_sample"]), 1000.0)
+        self.assertEqual(usb["measured"], "1")
+        # Net/delay/deadline columns stay blank in lite rows.
+        for column in ("net_cycles_window", "net_cycles_since_reset",
+                       "max_net_cycles_since_reset",
+                       "delay_total_us_window", "delay_max_us_since_reset",
+                       "delay_ge_period_count",
+                       "matrix_deadline_crossed_count",
+                       "matrix_overdue_at_start_count"):
+            self.assertEqual(usb[column], "", column)
+
+    def test_lite_single_snapshot(self):
+        device = FakeLiteDevice(
+            [lite_snapshot_bytes(scale=1, snapshot_id=5)], build_mode=1
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            task_path = os.path.join(tmp, "tasks.csv")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = scan_rate_diag.run_lite_mode(
+                    device,
+                    self.lite_args(duration=0, task_csv=task_path),
+                )
+            with open(task_path, newline="") as f:
+                task_rows = list(csv.DictReader(f))
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(device.ops, [0, 2] + [3] * 8)
+        self.assertIn("I (irq only)", stdout.getvalue())
+        self.assertEqual(len(task_rows), 8)
+        self.assertEqual(task_rows[0]["window_id"], "0")
+        self.assertEqual(task_rows[0]["calls"], "")
+        self.assertEqual(task_rows[0]["calls_since_reset"], "100")
+        self.assertEqual(task_rows[0]["sample_count_window"], "")
+        self.assertEqual(task_rows[0]["measured"], "1")
 
 
 if __name__ == "__main__":

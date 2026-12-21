@@ -27,6 +27,7 @@
 #include "matrix.h"
 #include "micro_scheduler.h"
 #include "rgb.h"
+#include "scan_lite.h"
 #include "scan_profile.h"
 #include "tusb.h"
 #include "usb_runtime.h"
@@ -429,6 +430,9 @@ int main(void) {
 #if HMK_SCAN_PROFILE
   scan_profile_init();
 #endif
+#if HMK_SCAN_LITE_ENABLED
+  scan_lite_init();
+#endif
   micro_scheduler_init();
 
 #if defined(MOCHIKO_R22) && !defined(USB_ENUM_DIAGNOSTIC) && !defined(USB_BOOT_DIAGNOSTIC_EECONFIG)
@@ -451,8 +455,26 @@ int main(void) {
       scan_profile_scope_begin(&profile_usb_scope,
                                SCAN_PROFILE_TASK_MAIN_USB_DIRECT);
 #endif
+#if HMK_SCAN_LITE_FG
+      // Main-loop direct USB, kept distinct from scheduler USB.  Sampled
+      // 1/16 like the scheduler tasks; calls are counted every time.
+      static uint32_t lite_usb_thin_counter = 0u;
+      const uint32_t lite_usb_epoch = scan_lite_epoch();
+      const bool lite_usb_measure =
+          scan_lite_fg_sample_due(&lite_usb_thin_counter);
+      const uint32_t lite_usb_start =
+          lite_usb_measure ? board_cycle_count() : 0u;
+      scan_lite_task_call(SCAN_LITE_TASK_MAIN_USB_DIRECT);
+#endif
       tud_task();
       usb_runtime_task();
+#if HMK_SCAN_LITE_FG
+      if (lite_usb_measure) {
+        scan_lite_task_sample(SCAN_LITE_TASK_MAIN_USB_DIRECT,
+                              board_cycle_count() - lite_usb_start,
+                              lite_usb_epoch);
+      }
+#endif
 #if HMK_SCAN_PROFILE
       scan_profile_scope_end(&profile_usb_scope);
 #endif

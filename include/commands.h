@@ -98,6 +98,11 @@ typedef enum {
 #if HMK_SCAN_PROFILE
   COMMAND_GET_SCAN_PROFILE = 170,
 #endif
+
+#if defined(HMK_SCAN_LITE_IRQ) && HMK_SCAN_LITE_IRQ || \
+    defined(HMK_SCAN_LITE_FG) && HMK_SCAN_LITE_FG
+  COMMAND_GET_SCAN_LITE = 171,
+#endif
   COMMAND_UNKNOWN = 255,
 } command_id_t;
 

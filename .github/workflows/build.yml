@@ -299,7 +299,8 @@ jobs:
         run: |
           set -euo pipefail
           git_sha=$(git rev-parse HEAD)
-          for suffix in hw dma hw_dma hw_profile hw_dma_profile; do
+          for suffix in hw dma hw_dma hw_profile hw_dma_profile \
+              hw_dma_lite_irq hw_dma_lite_fg hw_dma_lite; do
             env="mochiko40he_matrix_16k_${suffix}"
             staging=".pio/artifacts/${env}"
             mkdir -p "$staging"
@@ -307,9 +308,27 @@ jobs:
             cp ".pio/build/${env}/firmware.elf" "${staging}/${env}.elf"
             (cd "$staging" && sha256sum "${env}.bin" "${env}.elf" > SHA256SUMS)
             flags=$(python3 -c 'import configparser, sys; c = configparser.ConfigParser(interpolation=None); c.read("platformio.ini"); print(c["env:" + sys.argv[1]]["build_flags"].strip())' "$env")
+            # Phase 3-A2 identifiers: D = HW+DMA baseline, Full = D + full
+            # scan profile, I/F/L = D + lite (decimated) profile on the
+            # IRQ side, foreground side, or both. Strides apply only to
+            # the lite variants; record n/a elsewhere.
+            case "$suffix" in
+              hw)              identifier=HW;   dma_stride=n/a; fg_stride=n/a ;;
+              dma)             identifier=DMA;  dma_stride=n/a; fg_stride=n/a ;;
+              hw_dma)          identifier=D;    dma_stride=n/a; fg_stride=n/a ;;
+              hw_profile)      identifier=HW-Profile; dma_stride=n/a; fg_stride=n/a ;;
+              hw_dma_profile)  identifier=Full; dma_stride=n/a; fg_stride=n/a ;;
+              hw_dma_lite_irq) identifier=I;    dma_stride=63;  fg_stride=n/a ;;
+              hw_dma_lite_fg)  identifier=F;    dma_stride=n/a; fg_stride=16 ;;
+              hw_dma_lite)     identifier=L;    dma_stride=63;  fg_stride=16 ;;
+              *) echo "unknown matrix 16k suffix: $suffix" >&2; exit 1 ;;
+            esac
             {
               printf 'git_sha=%s\n' "$git_sha"
               printf 'env=%s\n' "$env"
+              printf 'identifier=%s\n' "$identifier"
+              printf 'dma_stride=%s\n' "$dma_stride"
+              printf 'fg_stride=%s\n' "$fg_stride"
               printf 'clock_hz=216000000\n'
               printf 'build_flags:\n%s\n' "$flags"
             } > "${staging}/build-info.txt"
@@ -375,6 +394,44 @@ jobs:
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/SHA256SUMS
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_profile/build-info.txt
 
+      # Phase 3-A2 lite variants (I/F/L) are archived on every run, like
+      # the D baseline above, so D and L are always obtainable as a pair.
+      - name: Archive Matrix 16k HW+DMA Lite IRQ Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite-irq
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_irq/mochiko40he_matrix_16k_hw_dma_lite_irq.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_irq/mochiko40he_matrix_16k_hw_dma_lite_irq.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_irq/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_irq/build-info.txt
+
+      - name: Archive Matrix 16k HW+DMA Lite FG Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite-fg
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_fg/mochiko40he_matrix_16k_hw_dma_lite_fg.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_fg/mochiko40he_matrix_16k_hw_dma_lite_fg.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_fg/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite_fg/build-info.txt
+
+      - name: Archive Matrix 16k HW+DMA Lite Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/build-info.txt
+
   release:
     name: Create Releast Draft
     if: github.ref_type == 'tag'
@@ -388,12 +445,16 @@ jobs:
 
       - name: Zip Firmware Binaries
         run: |
-          # Phase-2 comparison artifacts are CI-only; keep them out of releases.
+          # Matrix 16k comparison artifacts (Phase 2 / 3-A / 3-A2) are
+          # CI-only; keep them out of releases.
           rm -rf firmware-mochiko40he-matrix-16k-hw \
             firmware-mochiko40he-matrix-16k-dma \
             firmware-mochiko40he-matrix-16k-hw-dma \
             firmware-mochiko40he-matrix-16k-hw-profile \
-            firmware-mochiko40he-matrix-16k-hw-dma-profile
+            firmware-mochiko40he-matrix-16k-hw-dma-profile \
+            firmware-mochiko40he-matrix-16k-hw-dma-lite-irq \
+            firmware-mochiko40he-matrix-16k-hw-dma-lite-fg \
+            firmware-mochiko40he-matrix-16k-hw-dma-lite
           zip -r firmware.zip firmware-*
 
       - name: Create Release Draft

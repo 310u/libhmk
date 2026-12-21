@@ -23,6 +23,7 @@
 #include "hardware/hardware.h"
 #include "lib/bitmap.h"
 #include "rgb.h"
+#include "scan_lite.h"
 #include "scan_profile.h"
 #include "usb_bootstrap.h"
 
@@ -241,6 +242,11 @@ static uint32_t matrix_histogram_thin_counter;
 #endif
 static uint32_t matrix_last_scan_start_cycle = 0u;
 static bool matrix_last_scan_start_cycle_valid = false;
+#if HMK_SCAN_LITE_FG
+// Previous Fast end, for the adjacent-pair gap at the 1/16 sample point.
+static uint32_t matrix_lite_prev_fast_end_cycle = 0u;
+static bool matrix_lite_prev_fast_valid = false;
+#endif
 static uint64_t matrix_scan_interval_cycles_accum = 0u;
 static uint32_t matrix_scan_interval_count = 0u;
 static uint32_t matrix_last_seen_generation = 0u;
@@ -503,6 +509,9 @@ static void matrix_recalibrate_internal(bool reset_bottom_out_threshold,
   matrix_last_activity_time = 0;
   matrix_bottom_out_threshold_dirty = false;
   matrix_last_scan_start_cycle_valid = false;
+#if HMK_SCAN_LITE_FG
+  matrix_lite_prev_fast_valid = false;
+#endif
   matrix_scan_interval_cycles_accum = 0u;
   matrix_scan_interval_count = 0u;
   matrix_last_housekeeping_tick_valid = false;
@@ -904,14 +913,31 @@ void matrix_scan_fast(void) {
 #if MATRIX_16K_TIMING_HISTOGRAM
   // Thinned 1/16 so measurement does not pressure the scan period; duration
   // excludes the record cost itself.
+#if HMK_SCAN_LITE_FG
+  if (scan_lite_fg_sample_due(&matrix_histogram_thin_counter)) {
+#else
   if ((++matrix_histogram_thin_counter & 15u) == 0u) {
+#endif
     scan_timing_histogram_record(
         &matrix_scan_diagnostics.fast_duration_histogram, scan_cycles);
     if (scan_period_valid) {
       scan_timing_histogram_record(
           &matrix_scan_diagnostics.fast_period_histogram, scan_period_cycles);
     }
+#if HMK_SCAN_LITE_FG
+    // Adjacent pair: period is this start minus the previous start (not
+    // sampled-start to sampled-start); gap is this start minus the
+    // previous end.  Without a previous Fast the pair is missing.
+    scan_lite_fast_sample(
+        scan_cycles, scan_period_valid && matrix_lite_prev_fast_valid,
+        scan_period_cycles,
+        scan_cycle_start - matrix_lite_prev_fast_end_cycle);
+#endif
   }
+#endif
+#if HMK_SCAN_LITE_FG
+  matrix_lite_prev_fast_end_cycle = scan_cycle_start + scan_cycles;
+  matrix_lite_prev_fast_valid = true;
 #endif
 }
 
@@ -1125,6 +1151,9 @@ static void matrix_reset_scan_diagnostics_internal(bool preserve_schedule) {
   matrix_histogram_thin_counter = 0u;
 #endif
   matrix_last_scan_start_cycle_valid = false;
+#if HMK_SCAN_LITE_FG
+  matrix_lite_prev_fast_valid = false;
+#endif
   matrix_scan_interval_cycles_accum = 0u;
   matrix_scan_interval_count = 0u;
   matrix_last_housekeeping_tick_valid = false;

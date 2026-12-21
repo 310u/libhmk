@@ -500,6 +500,34 @@ if __name__ == "__main__":
                     "-DHMK_SCAN_PROFILE=1",
                 ],
             ),
+            # Phase 3-A2 lightweight diagnostic builds, derived from the
+            # _hw_dma (D) configuration: I = DMA thinning only, F =
+            # foreground thinning only, L = both (the practical candidate).
+            (
+                "_hw_dma_lite_irq",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_SCAN_LITE_IRQ=1",
+                ],
+            ),
+            (
+                "_hw_dma_lite_fg",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_SCAN_LITE_FG=1",
+                ],
+            ),
+            (
+                "_hw_dma_lite",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_SCAN_LITE_IRQ=1",
+                    "-DHMK_SCAN_LITE_FG=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -579,6 +607,9 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma",
                     f"env:{keyboard}_matrix_16k_hw_profile",
                     f"env:{keyboard}_matrix_16k_hw_dma_profile",
+                    f"env:{keyboard}_matrix_16k_hw_dma_lite_irq",
+                    f"env:{keyboard}_matrix_16k_hw_dma_lite_fg",
+                    f"env:{keyboard}_matrix_16k_hw_dma_lite",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -845,6 +876,15 @@ if __name__ == "__main__":
         "test_scan_timing",
         "+<scan_profile.c>",
         ["-DHMK_SCAN_PROFILE=1"],
+    )
+    pio_config["env:native_test_scan_lite"] = native_test_env(
+        "test_scan_lite",
+        "+<scan_lite.c>",
+        [
+            "-DHMK_SCAN_LITE_IRQ=1",
+            "-DHMK_SCAN_LITE_FG=1",
+            "-DMATRIX_16K_TIMING_HISTOGRAM=1",
+        ],
     )
     pio_config["env:native_test_adc_timing"] = native_test_env(
         "test_adc_timing",

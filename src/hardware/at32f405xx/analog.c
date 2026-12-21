@@ -18,6 +18,7 @@
 
 #include "at32f402_405.h"
 #include "analog_scan.h"
+#include "scan_lite.h"
 #include "scan_profile.h"
 
 #if !defined(HMK_ADC_HW_TRIGGER)
@@ -1190,6 +1191,9 @@ void DMA1_Channel1_IRQHandler(void) {
     dma_flag_clear(DMA1_FDT1_FLAG);
     analog_dma_error_count++;
     analog_fault_pending = true;
+#if HMK_SCAN_LITE_IRQ
+    scan_lite_dma_anomaly();
+#endif
 #if HMK_SCAN_PROFILE
     scan_profile_dma_isr_exit(profile_start_cycle,
                               SCAN_PROFILE_DMA_IRQ_ERROR);
@@ -1203,8 +1207,16 @@ void DMA1_Channel1_IRQHandler(void) {
 
 #if MATRIX_16K_TIMING_HISTOGRAM
     // 63 is coprime with the 8 mux steps, so thinning rotates across all
-    // channels instead of aliasing every sample onto one phase.
+    // channels instead of aliasing every sample onto one phase.  The Lite
+    // build shares this exact decision and start timestamp; the measured
+    // interval runs from here (after the FDT flag clear) to the histogram
+    // record below, so it excludes exception entry/exit and the flag check.
+#if HMK_SCAN_LITE_IRQ
+    const bool measure =
+        scan_lite_dma_sample_due(&analog_dma_isr_thin_counter);
+#else
     const bool measure = ((++analog_dma_isr_thin_counter % 63u) == 0u);
+#endif
     const uint32_t start = measure ? board_cycle_count() : 0u;
 #endif
 
@@ -1290,8 +1302,15 @@ void DMA1_Channel1_IRQHandler(void) {
 
 #if MATRIX_16K_TIMING_HISTOGRAM
     if (measure) {
+      const uint32_t elapsed_cycles = board_cycle_count() - start;
       scan_timing_histogram_record(&analog_scan_diagnostics.dma_isr_histogram,
-                                   board_cycle_count() - start);
+                                   elapsed_cycles);
+#if HMK_SCAN_LITE_IRQ
+      // mux_channel is the step that just completed (captured before the
+      // channel advanced).  Only sampled completions reach this call; the
+      // non-sampled path gains no clock read, call or 64-bit add.
+      scan_lite_dma_sample(mux_channel, elapsed_cycles);
+#endif
     }
 #endif
 #if HMK_SCAN_PROFILE

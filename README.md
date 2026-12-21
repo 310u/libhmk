@@ -416,6 +416,40 @@ pio run -e mochiko40he_matrix_div4   # divider=4, budget=125μs
 pio run -e mochiko40he_matrix_div2   # divider=2, budget=63μs
 ```
 
+### Matrix 16k Comparison Builds, Phase 3-A / 3-A2 (Mochiko40HE) / 16k比較ビルド
+
+CI builds dedicated 16 kHz comparison variants for `mochiko40he` and archives each as its own artifact (`.bin` / `.elf` / `SHA256SUMS` / `build-info.txt`) on every run. These are CI-only diagnostic builds and are excluded from release zips. `build-info.txt` records the identifier below and, for the lite variants, the decimation strides (`dma_stride` / `fg_stride`; `n/a` where not applicable).
+
+CI は `mochiko40he` 向け16kHz比較バリアントをビルドし、毎回個別 artifact（`.bin` / `.elf` / `SHA256SUMS` / `build-info.txt`）として保存します。CI 専用の診断ビルドであり、リリース zip には含まれません。`build-info.txt` には下表の識別子と、lite 系では間引き間隔（`dma_stride` / `fg_stride`、該当しない側は `n/a`）が記録されます。
+
+| ID / 識別子 | Env / 環境名 | CI artifact / 配布 artifact 名 | Flash bin / 書き込み対象 bin | Additional measurement / 追加計測内容 | Command / CLI |
+|---|---|---|---|---|---|
+| **D** | `mochiko40he_matrix_16k_hw_dma` | `firmware-mochiko40he-matrix-16k-hw-dma` | `mochiko40he_matrix_16k_hw_dma.bin` | None (baseline: HW trigger + DMA fast path, legacy diagnostics only) / なし（基準。HWトリガ + DMA高速経路、従来診断のみ） | Legacy / 従来診断（`--profile` / `--lite` なし） |
+| **Full** | `mochiko40he_matrix_16k_hw_dma_profile` | `firmware-mochiko40he-matrix-16k-hw-dma-profile` | `mochiko40he_matrix_16k_hw_dma_profile.bin` | Full scan-profile counters / フル スキャンプロファイル計測（全カウンタ） | Command 170 / `scan_rate_diag.py --profile` |
+| **I** | `mochiko40he_matrix_16k_hw_dma_lite_irq` | `firmware-mochiko40he-matrix-16k-hw-dma-lite-irq` | `mochiko40he_matrix_16k_hw_dma_lite_irq.bin` | Lite (decimated) profile, IRQ side only (`dma_stride=63`) / lite（間引き）計測、IRQ側のみ（`dma_stride=63`） | Command 171 / `scan_rate_diag.py --lite` |
+| **F** | `mochiko40he_matrix_16k_hw_dma_lite_fg` | `firmware-mochiko40he-matrix-16k-hw-dma-lite-fg` | `mochiko40he_matrix_16k_hw_dma_lite_fg.bin` | Lite (decimated) profile, foreground side only (`fg_stride=16`) / lite（間引き）計測、foreground側のみ（`fg_stride=16`） | Command 171 / `scan_rate_diag.py --lite` |
+| **L** | `mochiko40he_matrix_16k_hw_dma_lite` | `firmware-mochiko40he-matrix-16k-hw-dma-lite` | `mochiko40he_matrix_16k_hw_dma_lite.bin` | Lite (decimated) profile, both sides (`dma_stride=63`, `fg_stride=16`) / lite（間引き）計測、両側（`dma_stride=63`、`fg_stride=16`） | Command 171 / `scan_rate_diag.py --lite` |
+
+> [!WARNING]
+> The Phase 3-A2 lite variants (I/F/L) are build-tested only and not yet validated on physical hardware.
+> Phase 3-A2 の lite バリアント（I/F/L）はビルド検証のみで、実機未確認です。
+
+#### Phase 3-A2 measurement procedure / Phase 3-A2 測定手順概要
+
+Measure under identical conditions, 30 s × 3 runs each, in this order: **D** as the baseline (legacy acquisition), then **L** with legacy acquisition, then **L** with `--lite`. Judge the lite overhead by whether the effective scan-rate drop of L (`--lite`) against the D baseline stays within 3%. If it exceeds 3%, use I and F to isolate whether the IRQ side or the foreground side is responsible.
+
+同一条件で各30秒×3回、次の順に測定します: 基準として **D**（従来取得）→ **L** 従来取得 → **L** `--lite` 取得。D 基準に対する L（`--lite`）の実効スキャンレート低下率が3%以内かを判定基準とします。3%を超える場合は I / F で IRQ側・foreground側のどちらが支配的かを切り分けます。
+
+```bash
+# D baseline, then L legacy: flash the matching bin, then legacy acquisition
+# D基準 → L従来: 対応する bin を書き込み、従来取得
+python scripts/scan_rate_diag.py --reset --duration 30 --interval 1
+
+# L lite: same L bin, lite acquisition (command 171)
+# L lite: 同じ L の bin で lite 取得（command 171）
+python scripts/scan_rate_diag.py --reset --duration 30 --interval 1 --lite
+```
+
 ### Diagnostics / 診断
 
 Integrated diagnostic mode commands available via `hmkconf` Developer tab or CLI:

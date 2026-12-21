@@ -24,6 +24,7 @@
 #include "joystick.h"
 #include "layout.h"
 #include "rgb.h"
+#include "scan_lite.h"
 #include "scan_profile.h"
 #include "slider.h"
 #include "trackball.h"
@@ -165,6 +166,27 @@ static scan_timing_histogram_t
 static uint32_t micro_task_histogram_epoch = 0u;
 #endif
 
+#if HMK_SCAN_LITE_FG
+static uint32_t micro_scheduler_lite_task_id(uint8_t timing_id) {
+  switch (timing_id) {
+  case SCAN_TIMING_HISTOGRAM_USB_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_USB;
+  case SCAN_TIMING_HISTOGRAM_LAYOUT_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_LAYOUT;
+  case SCAN_TIMING_HISTOGRAM_XINPUT_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_XINPUT;
+  case SCAN_TIMING_HISTOGRAM_JOYSTICK_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_JOYSTICK;
+  case SCAN_TIMING_HISTOGRAM_RGB_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_RGB;
+  case SCAN_TIMING_HISTOGRAM_COMMAND_TASK:
+    return SCAN_LITE_TASK_SCHEDULER_COMMAND;
+  default:
+    return SCAN_LITE_TASK_SCHEDULER_OTHER;
+  }
+}
+#endif
+
 #if HMK_SCAN_PROFILE
 static uint8_t micro_scheduler_profile_task_id(uint8_t timing_id) {
   switch (timing_id) {
@@ -234,8 +256,17 @@ void micro_scheduler_run(void) {
       bool measure = false;
       uint32_t start = 0u;
       const uint32_t histogram_epoch = micro_task_histogram_epoch;
+#if HMK_SCAN_LITE_FG
+      const uint32_t lite_task_id = micro_scheduler_lite_task_id(t->timing_id);
+      const uint32_t lite_epoch = scan_lite_epoch();
+      scan_lite_task_call(lite_task_id);
+#endif
       if (t->timing_id != 0xFFu) {
+#if HMK_SCAN_LITE_FG
+        measure = scan_lite_fg_sample_due(&t->timing_thin_counter);
+#else
         measure = ((++t->timing_thin_counter & 15u) == 0u);
+#endif
         if (measure) {
           start = board_cycle_count();
         }
@@ -270,6 +301,10 @@ void micro_scheduler_run(void) {
             &micro_task_histograms[t->timing_id -
                                    SCAN_TIMING_HISTOGRAM_USB_TASK],
             elapsed_cycles);
+#if HMK_SCAN_LITE_FG
+        // Wall time including interrupts; no DMA share is subtracted.
+        scan_lite_task_sample(lite_task_id, elapsed_cycles, lite_epoch);
+#endif
       }
 #endif
       t->last_run_us = timer_read_us();
@@ -277,6 +312,11 @@ void micro_scheduler_run(void) {
       // Check if budget is exhausted
       const bool budget_exhausted =
           timer_elapsed_us(start_us) >= MICRO_SCHEDULER_MAX_BUDGET_US;
+#if HMK_SCAN_LITE_FG
+      if (budget_exhausted) {
+        scan_lite_task_budget_break(lite_task_id);
+      }
+#endif
 #if HMK_SCAN_PROFILE
       scan_profile_task_commit(&profile_scope, profile_delay_us,
                                profile_delay_ge_period,

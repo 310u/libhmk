@@ -17,6 +17,12 @@ Example:
 --profile uses the Phase 3-A scan profile snapshot API (command 170) and
 reports device-time rates; without it the legacy diagnostics above are
 used unchanged, including on firmware that does not know command 170.
+
+--lite uses the Phase 3-A2 sampled ("Lite") snapshot API (command 171,
+build modes I/F/L) and estimates DMA body cost from stride samples;
+it is mutually exclusive with --profile.  Firmware without command 171
+(including D/Full diagnostic builds) answers 255 and --lite exits
+nonzero without treating any value as zero.
 """
 
 import argparse
@@ -39,6 +45,7 @@ COMMAND_SET_DIAGNOSTIC_MODE = 163
 COMMAND_GET_SCAN_TIMING_HISTOGRAM = 168
 COMMAND_GET_ADC_HW_FAILURE = 169
 COMMAND_SCAN_PROFILE = 170
+COMMAND_SCAN_PROFILE_LITE = 171
 COMMAND_UNKNOWN = 255
 
 # Phase 3-A scan profile protocol (command 170).  Only used with --profile;
@@ -82,6 +89,67 @@ PROFILE_TASK_NAMES = (
     "main_diagnostic_mode_task",
     "main_command_direct",
     "scheduler_management",
+    "scheduler_usb",
+    "scheduler_layout",
+    "scheduler_xinput",
+    "scheduler_joystick",
+    "scheduler_rgb",
+    "scheduler_command",
+    "scheduler_other",
+)
+
+# Phase 3-A2 "Lite" sampled profile protocol (command 171).  Only used
+# with --lite; firmware without it (including D/Full builds) answers
+# COMMAND_UNKNOWN (255) to the query.
+LITE_VERSION = 1
+LITE_OP_QUERY = 0
+LITE_OP_RESET = 1
+LITE_OP_COMMIT = 2
+LITE_OP_PAGE = 3
+LITE_HEADER_SIZE = 16  # within the 63-byte payload, same shape as 170
+LITE_PAGE_DATA_SIZE = RAW_HID_EP_SIZE - 1 - LITE_HEADER_SIZE  # 47
+LITE_SNAPSHOT_BYTES = 364
+LITE_PAGE_COUNT = 8  # ceil(364 / 47)
+LITE_TASK_COUNT = 8
+LITE_TASK_RECORD_SIZE = 24
+LITE_TASK_OFFSET = 172
+LITE_DMA_STEP_COUNT = 8
+LITE_DMA_STRIDE = 63
+LITE_FG_STRIDE = 16
+# DMA completions per generation (8 mux steps); the sampled mean body
+# cost is scaled by this to estimate total DMA body cycles.
+LITE_DMA_COMPLETIONS_PER_GENERATION = 8
+# A host interval longer than this is a long dropout, not a window.
+LITE_MAX_HOST_GAP_S = 15.0
+# Step sample-count skew above this switches the DMA mean to the
+# equal-weight average of per-step means.
+LITE_STEP_SKEW_RATIO = 1.5
+
+LITE_FEATURE_SUPPORTED = 1 << 0
+LITE_FEATURE_SNAPSHOT = 1 << 1
+LITE_FEATURE_RESET = 1 << 2
+LITE_FEATURE_TASKS = 1 << 3
+LITE_FEATURE_IRQ = 1 << 4
+LITE_FEATURE_FG = 1 << 5
+
+LITE_STATE_SNAPSHOT_VALID = 1 << 0
+LITE_STATE_CLOCK_VALID = 1 << 1
+LITE_STATE_READ_FAILED = 1 << 2
+LITE_STATE_DMA_ERROR = 1 << 3
+LITE_STATE_HW_FALLBACK = 1 << 4
+LITE_STATE_DIAGNOSTIC_MODE = 1 << 5
+LITE_STATE_DMA_ANOMALY = 1 << 6
+
+# build_mode: 1=I (irq sampling only), 2=F (foreground only), 3=L (both).
+LITE_BUILD_MODE_LABELS = {1: "I", 2: "F", 3: "L"}
+LITE_BUILD_MODE_DESCRIPTIONS = {
+    1: "I (irq only)",
+    2: "F (fg only)",
+    3: "L (irq+fg)",
+}
+
+LITE_TASK_NAMES = (
+    "main_usb_direct",
     "scheduler_usb",
     "scheduler_layout",
     "scheduler_xinput",
@@ -147,7 +215,31 @@ PROFILE_CSV_COLUMNS = (
     "exclude_reason",
 )
 
-ALL_CSV_COLUMNS = CSV_COLUMNS + PROFILE_CSV_COLUMNS
+# Columns appended after the profile columns for --lite windows.  The
+# legacy and profile column order is unchanged; these stay blank in
+# legacy/profile mode, and the Full-only profile diff columns above
+# (dma_pct, fast_net_cycles, gap_irq_cycles, unclassified_pct, ...)
+# stay blank in lite mode.  reset_id/snapshot_id/elapsed_cycles/
+# clock_hz reuse the profile columns.  "lite_note" records why an
+# estimate was withheld (e.g. a missing DMA step) on a valid window.
+LITE_CSV_COLUMNS = (
+    "lite_build_mode",
+    "dma_sample_count",
+    "dma_sample_cycles_sum",
+    "dma_mean_sample_cycles",
+    "dma_sample_max_since_reset",
+    "dma_completions_est",
+    "dma_body_pct_est",
+    "dma_step_sample_counts",
+    "fast_sample_count",
+    "fast_wall_us_sample_mean",
+    "period_gt_62p5_sample_frac",
+    "actual_hz_device",
+    "raw_hz_device",
+    "lite_note",
+)
+
+ALL_CSV_COLUMNS = CSV_COLUMNS + PROFILE_CSV_COLUMNS + LITE_CSV_COLUMNS
 
 # Longitudinal per-task CSV (--task-csv).  "calls" and the other count
 # columns without a suffix are window deltas; maximum values are never
@@ -170,6 +262,10 @@ TASK_CSV_COLUMNS = (
     "matrix_deadline_crossed_count",
     "matrix_overdue_at_start_count",
     "budget_break_count",
+    # Appended for --lite task rows; blank in profile rows.
+    "sample_count_window",
+    "mean_wall_cycles_sample",
+    "measured",
 )
 
 
@@ -510,6 +606,382 @@ def profile_control(device, op: int, timeout_ms: int = 1000) -> dict:
     return parse_profile_control(
         _profile_read_response(device, timeout_ms, op), op
     )
+
+
+class LiteUnsupportedError(ProfileError):
+    """Firmware answered 255 to command 171: no Lite profile support."""
+
+    def __init__(self):
+        super().__init__(
+            "lite_unsupported",
+            "firmware does not support the Lite scan profile command "
+            f"{COMMAND_SCAN_PROFILE_LITE} (answered {COMMAND_UNKNOWN})",
+        )
+
+
+def lite_build_mode_label(build_mode) -> str:
+    return LITE_BUILD_MODE_LABELS.get(build_mode, f"unknown({build_mode})")
+
+
+def lite_build_mode_description(build_mode, features=None) -> str:
+    """I/F/L identification from build_mode, cross-checked by features."""
+    description = LITE_BUILD_MODE_DESCRIPTIONS.get(
+        build_mode, f"unknown build_mode {build_mode}"
+    )
+    if features is not None:
+        sampled = []
+        if features & LITE_FEATURE_IRQ:
+            sampled.append("irq")
+        if features & LITE_FEATURE_FG:
+            sampled.append("fg")
+        description += (
+            f" [features: {'+'.join(sampled) if sampled else 'none'}]"
+        )
+    return description
+
+
+def _lite_read_response(device, timeout_ms: int = 1000,
+                        op: int = LITE_OP_QUERY) -> bytes:
+    data = device.read(RAW_HID_EP_SIZE, timeout_ms)
+    if not data:
+        raise ProfileError(
+            "timeout", "No response from device (timeout) for Lite profile"
+        )
+    if len(data) < RAW_HID_EP_SIZE:
+        raise ProfileError(
+            "short_response", f"Short Lite profile response: {len(data)} bytes"
+        )
+    response = bytes(data)
+    if response[0] == COMMAND_UNKNOWN:
+        # 255 to the initial query means no Lite support (old firmware
+        # and D/Full builds alike).  After a successful query the same
+        # answer means that operation failed (e.g. a page read whose
+        # expected snapshot_id no longer matches), which excludes the
+        # window instead of aborting as "unsupported".
+        if op == LITE_OP_QUERY:
+            raise LiteUnsupportedError()
+        reasons = {
+            LITE_OP_RESET: "reset_failed",
+            LITE_OP_COMMIT: "commit_failed",
+            LITE_OP_PAGE: "page_read_failed",
+        }
+        raise ProfileError(
+            reasons.get(op, "lite_op_failed"),
+            f"Lite profile op {op} failed (firmware answered "
+            f"{COMMAND_UNKNOWN})",
+        )
+    if response[0] != COMMAND_SCAN_PROFILE_LITE:
+        raise ProfileError(
+            "unexpected_command",
+            f"Unexpected response command id: {response[0]} "
+            f"(expected {COMMAND_SCAN_PROFILE_LITE})",
+        )
+    return response
+
+
+def parse_lite_header(response: bytes) -> dict:
+    """Parse the 16-byte page header inside the 63-byte payload."""
+    if len(response) < RAW_HID_EP_SIZE:
+        raise ProfileError(
+            "short_response", f"Short Lite profile response: {len(response)} bytes"
+        )
+    if response[0] == COMMAND_UNKNOWN:
+        raise LiteUnsupportedError()
+    if response[0] != COMMAND_SCAN_PROFILE_LITE:
+        raise ProfileError(
+            "unexpected_command",
+            f"Unexpected response command id: {response[0]} "
+            f"(expected {COMMAND_SCAN_PROFILE_LITE})",
+        )
+    payload = response[1:]
+    version, op, page_index, page_count, data_bytes, snapshot_id, reset_id = (
+        struct.unpack_from("<BBHHHII", payload, 0)
+    )
+    if version != LITE_VERSION:
+        raise ProfileError(
+            "unsupported_lite_version",
+            f"Unsupported Lite profile version: {version} "
+            f"(expected {LITE_VERSION})",
+        )
+    if data_bytes > LITE_PAGE_DATA_SIZE:
+        raise ProfileError(
+            "page_data_too_large",
+            f"Lite profile page claims {data_bytes} data bytes "
+            f"(max {LITE_PAGE_DATA_SIZE})",
+        )
+    return {
+        "version": version,
+        "op": op,
+        "page_index": page_index,
+        "page_count": page_count,
+        "data_bytes": data_bytes,
+        "snapshot_id": snapshot_id,
+        "reset_id": reset_id,
+        "data": payload[LITE_HEADER_SIZE : LITE_HEADER_SIZE + data_bytes],
+    }
+
+
+def parse_lite_control(response: bytes, expected_op: int) -> dict:
+    """Parse a query/reset/commit response (control data in the page data)."""
+    header = parse_lite_header(response)
+    if header["op"] != expected_op:
+        raise ProfileError(
+            "op_mismatch",
+            f"Lite profile op mismatch: got {header['op']} "
+            f"(expected {expected_op})",
+        )
+    if header["data_bytes"] < 24:
+        raise ProfileError(
+            "short_control_data",
+            f"Lite profile control data too short: {header['data_bytes']} bytes",
+        )
+    features, clock_hz, state_flags, snapshot_bytes = struct.unpack_from(
+        "<IIII", header["data"], 0
+    )
+    (
+        max_pages,
+        task_count,
+        record_size,
+        build_mode,
+        dma_stride,
+        fg_stride,
+        reserved,
+    ) = struct.unpack_from("<HBBBBBB", header["data"], 16)
+    control = {
+        "op": header["op"],
+        "page_index": header["page_index"],
+        "page_count": header["page_count"],
+        "snapshot_id": header["snapshot_id"],
+        "reset_id": header["reset_id"],
+        "features": features,
+        "clock_hz": clock_hz,
+        "state_flags": state_flags,
+        "snapshot_bytes": snapshot_bytes,
+        "max_pages": max_pages,
+        "task_count": task_count,
+        "record_size": record_size,
+        "build_mode": build_mode,
+        "dma_stride": dma_stride,
+        "fg_stride": fg_stride,
+        "reserved": reserved,
+    }
+    if (
+        snapshot_bytes != LITE_SNAPSHOT_BYTES
+        or max_pages < LITE_PAGE_COUNT
+        or task_count != LITE_TASK_COUNT
+        or record_size != LITE_TASK_RECORD_SIZE
+        or build_mode not in LITE_BUILD_MODE_LABELS
+        or dma_stride != LITE_DMA_STRIDE
+        or fg_stride != LITE_FG_STRIDE
+    ):
+        raise ProfileError(
+            "unsupported_lite_layout",
+            "Unsupported Lite profile layout: "
+            f"snapshot_bytes={snapshot_bytes} max_pages={max_pages} "
+            f"task_count={task_count} record_size={record_size} "
+            f"build_mode={build_mode} dma_stride={dma_stride} "
+            f"fg_stride={fg_stride} "
+            f"(expected {LITE_SNAPSHOT_BYTES} bytes, "
+            f"{LITE_PAGE_COUNT} pages, {LITE_TASK_COUNT} tasks, "
+            f"{LITE_TASK_RECORD_SIZE}-byte records, build_mode 1/2/3, "
+            f"dma_stride {LITE_DMA_STRIDE}, fg_stride {LITE_FG_STRIDE})",
+        )
+    return control
+
+
+def lite_control(device, op: int, timeout_ms: int = 1000) -> dict:
+    send_command(device, COMMAND_SCAN_PROFILE_LITE, bytes([op]))
+    return parse_lite_control(_lite_read_response(device, timeout_ms, op), op)
+
+
+def parse_lite_snapshot(data: bytes) -> dict:
+    """Parse the reassembled 364-byte Lite snapshot (all u32 LE)."""
+    if len(data) < LITE_SNAPSHOT_BYTES:
+        raise ProfileError(
+            "short_snapshot",
+            f"Lite profile snapshot too short: {len(data)} bytes "
+            f"(expected {LITE_SNAPSHOT_BYTES})",
+        )
+    data = data[:LITE_SNAPSHOT_BYTES]
+
+    def u32(offset):
+        return struct.unpack_from("<I", data, offset)[0]
+
+    snapshot = {
+        "cycle": u32(0),
+        # Alias so the profile CSV columns (elapsed_cycles, ...) and the
+        # sample plumbing can be reused; this is the raw u32 cycle.
+        "elapsed_cycles": u32(0),
+        "generation": u32(4),
+        "matrix_scan_count": u32(8),
+        "overload_missed": u32(12),
+        "divider": u32(16),
+        "clock_hz": u32(20),
+        "state_flags": u32(24),
+        "reset_id": u32(28),
+        "snapshot_id": u32(32),
+        "adc_start_path": u32(36),
+        "hw_fallback_count": u32(40),
+        "analog_dma_error_count": u32(44),
+        "read_width_cycles": u32(48),
+        "diagnostic_mode": u32(52),
+        "dma_sample_count": u32(56),
+        "dma_sample_cycles_sum": u32(60),
+        "dma_sample_max_since_reset": u32(64),
+        "dma_step_sample_counts": [
+            u32(68 + 4 * step) for step in range(LITE_DMA_STEP_COUNT)
+        ],
+        "dma_step_sample_cycles_sums": [
+            u32(100 + 4 * step) for step in range(LITE_DMA_STEP_COUNT)
+        ],
+        "dma_anomaly_count": u32(132),
+        "fast_sample_count": u32(136),
+        "fast_duration_cycles_sum": u32(140),
+        "fast_duration_max_since_reset": u32(144),
+        "fast_pair_count": u32(148),
+        "fast_period_cycles_sum": u32(152),
+        "fast_period_max_since_reset": u32(156),
+        "fast_gap_cycles_sum": u32(160),
+        "fast_gap_max_since_reset": u32(164),
+        "fast_period_gt_62p5_count": u32(168),
+        # Filled from the commit control by fetch_lite_snapshot.
+        "build_mode": None,
+        "host_timestamp_mid": None,
+        "tasks": [],
+    }
+    for task_id in range(LITE_TASK_COUNT):
+        base = LITE_TASK_OFFSET + task_id * LITE_TASK_RECORD_SIZE
+
+        def tu32(offset, base=base):
+            return struct.unpack_from("<I", data, base + offset)[0]
+
+        flags = tu32(20)
+        snapshot["tasks"].append(
+            {
+                "task_id": task_id,
+                "task_name": LITE_TASK_NAMES[task_id],
+                "calls": tu32(0),
+                "sample_count": tu32(4),
+                "sample_cycles_sum": tu32(8),
+                "sample_max_since_reset": tu32(12),
+                "budget_breaks": tu32(16),
+                "flags": flags,
+                "measured": bool(flags & 1),
+            }
+        )
+    return snapshot
+
+
+def fetch_lite_snapshot(device, timeout_ms: int = 1000) -> dict:
+    """Commit one Lite snapshot and read all of its pages.
+
+    Every page must belong to the committed snapshot_id/reset_id; mixed,
+    missing or short pages raise ProfileError with the exclude reason.
+    The returned snapshot carries host_timestamp_mid (midpoint of the
+    commit request/response) and fetch_round_trip_s for host-time rates.
+    """
+    fetch_start = time.monotonic()
+    send_command(device, COMMAND_SCAN_PROFILE_LITE, bytes([LITE_OP_COMMIT]))
+    commit_response = _lite_read_response(device, timeout_ms, LITE_OP_COMMIT)
+    commit_receive = time.monotonic()
+    control = parse_lite_control(commit_response, LITE_OP_COMMIT)
+    snapshot_id = control["snapshot_id"]
+    reset_id = control["reset_id"]
+
+    pages = []
+    for page_index in range(LITE_PAGE_COUNT):
+        payload = struct.pack("<BHI", LITE_OP_PAGE, page_index, snapshot_id)
+        send_command(device, COMMAND_SCAN_PROFILE_LITE, payload)
+        header = parse_lite_header(
+            _lite_read_response(device, timeout_ms, LITE_OP_PAGE)
+        )
+        if header["op"] != LITE_OP_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Lite profile page op mismatch: got {header['op']} "
+                f"(expected {LITE_OP_PAGE})",
+            )
+        if header["snapshot_id"] != snapshot_id:
+            raise ProfileError(
+                "snapshot_id_mismatch",
+                f"Lite profile page {page_index} belongs to snapshot "
+                f"{header['snapshot_id']} (expected {snapshot_id}); "
+                "pages from different snapshots must not be mixed",
+            )
+        if header["reset_id"] != reset_id:
+            raise ProfileError(
+                "reset_id_mismatch",
+                f"Lite profile page {page_index} belongs to reset "
+                f"{header['reset_id']} (expected {reset_id})",
+            )
+        if header["page_count"] != LITE_PAGE_COUNT:
+            raise ProfileError(
+                "page_count_mismatch",
+                f"Lite profile page_count {header['page_count']} "
+                f"(expected {LITE_PAGE_COUNT})",
+            )
+        if header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Lite profile page missing/out of order: requested "
+                f"{page_index}, got {header['page_index']}",
+            )
+        expected_bytes = min(
+            LITE_PAGE_DATA_SIZE,
+            LITE_SNAPSHOT_BYTES - page_index * LITE_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Lite profile page {page_index} has "
+                f"{header['data_bytes']} data bytes "
+                f"(expected {expected_bytes})",
+            )
+        pages.append(header["data"])
+
+    snapshot = parse_lite_snapshot(b"".join(pages))
+    if snapshot["snapshot_id"] != snapshot_id:
+        raise ProfileError(
+            "snapshot_id_mismatch",
+            f"Lite snapshot body id {snapshot['snapshot_id']} does not "
+            f"match committed snapshot {snapshot_id}",
+        )
+    if snapshot["reset_id"] != reset_id:
+        raise ProfileError(
+            "reset_id_mismatch",
+            f"Lite snapshot body reset_id {snapshot['reset_id']} does "
+            f"not match committed reset {reset_id}",
+        )
+    if control["clock_hz"] and snapshot["clock_hz"] != control["clock_hz"]:
+        raise ProfileError(
+            "clock_hz_mismatch",
+            f"Lite snapshot clock_hz {snapshot['clock_hz']} does not "
+            f"match commit clock_hz {control['clock_hz']}",
+        )
+    snapshot["build_mode"] = control["build_mode"]
+    snapshot["host_timestamp_mid"] = (fetch_start + commit_receive) / 2.0
+    snapshot["fetch_round_trip_s"] = time.monotonic() - fetch_start
+    snapshot["control"] = control
+    return snapshot
+
+
+def lite_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
+    """Reason a Lite snapshot cannot serve as a baseline, or None.
+
+    Sticky error flags do not make a baseline unusable by themselves;
+    window validation localizes them by counter/flag transitions.  A
+    missing snapshot/clock validity flag or a zero clock means the
+    values themselves cannot be trusted.  The u32 cycle may legitimately
+    be near zero right after a reset, so it is not checked here.
+    """
+    flags = snapshot["state_flags"]
+    if not flags & LITE_STATE_SNAPSHOT_VALID:
+        return "snapshot_invalid"
+    if not flags & LITE_STATE_CLOCK_VALID:
+        return "clock_invalid"
+    if snapshot["clock_hz"] <= 0:
+        return "clock_hz_zero"
+    return None
 
 
 def parse_profile_snapshot(data: bytes) -> dict:
@@ -1261,6 +1733,430 @@ def summarize_profile(windows: list[dict]) -> dict:
     }
 
 
+def compute_lite_window(
+    previous: dict,
+    current: dict,
+    window_id: int = 1,
+    max_gap: float | None = None,
+) -> dict:
+    """Diff two Lite snapshots from the same reset generation.
+
+    All snapshot counters are u32 and diffed modulo 2**32 (the cycle
+    counter wraps in ~20 s at 216 MHz, sample cycle sums soon after).
+    Host-time raw/actual rates fill the legacy columns; device-time
+    rates (delta * clock_hz / elapsed) are reported separately.  Any
+    integrity problem excludes the window with a reason instead of
+    silently repairing the numbers; a withheld DMA estimate (missing
+    step samples) does not exclude the window, it is noted in
+    lite_note with the mean/pct left blank (N/A, never zero).
+    """
+    reasons = []
+    notes = []
+
+    def exclude(reason):
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def delta(field):
+        return uint32_delta(current[field], previous[field])
+
+    prev_flags = previous["state_flags"]
+    cur_flags = current["state_flags"]
+
+    for snapshot in (previous, current):
+        issue = lite_snapshot_intrinsic_issue(snapshot)
+        if issue is not None:
+            exclude(issue)
+    if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_READ_FAILED):
+        exclude("read_failed")
+    if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_DMA_ERROR):
+        exclude("dma_error")
+    if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_HW_FALLBACK):
+        exclude("hw_fallback")
+    if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_DMA_ANOMALY):
+        exclude("dma_anomaly")
+    if current["reset_id"] != previous["reset_id"]:
+        exclude("reset_id_changed")
+    if current["clock_hz"] != previous["clock_hz"]:
+        exclude("clock_hz_changed")
+    if current["divider"] != previous["divider"]:
+        exclude("divider_changed")
+    if (
+        previous.get("build_mode") is not None
+        and current.get("build_mode") is not None
+        and current["build_mode"] != previous["build_mode"]
+    ):
+        exclude("build_mode_changed")
+    if delta("hw_fallback_count") > 0:
+        exclude("hw_fallback")
+    if delta("analog_dma_error_count") > 0:
+        exclude("analog_dma_error")
+    if delta("dma_anomaly_count") > 0:
+        exclude("dma_anomaly")
+
+    d_elapsed = uint32_delta(current["cycle"], previous["cycle"])
+    if d_elapsed == 0:
+        exclude("elapsed_zero")
+    elif d_elapsed >= 2**31:
+        # Half the u32 range or more cannot be told apart from a
+        # backwards/reset cycle counter.
+        exclude("elapsed_ambiguous")
+    if current["snapshot_id"] == previous["snapshot_id"]:
+        exclude("snapshot_id_duplicate")
+    elif uint32_delta(current["snapshot_id"], previous["snapshot_id"]) >= 2**31:
+        exclude("snapshot_id_regression")
+
+    # "Since reset" maxima never wrap; a decrease means the counters
+    # were reset without reset_id changing (or the data is corrupt).
+    max_fields = (
+        "dma_sample_max_since_reset",
+        "fast_duration_max_since_reset",
+        "fast_period_max_since_reset",
+    )
+    regression_fields = [
+        field for field in max_fields if current[field] < previous[field]
+    ]
+    for prev_task, cur_task in zip(previous["tasks"], current["tasks"]):
+        if cur_task["sample_max_since_reset"] < prev_task[
+            "sample_max_since_reset"
+        ]:
+            regression_fields.append(
+                f"task{cur_task['task_id']}.sample_max_since_reset"
+            )
+    if regression_fields:
+        exclude("counter_regression")
+
+    host_dt = None
+    if (
+        previous.get("host_timestamp_mid") is not None
+        and current.get("host_timestamp_mid") is not None
+    ):
+        host_dt = current["host_timestamp_mid"] - previous["host_timestamp_mid"]
+        gap_limit = LITE_MAX_HOST_GAP_S
+        if max_gap is not None:
+            gap_limit = min(gap_limit, max_gap)
+        if host_dt <= 0:
+            exclude("non_positive_host_dt")
+        elif host_dt > gap_limit:
+            exclude("long_gap")
+
+    clock_hz = current["clock_hz"]
+    device_dt = (
+        d_elapsed / clock_hz
+        if 0 < d_elapsed < 2**31 and clock_hz > 0
+        else None
+    )
+    dG = delta("generation")
+    dM = delta("matrix_scan_count")
+    dL = delta("overload_missed")
+    divider = current["divider"]
+
+    # --- DMA sampled estimate -------------------------------------------
+    dma_sample_count = delta("dma_sample_count")
+    dma_sample_cycles_sum = delta("dma_sample_cycles_sum")
+    step_counts = [
+        uint32_delta(cur, prev)
+        for cur, prev in zip(
+            current["dma_step_sample_counts"],
+            previous["dma_step_sample_counts"],
+        )
+    ]
+    step_sums = [
+        uint32_delta(cur, prev)
+        for cur, prev in zip(
+            current["dma_step_sample_cycles_sums"],
+            previous["dma_step_sample_cycles_sums"],
+        )
+    ]
+    dma_completions_est = LITE_DMA_COMPLETIONS_PER_GENERATION * dG
+    dma_mean = None
+    if dma_sample_count == 0:
+        notes.append("dma_no_samples")
+    elif 0 in step_counts:
+        missing = [str(step) for step, count in enumerate(step_counts)
+                   if count == 0]
+        notes.append("dma_step_missing:" + ",".join(missing))
+    elif max(step_counts) / min(step_counts) > LITE_STEP_SKEW_RATIO:
+        # Skewed step sampling: equal-weight average of per-step means
+        # so an over-sampled step cannot dominate the estimate.
+        dma_mean = sum(
+            step_sum / step_count
+            for step_sum, step_count in zip(step_sums, step_counts)
+        ) / len(step_counts)
+        notes.append("dma_step_weighted")
+    else:
+        dma_mean = dma_sample_cycles_sum / dma_sample_count
+    dma_est_cycles = (
+        dma_mean * dma_completions_est if dma_mean is not None else None
+    )
+    dma_body_pct_est = (
+        100.0 * dma_est_cycles / d_elapsed
+        if dma_est_cycles is not None and d_elapsed > 0
+        else None
+    )
+
+    # --- Fast (foreground) samples --------------------------------------
+    fast_sample_count = delta("fast_sample_count")
+    fast_duration_cycles_sum = delta("fast_duration_cycles_sum")
+    fast_pair_count = delta("fast_pair_count")
+    fast_period_gt_62p5_count = delta("fast_period_gt_62p5_count")
+    if fast_sample_count == 0:
+        notes.append("fast_no_samples")
+    fast_wall_us_sample_mean = (
+        fast_duration_cycles_sum / fast_sample_count * 1_000_000.0 / clock_hz
+        if fast_sample_count > 0 and clock_hz > 0
+        else None
+    )
+    period_gt_62p5_sample_frac = (
+        fast_period_gt_62p5_count / fast_pair_count
+        if fast_pair_count > 0
+        else None
+    )
+
+    task_rows = []
+    for prev_task, cur_task in zip(previous["tasks"], current["tasks"]):
+        sample_count_window = uint32_delta(
+            cur_task["sample_count"], prev_task["sample_count"]
+        )
+        wall_window = uint32_delta(
+            cur_task["sample_cycles_sum"], prev_task["sample_cycles_sum"]
+        )
+        measured = cur_task["measured"]
+        task_rows.append(
+            {
+                "window_id": window_id,
+                "task_id": cur_task["task_id"],
+                "task_name": cur_task["task_name"],
+                "calls": uint32_delta(cur_task["calls"], prev_task["calls"]),
+                "calls_since_reset": cur_task["calls"],
+                "wall_cycles_window": wall_window,
+                "wall_cycles_since_reset": cur_task["sample_cycles_sum"],
+                # Lite has no net/delay/deadline accounting: blank.
+                "net_cycles_window": None,
+                "net_cycles_since_reset": None,
+                "max_wall_cycles_since_reset": cur_task[
+                    "sample_max_since_reset"
+                ],
+                "max_net_cycles_since_reset": None,
+                "delay_total_us_window": None,
+                "delay_max_us_since_reset": None,
+                "delay_ge_period_count": None,
+                "matrix_deadline_crossed_count": None,
+                "matrix_overdue_at_start_count": None,
+                "budget_break_count": uint32_delta(
+                    cur_task["budget_breaks"], prev_task["budget_breaks"]
+                ),
+                "sample_count_window": sample_count_window,
+                "mean_wall_cycles_sample": (
+                    wall_window / sample_count_window
+                    if measured and sample_count_window > 0
+                    else None
+                ),
+                "measured": measured,
+            }
+        )
+
+    invalid_reason = ";".join(reasons) if reasons else None
+    build_mode = current.get("build_mode")
+    return {
+        "window_id": window_id,
+        "dt": host_dt,
+        "device_dt": device_dt,
+        "host_dt": host_dt,
+        "dG": dG,
+        "dM": dM,
+        "dL": dL,
+        "divider": divider,
+        # Legacy columns carry host-time rates in lite mode.
+        "raw_hz": dG / host_dt if host_dt and host_dt > 0 else None,
+        "actual_hz": dM / host_dt if host_dt and host_dt > 0 else None,
+        "expected_hz": (
+            dG / (divider * host_dt)
+            if host_dt and host_dt > 0 and divider > 0
+            else None
+        ),
+        "raw_hz_host": dG / host_dt if host_dt and host_dt > 0 else None,
+        "actual_hz_host": dM / host_dt if host_dt and host_dt > 0 else None,
+        "raw_hz_device": (
+            dG * clock_hz / d_elapsed
+            if device_dt is not None and d_elapsed > 0
+            else None
+        ),
+        "actual_hz_device": (
+            dM * clock_hz / d_elapsed
+            if device_dt is not None and d_elapsed > 0
+            else None
+        ),
+        "effective_divider": dG / dM if dM > 0 else None,
+        "missed_rate": dL / (dM + dL) if dM + dL > 0 else None,
+        "valid": invalid_reason is None,
+        "invalid_reason": invalid_reason,
+        "exclude_reason": invalid_reason,
+        "reasons": reasons,
+        "regression_fields": regression_fields,
+        "reset_id": current["reset_id"],
+        "snapshot_id": current["snapshot_id"],
+        "elapsed_cycles": current["cycle"],
+        "clock_hz": clock_hz,
+        "d_elapsed_cycles": d_elapsed,
+        "lite_build_mode": (
+            lite_build_mode_label(build_mode) if build_mode is not None else None
+        ),
+        "build_mode": build_mode,
+        "dma_sample_count": dma_sample_count,
+        "dma_sample_cycles_sum": dma_sample_cycles_sum,
+        "dma_mean_sample_cycles": dma_mean,
+        "dma_sample_max_since_reset": current["dma_sample_max_since_reset"],
+        "dma_completions_est": dma_completions_est,
+        "dma_body_pct_est": dma_body_pct_est,
+        "dma_est_cycles": dma_est_cycles,
+        "dma_step_sample_counts": step_counts,
+        "dma_step_sample_cycles_sums": step_sums,
+        "fast_sample_count": fast_sample_count,
+        "fast_duration_cycles_sum": fast_duration_cycles_sum,
+        "fast_pair_count": fast_pair_count,
+        "fast_period_gt_62p5_count": fast_period_gt_62p5_count,
+        "fast_wall_us_sample_mean": fast_wall_us_sample_mean,
+        "period_gt_62p5_sample_frac": period_gt_62p5_sample_frac,
+        "lite_note": ";".join(notes) if notes else None,
+        "tasks": task_rows,
+    }
+
+
+def compute_lite_windows(
+    snapshots: list[dict], max_gap: float | None = None
+) -> list[dict]:
+    return [
+        compute_lite_window(previous, current, index + 1, max_gap)
+        for index, (previous, current) in enumerate(
+            zip(snapshots, snapshots[1:])
+        )
+    ]
+
+
+def summarize_lite(windows: list[dict]) -> dict:
+    """Recompute the summary from valid-window totals.
+
+    Rates are total counts over total valid time (never a mean of
+    per-window rates); the DMA body percentage is total estimated
+    cycles over the total elapsed cycles of the windows that produced
+    an estimate (never a mean of per-window percentages).
+    """
+    valid = [window for window in windows if window["valid"]]
+    total_host_dt = sum((window["host_dt"] or 0.0 for window in valid), 0.0)
+    total_device_dt = sum(
+        (window["device_dt"] or 0.0 for window in valid), 0.0
+    )
+    total_dG = sum(window["dG"] for window in valid)
+    total_dM = sum(window["dM"] for window in valid)
+    total_dL = sum(window["dL"] for window in valid)
+    total_elapsed = sum(window["d_elapsed_cycles"] for window in valid)
+
+    estimated = [
+        window for window in valid if window["dma_est_cycles"] is not None
+    ]
+    total_dma_est_cycles = sum(
+        window["dma_est_cycles"] for window in estimated
+    )
+    total_dma_est_elapsed = sum(
+        window["d_elapsed_cycles"] for window in estimated
+    )
+    total_fast_samples = sum(window["fast_sample_count"] for window in valid)
+    total_fast_duration_s = sum(
+        window["fast_duration_cycles_sum"] / window["clock_hz"]
+        for window in valid
+        if window["clock_hz"] > 0
+    )
+    total_fast_pairs = sum(window["fast_pair_count"] for window in valid)
+    total_period_gt = sum(
+        window["fast_period_gt_62p5_count"] for window in valid
+    )
+
+    if total_host_dt > 0 and valid and all(
+        window["divider"] > 0 for window in valid
+    ):
+        expected_hz = (
+            sum(window["dG"] / window["divider"] for window in valid)
+            / total_host_dt
+        )
+    else:
+        expected_hz = None
+    actual_device_values = [
+        window["actual_hz_device"]
+        for window in valid
+        if window["actual_hz_device"] is not None
+    ]
+    build_modes = {window["lite_build_mode"] for window in valid}
+    return {
+        "valid_windows": len(valid),
+        "invalid_windows": len(windows) - len(valid),
+        "lite_build_mode": (
+            build_modes.pop() if len(build_modes) == 1 else None
+        ),
+        "total_dt": total_host_dt,
+        "total_host_dt": total_host_dt,
+        "total_device_dt": total_device_dt,
+        "total_dG": total_dG,
+        "total_dM": total_dM,
+        "total_dL": total_dL,
+        "total_elapsed_cycles": total_elapsed,
+        "raw_hz": total_dG / total_host_dt if total_host_dt > 0 else None,
+        "actual_hz": total_dM / total_host_dt if total_host_dt > 0 else None,
+        "expected_hz": expected_hz,
+        "raw_hz_host": total_dG / total_host_dt if total_host_dt > 0 else None,
+        "actual_hz_host": (
+            total_dM / total_host_dt if total_host_dt > 0 else None
+        ),
+        "raw_hz_device": (
+            total_dG / total_device_dt if total_device_dt > 0 else None
+        ),
+        "actual_hz_device": (
+            total_dM / total_device_dt if total_device_dt > 0 else None
+        ),
+        "effective_divider": total_dG / total_dM if total_dM > 0 else None,
+        "missed_rate": (
+            total_dL / (total_dM + total_dL) if total_dM + total_dL > 0 else None
+        ),
+        "dma_estimate_windows": len(estimated),
+        "dma_sample_count": sum(
+            window["dma_sample_count"] for window in valid
+        ),
+        "dma_completions_est": sum(
+            window["dma_completions_est"] for window in valid
+        ),
+        "dma_est_cycles": total_dma_est_cycles if estimated else None,
+        "dma_body_pct_est": (
+            100.0 * total_dma_est_cycles / total_dma_est_elapsed
+            if estimated and total_dma_est_elapsed > 0
+            else None
+        ),
+        "fast_sample_count": total_fast_samples,
+        "fast_wall_us_sample_mean": (
+            total_fast_duration_s / total_fast_samples * 1_000_000.0
+            if total_fast_samples > 0
+            else None
+        ),
+        "period_gt_62p5_sample_frac": (
+            total_period_gt / total_fast_pairs if total_fast_pairs > 0 else None
+        ),
+        "min_actual_hz_device": (
+            min(actual_device_values) if actual_device_values else None
+        ),
+        "frac_windows_ge_15840": (
+            sum(value >= 15840 for value in actual_device_values)
+            / len(actual_device_values)
+            if actual_device_values
+            else None
+        ),
+        "mean_raw_ge_32000": (
+            total_device_dt > 0 and total_dG / total_device_dt >= 32000
+        ),
+        "mean_actual_ge_16000": (
+            total_device_dt > 0 and total_dM / total_device_dt >= 16000
+        ),
+    }
+
+
 def collect_matrix_samples(device, duration: float, interval: float) -> list[dict]:
     samples = []
     first_timestamp = None
@@ -1466,6 +2362,189 @@ def collect_profile_samples(device, duration: float, interval: float,
     return samples, windows
 
 
+def make_lite_sample(snapshot: dict | None, window: dict | None = None,
+                     error_reason: str | None = None,
+                     timestamp_mid: float | None = None,
+                     round_trip_s: float = 0.0) -> dict:
+    if snapshot is None:
+        # A failed fetch: values stay unknown (blank in CSV), never zero.
+        return {
+            "timestamp_mid": timestamp_mid,
+            "round_trip_s": round_trip_s,
+            "generation": None,
+            "matrix_scan_count": None,
+            "overload_missed": None,
+            "divider": None,
+            "lite": None,
+            "profile_window": window,
+            "profile_error_reason": error_reason,
+        }
+    return {
+        "timestamp_mid": snapshot.get("host_timestamp_mid"),
+        "round_trip_s": snapshot.get("fetch_round_trip_s", 0.0),
+        "generation": snapshot["generation"],
+        "matrix_scan_count": snapshot["matrix_scan_count"],
+        "overload_missed": snapshot["overload_missed"],
+        "divider": snapshot["divider"],
+        "lite": snapshot,
+        "profile_window": window,
+        "profile_error_reason": None,
+    }
+
+
+def fetch_lite_baseline(device, expected_reset_id: int | None = None,
+                        attempts: int = 3) -> dict:
+    """First usable Lite snapshot; pre-baseline waiting is not measured."""
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            snapshot = fetch_lite_snapshot(device)
+        except LiteUnsupportedError:
+            raise
+        except ProfileError as exc:
+            last_error = exc
+        else:
+            if (
+                expected_reset_id is not None
+                and snapshot["reset_id"] != expected_reset_id
+            ):
+                last_error = ProfileError(
+                    "reset_id_mismatch",
+                    f"Baseline reset_id {snapshot['reset_id']} does not "
+                    f"match reset response {expected_reset_id}",
+                )
+            else:
+                issue = lite_snapshot_intrinsic_issue(snapshot)
+                if issue is None:
+                    return snapshot
+                last_error = ProfileError(
+                    issue, f"Baseline snapshot is not usable: {issue}"
+                )
+        if attempt + 1 < attempts:
+            time.sleep(0.05)
+    raise ProfileError(
+        last_error.reason if last_error else "baseline_failed",
+        f"Could not obtain a valid baseline snapshot: {last_error}",
+    )
+
+
+def collect_lite_samples(device, duration: float, interval: float,
+                         reset: bool = False,
+                         max_gap: float | None = None,
+                         on_window=None):
+    """Query (and optionally reset), baseline, then poll Lite snapshots.
+
+    Returns (samples, windows).  A failed snapshot fetch excludes that
+    window with its reason and the next good snapshot becomes a fresh
+    baseline, so an excluded period is never folded into a later window.
+    """
+    control = lite_control(device, LITE_OP_QUERY)
+    required_features = (
+        LITE_FEATURE_SUPPORTED
+        | LITE_FEATURE_SNAPSHOT
+        | LITE_FEATURE_TASKS
+        | (LITE_FEATURE_RESET if reset else 0)
+    )
+    if control["features"] & required_features != required_features:
+        raise ProfileError(
+            "unsupported_lite_features",
+            f"Firmware Lite profile features 0x{control['features']:08X} "
+            f"lack required bits 0x{required_features:08X}",
+        )
+    print(
+        "Lite profile: "
+        "build_mode="
+        f"{lite_build_mode_description(control['build_mode'], control['features'])} "
+        f"features=0x{control['features']:08X} "
+        f"clock_hz={control['clock_hz']} "
+        f"state_flags=0x{control['state_flags']:08X} "
+        f"snapshot_bytes={control['snapshot_bytes']} "
+        f"tasks={control['task_count']} "
+        f"dma_stride={control['dma_stride']} "
+        f"fg_stride={control['fg_stride']}"
+    )
+    expected_reset_id = None
+    if reset:
+        reset_control = lite_control(device, LITE_OP_RESET)
+        expected_reset_id = reset_control["reset_id"]
+        print(f"Lite profile counters reset (reset_id={expected_reset_id}).")
+
+    baseline = fetch_lite_baseline(device, expected_reset_id)
+    samples = [make_lite_sample(baseline)]
+    windows = []
+    if duration <= 0:
+        return samples, windows
+
+    previous = baseline
+    anchor = baseline.get("host_timestamp_mid") or time.monotonic()
+    window_id = 0
+    while window_id * interval < duration:
+        window_id += 1
+        delay = anchor + window_id * interval - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        attempt_start = time.monotonic()
+        try:
+            current = fetch_lite_snapshot(device)
+        except LiteUnsupportedError:
+            raise
+        except ProfileError as exc:
+            window = {
+                "window_id": window_id,
+                "valid": False,
+                "invalid_reason": exc.reason,
+                "exclude_reason": exc.reason,
+                "reasons": [exc.reason],
+                "tasks": [],
+            }
+            windows.append(window)
+            samples.append(
+                make_lite_sample(
+                    None,
+                    window=window,
+                    error_reason=exc.reason,
+                    timestamp_mid=attempt_start,
+                    round_trip_s=time.monotonic() - attempt_start,
+                )
+            )
+            previous = None
+            if on_window is not None:
+                on_window(window)
+            continue
+        if previous is None:
+            # Fresh baseline after an excluded window; no diff is taken
+            # across the gap.
+            issue = lite_snapshot_intrinsic_issue(current)
+            if issue is not None:
+                window = {
+                    "window_id": window_id,
+                    "valid": False,
+                    "invalid_reason": issue,
+                    "exclude_reason": issue,
+                    "reasons": [issue],
+                    "tasks": [],
+                }
+                windows.append(window)
+                samples.append(make_lite_sample(current, window=window))
+                if on_window is not None:
+                    on_window(window)
+                continue
+            samples.append(make_lite_sample(current))
+            previous = current
+            print(
+                f"[lite] re-baseline snapshot_id={current['snapshot_id']} "
+                f"reset_id={current['reset_id']}"
+            )
+            continue
+        window = compute_lite_window(previous, current, window_id, max_gap)
+        windows.append(window)
+        samples.append(make_lite_sample(current, window=window))
+        previous = current
+        if on_window is not None:
+            on_window(window)
+    return samples, windows
+
+
 def _csv_cell(value):
     if value is None:
         return ""
@@ -1501,7 +2580,7 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                 sample["overload_missed"],
                 sample["divider"],
             ]
-            is_profile = "profile" in sample
+            is_profile = "profile" in sample or "lite" in sample
             if is_profile:
                 window = sample.get("profile_window")
             elif index == 0:
@@ -1526,7 +2605,11 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                         window.get("invalid_reason"),
                     ]
                 )
-            snapshot = sample.get("profile") if is_profile else None
+            snapshot = (
+                sample.get("profile") or sample.get("lite")
+                if is_profile
+                else None
+            )
             if snapshot is not None:
                 row.extend(
                     [
@@ -1558,6 +2641,41 @@ def write_csv(path: str, samples: list[dict], windows: list[dict]):
                 row.extend([""] * 11)
             # exclude_reason mirrors invalid_reason exactly.
             row.append(window.get("invalid_reason") if window else None)
+            if window is not None and "lite_build_mode" in window:
+                step_counts = window.get("dma_step_sample_counts")
+                row.extend(
+                    [
+                        window.get("lite_build_mode"),
+                        window.get("dma_sample_count"),
+                        window.get("dma_sample_cycles_sum"),
+                        window.get("dma_mean_sample_cycles"),
+                        window.get("dma_sample_max_since_reset"),
+                        window.get("dma_completions_est"),
+                        window.get("dma_body_pct_est"),
+                        ";".join(str(count) for count in step_counts)
+                        if step_counts is not None
+                        else None,
+                        window.get("fast_sample_count"),
+                        window.get("fast_wall_us_sample_mean"),
+                        window.get("period_gt_62p5_sample_frac"),
+                        window.get("actual_hz_device"),
+                        window.get("raw_hz_device"),
+                        window.get("lite_note"),
+                    ]
+                )
+            elif snapshot is not None and "dma_step_sample_counts" in snapshot:
+                # Lite baseline row: build mode only, no window diff yet.
+                build_mode = snapshot.get("build_mode")
+                row.extend(
+                    [
+                        lite_build_mode_label(build_mode)
+                        if build_mode is not None
+                        else None
+                    ]
+                    + [""] * (len(LITE_CSV_COLUMNS) - 1)
+                )
+            else:
+                row.extend([""] * len(LITE_CSV_COLUMNS))
             writer.writerow([_csv_cell(value) for value in row])
 
 
@@ -1582,6 +2700,35 @@ def profile_snapshot_task_rows(snapshot: dict, window_id: int = 0) -> list[dict]
             "matrix_deadline_crossed_count": None,
             "matrix_overdue_at_start_count": None,
             "budget_break_count": None,
+        }
+        for task in snapshot["tasks"]
+    ]
+
+
+def lite_snapshot_task_rows(snapshot: dict, window_id: int = 0) -> list[dict]:
+    """Lite task rows for a lone snapshot: since-reset values, no diff."""
+    return [
+        {
+            "window_id": window_id,
+            "task_id": task["task_id"],
+            "task_name": task["task_name"],
+            "calls": None,
+            "calls_since_reset": task["calls"],
+            "wall_cycles_window": None,
+            "wall_cycles_since_reset": task["sample_cycles_sum"],
+            "net_cycles_window": None,
+            "net_cycles_since_reset": None,
+            "max_wall_cycles_since_reset": task["sample_max_since_reset"],
+            "max_net_cycles_since_reset": None,
+            "delay_total_us_window": None,
+            "delay_max_us_since_reset": None,
+            "delay_ge_period_count": None,
+            "matrix_deadline_crossed_count": None,
+            "matrix_overdue_at_start_count": None,
+            "budget_break_count": None,
+            "sample_count_window": None,
+            "mean_wall_cycles_sample": None,
+            "measured": task["measured"],
         }
         for task in snapshot["tasks"]
     ]
@@ -1680,6 +2827,107 @@ def print_profile_summary(summary: dict):
         f"{_fmt(summary['unclassified_pct'], '.2f')}%"
     )
     print(f"  min_actual_hz (device)  : {_fmt(summary['min_actual_hz'])}")
+    print(
+        "  frac_windows_ge_15840   : "
+        f"{_fmt(summary['frac_windows_ge_15840'], '.4f')}"
+    )
+
+
+def print_lite_window(window: dict):
+    window_id = window.get("window_id", "?")
+    if not window.get("valid"):
+        print(
+            f"[lite window {window_id}] INVALID "
+            f"exclude_reason={window.get('invalid_reason')}"
+        )
+        if "raw_hz" not in window:
+            return
+    print(
+        f"[lite window {window_id}] "
+        f"mode={window.get('lite_build_mode')} "
+        f"host_dt={_fmt(window.get('host_dt'), '.3f')}s "
+        f"device_dt={_fmt(window.get('device_dt'), '.3f')}s "
+        f"raw={_fmt(window.get('raw_hz'))}Hz(host) "
+        f"actual={_fmt(window.get('actual_hz'))}Hz(host) "
+        f"raw_device={_fmt(window.get('raw_hz_device'))}Hz "
+        f"actual_device={_fmt(window.get('actual_hz_device'))}Hz "
+        f"missed={_fmt(window.get('missed_rate'), '.2%')} "
+        f"DMA body est={_fmt(window.get('dma_body_pct_est'), '.2f')}% "
+        f"(mean {_fmt(window.get('dma_mean_sample_cycles'), '.1f')} cycles, "
+        f"{window.get('dma_sample_count')} samples, "
+        f"{window.get('dma_completions_est')} completions est) "
+        f"fast mean={_fmt(window.get('fast_wall_us_sample_mean'), '.2f')}us "
+        f"({window.get('fast_sample_count')} samples) "
+        f"period>62.5us frac="
+        f"{_fmt(window.get('period_gt_62p5_sample_frac'), '.4f')}"
+        + (f" note={window['lite_note']}" if window.get("lite_note") else "")
+    )
+
+
+def print_lite_snapshot(snapshot: dict):
+    print("=== Lite Scan Profile Snapshot ===")
+    print(
+        f"  build_mode            : "
+        f"{lite_build_mode_description(snapshot.get('build_mode'))}"
+    )
+    print(f"  reset_id              : {snapshot['reset_id']}")
+    print(f"  snapshot_id           : {snapshot['snapshot_id']}")
+    print(f"  cycle                 : {snapshot['cycle']}")
+    print(f"  clock_hz              : {snapshot['clock_hz']}")
+    print(f"  state_flags           : 0x{snapshot['state_flags']:08X}")
+    print(f"  generation            : {snapshot['generation']}")
+    print(f"  matrix_scan_count     : {snapshot['matrix_scan_count']}")
+    print(f"  overload_missed       : {snapshot['overload_missed']}")
+    print(f"  divider               : {snapshot['divider']}")
+    print(f"  dma_sample_count      : {snapshot['dma_sample_count']}")
+    print(f"  dma_sample_cycles_sum : {snapshot['dma_sample_cycles_sum']}")
+    print(f"  fast_sample_count     : {snapshot['fast_sample_count']}")
+    print(f"  adc_start_path        : {snapshot['adc_start_path']}")
+    print(f"  hw_fallback_count     : {snapshot['hw_fallback_count']}")
+    print(f"  diagnostic_mode       : {snapshot['diagnostic_mode']}")
+
+
+def print_lite_summary(summary: dict):
+    print("=== Scan Rate Summary (lite) ===")
+    print(f"  lite_build_mode         : {summary['lite_build_mode']}")
+    print(
+        "  time basis              : host for raw/actual, "
+        "device cycle/clock_hz for *_device"
+    )
+    print(f"  valid_windows           : {summary['valid_windows']}")
+    print(f"  invalid_windows         : {summary['invalid_windows']}")
+    print(f"  total_host_dt_s         : {_fmt(summary['total_host_dt'], '.6f')}")
+    print(f"  total_device_dt_s       : {_fmt(summary['total_device_dt'], '.6f')}")
+    print(f"  total_dG                : {summary['total_dG']}")
+    print(f"  total_dM                : {summary['total_dM']}")
+    print(f"  total_dL                : {summary['total_dL']}")
+    print(f"  raw_hz (host)           : {_fmt(summary['raw_hz_host'])}")
+    print(f"  actual_hz (host)        : {_fmt(summary['actual_hz_host'])}")
+    print(f"  raw_hz_device           : {_fmt(summary['raw_hz_device'])}")
+    print(f"  actual_hz_device        : {_fmt(summary['actual_hz_device'])}")
+    print(f"  expected_hz (host)      : {_fmt(summary['expected_hz'])}")
+    print(f"  effective_divider       : {_fmt(summary['effective_divider'], '.4f')}")
+    print(f"  missed_rate             : {_fmt(summary['missed_rate'], '.4%')}")
+    print(
+        f"  dma_body_pct_est        : "
+        f"{_fmt(summary['dma_body_pct_est'], '.2f')}% "
+        f"({summary['dma_estimate_windows']} estimate windows, "
+        f"{summary['dma_sample_count']} samples, "
+        f"{summary['dma_completions_est']} completions est)"
+    )
+    print(
+        f"  fast_wall_us_sample_mean: "
+        f"{_fmt(summary['fast_wall_us_sample_mean'], '.2f')}us "
+        f"({summary['fast_sample_count']} samples)"
+    )
+    print(
+        f"  period_gt_62p5_frac     : "
+        f"{_fmt(summary['period_gt_62p5_sample_frac'], '.4f')}"
+    )
+    print(
+        f"  min_actual_hz_device    : "
+        f"{_fmt(summary['min_actual_hz_device'])}"
+    )
     print(
         "  frac_windows_ge_15840   : "
         f"{_fmt(summary['frac_windows_ge_15840'], '.4f')}"
@@ -1938,6 +3186,64 @@ def run_profile_mode(device, args) -> int:
     return 0
 
 
+def run_lite_mode(device, args) -> int:
+    """--lite measurement; returns the process exit code."""
+    try:
+        samples, windows = collect_lite_samples(
+            device,
+            args.duration,
+            args.interval,
+            reset=args.reset,
+            max_gap=getattr(args, "max_gap", None),
+            on_window=print_lite_window,
+        )
+    except LiteUnsupportedError:
+        print(
+            "Error: this firmware does not support the Lite scan "
+            f"profile command {COMMAND_SCAN_PROFILE_LITE} required by "
+            f"--lite (it answered {COMMAND_UNKNOWN}); D/Full diagnostic "
+            "builds do not implement it either. Flash an I/F/L Lite "
+            "build, or re-run without --lite. No Lite values were "
+            "treated as zero.",
+            file=sys.stderr,
+        )
+        return 1
+    except ProfileError as exc:
+        print(f"Error: Lite scan profile failed ({exc.reason}): {exc}",
+              file=sys.stderr)
+        return 1
+
+    if args.csv:
+        write_csv(args.csv, samples, windows)
+    if getattr(args, "task_csv", None):
+        if args.duration <= 0:
+            write_task_csv(
+                args.task_csv,
+                [{"tasks": lite_snapshot_task_rows(samples[0]["lite"])}],
+            )
+        else:
+            write_task_csv(args.task_csv, windows)
+
+    if args.duration <= 0:
+        print_lite_snapshot(samples[0]["lite"])
+        if getattr(args, "histograms", False):
+            print_histograms(query_histograms(device))
+        return 0
+
+    summary = summarize_lite(windows)
+    print_lite_summary(summary)
+    if getattr(args, "histograms", False):
+        print_histograms(query_histograms(device))
+    if summary["valid_windows"] == 0:
+        print(
+            "Error: all lite windows were excluded; "
+            "this measurement is not valid.",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Query libhmk keyboard scan-rate diagnostics via Raw HID"
@@ -1996,20 +3302,30 @@ def main():
         "--max-gap",
         type=float,
         default=None,
-        help="Maximum valid window gap in seconds (default: max(3*interval, 5))",
+        help="Maximum valid window gap in seconds (default: "
+        "max(3*interval, 5); --lite uses a fixed 15 s dropout limit "
+        "unless this is set)",
     )
-    parser.add_argument(
+    profile_group = parser.add_mutually_exclusive_group()
+    profile_group.add_argument(
         "--profile",
         action="store_true",
         help="Use the Phase 3-A scan profile snapshot API (command 170); "
         "with --reset this performs the bulk profile reset instead of the "
         "legacy matrix/analog resets",
     )
+    profile_group.add_argument(
+        "--lite",
+        action="store_true",
+        help="Use the Phase 3-A2 Lite sampled profile API (command 171, "
+        "build modes I/F/L); with --reset this performs the Lite reset "
+        "instead of the legacy matrix/analog resets",
+    )
     parser.add_argument(
         "--task-csv",
         metavar="PATH",
         help="Write longitudinal per-task profile rows to CSV "
-        "(requires --profile)",
+        "(requires --profile or --lite)",
     )
     args = parser.parse_args()
 
@@ -2018,16 +3334,22 @@ def main():
     if not args.interval > 0:
         parser.error("--interval must be > 0")
     if args.max_gap is None:
-        args.max_gap = max(3.0 * args.interval, 5.0)
+        # Lite windows use their fixed 15 s dropout limit unless the
+        # user sets --max-gap explicitly (see compute_lite_window).
+        if not getattr(args, "lite", False):
+            args.max_gap = max(3.0 * args.interval, 5.0)
     elif not args.max_gap > 0:
         parser.error("--max-gap must be > 0")
-    if getattr(args, "task_csv", None) and not getattr(args, "profile", False):
-        parser.error("--task-csv requires --profile")
-    if getattr(args, "profile", False) and (
-        args.bootloader or args.diagnostic_mode
+    if getattr(args, "task_csv", None) and not (
+        getattr(args, "profile", False) or getattr(args, "lite", False)
     ):
+        parser.error("--task-csv requires --profile or --lite")
+    if (
+        getattr(args, "profile", False) or getattr(args, "lite", False)
+    ) and (args.bootloader or args.diagnostic_mode):
         parser.error(
-            "--profile cannot be combined with --bootloader/--diagnostic-mode"
+            "--profile/--lite cannot be combined with "
+            "--bootloader/--diagnostic-mode"
         )
 
     try:
@@ -2071,6 +3393,12 @@ def main():
 
     if getattr(args, "profile", False):
         exit_code = run_profile_mode(device, args)
+        if exit_code:
+            raise SystemExit(exit_code)
+        return
+
+    if getattr(args, "lite", False):
+        exit_code = run_lite_mode(device, args)
         if exit_code:
             raise SystemExit(exit_code)
         return
