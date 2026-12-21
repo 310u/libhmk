@@ -17,6 +17,7 @@
 
 #if HMK_SCAN_LITE_ENABLED
 
+#include <stddef.h>
 #include <string.h>
 
 scan_lite_state_t scan_lite_state;
@@ -39,28 +40,35 @@ static void scan_lite_compiler_barrier(void) {
 #endif
 }
 
-void scan_lite_init(void) {
-  memset(&scan_lite_state, 0, sizeof(scan_lite_state));
+// Only the DMA prefix is shared with the ISR. Clear it last, under a
+// short lock, so dma_seq starts even and no sample can straddle the clear.
+static void scan_lite_clear_state(void) {
+  const size_t dma_bytes = offsetof(scan_lite_state_t, fast_sample_count);
+  memset((unsigned char *)&scan_lite_state + dma_bytes, 0,
+         sizeof(scan_lite_state) - dma_bytes);
   memset(scan_lite_snapshot_data, 0, sizeof(scan_lite_snapshot_data));
+
+#if defined(__arm__) || defined(__ARM_ARCH)
+  uint32_t primask;
+  __asm__ volatile("mrs %0, primask\n\tcpsid i" : "=r"(primask) :: "memory");
+#endif
+  memset(&scan_lite_state, 0, dma_bytes);
+#if defined(__arm__) || defined(__ARM_ARCH)
+  __asm__ volatile("msr primask, %0" : : "r"(primask) : "memory");
+#endif
 }
 
+void scan_lite_init(void) { scan_lite_clear_state(); }
+
 void scan_lite_reset_all(void) {
-  // The DMA ISR may be mid-sample; the sequence counter is bumped around
-  // the clear so a concurrent reader retries instead of seeing a torn mix
-  // of pre- and post-reset counters.  reset_id/snapshot_id keep advancing
-  // so the host can reject windows that span the reset.
+  // Keep IDs monotonic and discard in-flight foreground samples.
   const uint32_t reset_id = scan_lite_state.reset_id + 1u;
   const uint32_t snapshot_id = scan_lite_state.snapshot_id;
   const uint32_t epoch = scan_lite_state.epoch + 1u;
-  scan_lite_state.dma_seq++;
-  scan_lite_compiler_barrier();
-  memset(&scan_lite_state, 0, sizeof(scan_lite_state));
+  scan_lite_clear_state();
   scan_lite_state.reset_id = reset_id;
   scan_lite_state.snapshot_id = snapshot_id;
   scan_lite_state.epoch = epoch;
-  scan_lite_compiler_barrier();
-  scan_lite_state.dma_seq++;
-  memset(scan_lite_snapshot_data, 0, sizeof(scan_lite_snapshot_data));
 }
 
 uint32_t scan_lite_epoch(void) { return scan_lite_state.epoch; }

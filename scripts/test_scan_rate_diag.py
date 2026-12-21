@@ -1240,6 +1240,29 @@ class FakeLiteDevice:
 
 
 class ScanLiteTest(unittest.TestCase):
+    def test_read_failure_invalidates_both_adjacent_windows(self):
+        snapshots = [
+            parsed_lite_snapshot(scale=i + 1, snapshot_id=i + 1, host=float(i))
+            for i in range(5)
+        ]
+        for snapshot in snapshots[1:3]:
+            snapshot["state_flags"] |= scan_rate_diag.LITE_STATE_READ_FAILED
+        for a, b in zip(snapshots[:3], snapshots[1:4]):
+            window = scan_rate_diag.compute_lite_window(a, b)
+            self.assertFalse(window["valid"])
+            self.assertIn("read_failed", window["reasons"])
+        self.assertTrue(scan_rate_diag.compute_lite_window(
+            snapshots[3], snapshots[4]
+        )["valid"])
+
+    def test_failed_baseline_is_retried(self):
+        failed = parsed_lite_snapshot()
+        failed["state_flags"] |= scan_rate_diag.LITE_STATE_READ_FAILED
+        good = parsed_lite_snapshot(snapshot_id=2)
+        with patch.object(scan_rate_diag, "fetch_lite_snapshot",
+                          side_effect=[failed, good]):
+            self.assertIs(scan_rate_diag.fetch_lite_baseline(None), good)
+
     def lite_args(self, **overrides):
         args = SimpleNamespace(
             duration=0.02, interval=0.01, reset=False, max_gap=None,

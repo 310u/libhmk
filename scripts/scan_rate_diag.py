@@ -975,6 +975,10 @@ def lite_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
     be near zero right after a reset, so it is not checked here.
     """
     flags = snapshot["state_flags"]
+    # READ_FAILED describes this capture, so neither endpoint of a
+    # delta (including the initial baseline) may carry it.
+    if flags & LITE_STATE_READ_FAILED:
+        return "read_failed"
     if not flags & LITE_STATE_SNAPSHOT_VALID:
         return "snapshot_invalid"
     if not flags & LITE_STATE_CLOCK_VALID:
@@ -1767,8 +1771,6 @@ def compute_lite_window(
         issue = lite_snapshot_intrinsic_issue(snapshot)
         if issue is not None:
             exclude(issue)
-    if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_READ_FAILED):
-        exclude("read_failed")
     if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_DMA_ERROR):
         exclude("dma_error")
     if _flag_newly_set(prev_flags, cur_flags, LITE_STATE_HW_FALLBACK):
