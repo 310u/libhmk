@@ -233,6 +233,10 @@ uint32_t mux_dma_validate_irq(bool error_flag, bool half_flag, bool full_flag,
                               bool expected_half, uint32_t adc_remaining,
                               uint32_t gpio_remaining);
 
+bool mux_dma_phase_ok(bool progressed, uint32_t remaining, uint32_t pins,
+                      uint32_t timer_count, uint32_t compare_k);
+bool mux_dma_can_publish(bool initialized, bool half_flag);
+
 // Copy one completed half (56 halfwords = one full 8-step frame) into the
 // staging frame [8][7].  Rank order within a step is preserved.
 void mux_dma_stage_frame(uint16_t frame[MUX_DMA_STEPS][MUX_DMA_LANES],

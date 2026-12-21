@@ -78,6 +78,19 @@ static void test_timing_safe_side(void) {
   TEST_ASSERT_FALSE(mux_dma_timing(216000000u, 1u, 0u, 1u, &n, &k));
 }
 
+static void test_gpio_progress_and_warmup(void) {
+  TEST_ASSERT_TRUE(mux_dma_phase_ok(true, 1u, 7u, 1700u, 540u));
+  TEST_ASSERT_TRUE(mux_dma_phase_ok(true, 8u, 0u, 50u, 540u));
+  // A frozen DMA can return the same plausible position every frame.
+  TEST_ASSERT_FALSE(mux_dma_phase_ok(false, 1u, 7u, 1700u, 540u));
+  TEST_ASSERT_FALSE(mux_dma_phase_ok(false, 8u, 0u, 50u, 540u));
+  TEST_ASSERT_FALSE(mux_dma_phase_ok(true, 1u, 7u, 50u, 540u));
+  TEST_ASSERT_FALSE(mux_dma_phase_ok(true, 8u, 7u, 50u, 540u));
+  TEST_ASSERT_FALSE(mux_dma_can_publish(false, true));
+  TEST_ASSERT_TRUE(mux_dma_can_publish(false, false));
+  TEST_ASSERT_TRUE(mux_dma_can_publish(true, true));
+}
+
 static void test_validate_irq(void) {
   // Normal half then full, boundary remaining values.
   TEST_ASSERT_EQUAL_UINT32(
@@ -88,7 +101,13 @@ static void test_validate_irq(void) {
       mux_dma_validate_irq(false, false, true, false, 112u, 8u));
   TEST_ASSERT_EQUAL_UINT32(
       MUX_DMA_FAULT_NONE,
+      mux_dma_validate_irq(false, true, false, true, 50u, 8u));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_FAULT_REMAINING,
       mux_dma_validate_irq(false, true, false, true, 50u, 7u));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_FAULT_REMAINING,
+      mux_dma_validate_irq(false, true, false, true, 50u, 1u));
   // Error has priority over everything.
   TEST_ASSERT_EQUAL_UINT32(
       MUX_DMA_FAULT_DMA_ERROR,
@@ -244,6 +263,7 @@ int main(void) {
   RUN_TEST(test_ring_order_first_frame);
   RUN_TEST(test_adc_clock_validate);
   RUN_TEST(test_timing_safe_side);
+  RUN_TEST(test_gpio_progress_and_warmup);
   RUN_TEST(test_validate_irq);
   RUN_TEST(test_stage_frame_rank_order);
   RUN_TEST(test_snapshot_roundtrip);

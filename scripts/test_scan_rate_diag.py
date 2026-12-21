@@ -1810,7 +1810,7 @@ def mux_snapshot_bytes(scale=1, snapshot_id=1, reset_id=7, **overrides):
         "fault_reason": 0,
         "max_isr_cycles": 500,
         "full_scan_generation": 32000 * scale,
-        "adc_start_path": 1,
+        "adc_start_path": 1 if overrides.get("mode") == 0 else 3,
         "matrix_scan_count": 16000 * scale,
         "missed_generation_count": 0,
         "device_cycle_count": scale * MUX_CLOCK_HZ,
@@ -1976,6 +1976,30 @@ def fake_clock_patches(clock):
 
 
 class ScanMuxTest(unittest.TestCase):
+    def test_audit_uses_generation_and_measured_irqs(self):
+        a, b = [
+            parsed_mux_snapshot(scale=i, snapshot_id=i, host=float(i), mode=0,
+                                published_generations=0, irq_entries=255999*i,
+                                half_count=0, full_count=0)
+            for i in (1, 2)
+        ]
+        w = scan_rate_diag.compute_mux_window(a, b)
+        self.assertTrue(w["valid"])
+        self.assertEqual(w["published_hz"], 32000)
+        self.assertEqual(w["irq_hz"], 255999)
+        b["irq_entries"] = a["irq_entries"]
+        self.assertIn("scan_stalled",
+                      scan_rate_diag.compute_mux_window(a, b)["reasons"])
+
+    def test_already_fallen_back_is_not_a_mux_run(self):
+        a, b = [
+            parsed_mux_snapshot(scale=i, snapshot_id=i, host=float(i),
+                                adc_start_path=1, fallback_count=1)
+            for i in (1, 2)
+        ]
+        w = scan_rate_diag.compute_mux_window(a, b)
+        self.assertIn("route_inactive", w["reasons"])
+
     def mux_args(self, **overrides):
         args = SimpleNamespace(
             duration=1.0, interval=1.0, reset=False, max_gap=5.0,
@@ -2390,7 +2414,7 @@ class ScanMuxTest(unittest.TestCase):
         self.assertEqual(rows[1]["fault_reason"], "0")
         self.assertEqual(rows[1]["max_isr_cycles"], "500")
         self.assertEqual(rows[1]["full_scan_generation"], "64000")
-        self.assertEqual(rows[1]["adc_start_path"], "1")
+        self.assertEqual(rows[1]["adc_start_path"], "3")
         self.assertEqual(rows[1]["delta_published"], "32000")
         self.assertEqual(rows[1]["delta_half"], "32000")
         self.assertEqual(rows[1]["delta_full"], "32000")

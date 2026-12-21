@@ -229,6 +229,9 @@ const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void);
 // Fill the runtime half of a command-172 snapshot (audit values and
 // counters live in mux_dma_state).
 void analog_mux_dma_snapshot_source(mux_dma_snapshot_source_t *source);
+#if HMK_ADC_MUX_TIMER_DMA
+bool analog_mux_input_stopped(void);
+#endif
 #endif
 
 #if defined(HMK_ADC_HW_TRIGGER) && HMK_ADC_HW_TRIGGER

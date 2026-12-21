@@ -2780,10 +2780,21 @@ def compute_mux_window(
     def rate(value):
         return value / host_dt if host_dt is not None and host_dt > 0 else None
 
-    delta_published = delta("published_generations")
+    # C0 publishes via the per-step ADC path. Use the real generation
+    # counter, and count IRQ entries independently on both routes.
+    audit = current["mode"] == 0
+    expected_path = 1 if audit else 3
+    if any(s["adc_start_path"] != expected_path or s["fallback_count"]
+           for s in (previous, current)):
+        exclude("route_inactive")
+    delta_published = delta(
+        "full_scan_generation" if audit else "published_generations"
+    )
     delta_half = delta("half_count")
     delta_full = delta("full_count")
     delta_irq = delta("irq_entries")
+    if delta_published <= 0 or delta_irq <= 0:
+        exclude("scan_stalled")
 
     invalid_reason = ";".join(reasons) if reasons else None
     return {
