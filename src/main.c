@@ -501,6 +501,27 @@ int main(void) {
 #if HMK_SCAN_PROFILE
     scan_profile_scope_end(&profile_analog_scope);
 #endif
+#if defined(HMK_ADC_MUX_TIMER_DMA) && HMK_ADC_MUX_TIMER_DMA
+    // Both routes stopped. No more generations will arrive to drive
+    // divider-gated releases. Keep pumping USB and retry pending reports.
+    if (analog_mux_input_stopped()) {
+      static bool released = false;
+      if (!released) {
+        matrix_reset_runtime_state();
+        layout_reset_runtime_state();
+#if defined(JOYSTICK_ENABLED)
+        joystick_init();
+#endif
+        released = true;
+      }
+      hid_send_reports();
+      xinput_task();
+#if HMK_ENABLE_COMMAND_TASK
+      command_task();
+#endif
+      continue;
+    }
+#endif
     // matrix_task() accounts for itself (parent + fast child) in matrix.c.
     matrix_task();
 

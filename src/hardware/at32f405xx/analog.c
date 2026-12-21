@@ -325,7 +325,7 @@ __attribute__((aligned(4))) static volatile uint16_t
 static uint16_t analog_mux_staging[MUX_DMA_STEPS][MUX_DMA_LANES];
 static uint32_t analog_mux_scr_ring[MUX_DMA_STEPS];
 static volatile bool analog_mux_active = false;
-static volatile bool analog_mux_validated = false;
+static bool analog_mux_stopped;
 static bool analog_mux_recovery_tried = false;
 static bool analog_mux_force_step_route = false;
 static uint32_t analog_mux_period_n = 0u;
@@ -401,6 +401,11 @@ static void analog_apply_pending_mux_delay(void) {
                                   analog_mux_sample_delay_us, 0u, &period)) {
       tmr_period_value_set(TMR2, period);
       tmr_counter_value_set(TMR2, 0u);
+#if HMK_MUX_DMA_ENABLED
+      mux_dma_state.audit.requested_delay_us = analog_mux_sample_delay_us;
+      mux_dma_state.audit.tmr_period_n = period + 1u;
+      mux_dma_state.audit.computed_wait_cycles = period + 1u;
+#endif
     }
     analog_mux_delay_reconfigure_pending = false;
     return;
@@ -1092,7 +1097,7 @@ static bool analog_init_common(bool use_hw) {
     if (mux_route) {
       // Publish state, arm both DMAs, start TMR2 last.
       mux_dma_state.expect_half = true;
-      analog_mux_validated = false;
+      analog_mux_stopped = false;
       analog_mux_active = true;
       dma_channel_enable(DMA2_CHANNEL1, TRUE);
       tmr_dma_request_enable(TMR2, TMR_OVERFLOW_DMA_REQUEST, TRUE);
@@ -1190,7 +1195,6 @@ static void analog_phase2_stop(void) {
 #if HMK_ADC_MUX_TIMER_DMA
   NVIC_DisableIRQ(DMA2_Channel1_IRQn);
   analog_mux_active = false;
-  analog_mux_validated = false;
 #endif
 #if HMK_ADC_HW_TRIGGER
   analog_hw_active = false;
@@ -1256,7 +1260,11 @@ static bool analog_phase2_start_legacy(void) {
 #if HMK_ADC_MUX_TIMER_DMA
 // Both routes failed: release keys, centre the joystick axes, keep the
 // diagnostic command alive.  No automatic retry loop.
+bool analog_mux_input_stopped(void) { return analog_mux_stopped; }
+
 static void analog_mux_publish_neutral(void) {
+  analog_mux_stopped = true;
+  analog_adc_start_path = 0u;
   static const uint16_t neutral[MUX_DMA_LANES] = {0u, 0u, 0u, 0u,
                                                   0u, 2048u, 2048u};
   analog_scan_reset();
@@ -1343,6 +1351,8 @@ enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
 void analog_task(void) {
 #if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
 #if HMK_ADC_MUX_TIMER_DMA
+  if (analog_mux_stopped)
+    return;
   // hmkconf MUX wait change: stop at a safe boundary and reconfigure both
   // DMAs and the phase; the period extends when the request does not fit.
   if (analog_mux_active && analog_mux_delay_reconfigure_pending &&
@@ -1389,11 +1399,10 @@ void analog_task(void) {
   const bool was_hw = analog_adc_start_path == 1u;
 #if HMK_ADC_MUX_TIMER_DMA
   const bool was_mux = analog_adc_start_path == 3u;
-#else
-  const bool was_mux = false;
-#endif
-#if HMK_ADC_HW_TRIGGER
   if (was_hw || was_mux)
+    analog_capture_hw_failure();
+#elif HMK_ADC_HW_TRIGGER
+  if (was_hw)
     analog_capture_hw_failure();
 #endif
   if (stalled && !analog_fault_pending) {
@@ -1578,11 +1587,31 @@ static void analog_mux_dma_isr(void) {
   const bool half_flag = dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET;
   const bool full_flag = dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET;
   const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
-  const uint32_t gpio_remaining = dma_data_number_get(DMA2_CHANNEL1);
-  dma_flag_clear(DMA1_DTERR1_FLAG);
-  dma_flag_clear(DMA1_HDT1_FLAG);
-  dma_flag_clear(DMA1_FDT1_FLAG);
-  dma_flag_clear(DMA1_GL1_FLAG);
+  // DMA2 HDT is sticky even with its interrupt disabled. Require a new
+  // midpoint crossing per frame; the same remaining count can recur.
+  const bool progressed = dma_flag_get(DMA2_HDT1_FLAG) == SET;
+  dma_flag_clear(DMA2_HDT1_FLAG);
+  uint32_t gpio_remaining = 0u;
+  uint32_t pins = 0u;
+  uint32_t timer_count = 0u;
+  for (uint32_t retry = 0u; retry < 3u; retry++) {
+    const uint32_t before = dma_data_number_get(DMA2_CHANNEL1);
+    pins = (GPIOC->odt >> 1u) & 7u;
+    timer_count = TMR2->cval;
+    gpio_remaining = dma_data_number_get(DMA2_CHANNEL1);
+    if (before == gpio_remaining &&
+        mux_dma_phase_ok(progressed, gpio_remaining, pins, timer_count,
+                         analog_mux_compare_k))
+      break;
+    gpio_remaining = 0u;
+  }
+  // Never acknowledge a new completion that arrived after the flag reads.
+  if (error_flag)
+    dma_flag_clear(DMA1_DTERR1_FLAG);
+  if (half_flag)
+    dma_flag_clear(DMA1_HDT1_FLAG);
+  if (full_flag)
+    dma_flag_clear(DMA1_FDT1_FLAG);
 
   const uint32_t fault = mux_dma_validate_irq(
       error_flag, half_flag, full_flag, mux_dma_state.expect_half,
@@ -1607,22 +1636,29 @@ static void analog_mux_dma_isr(void) {
   mux_dma_stage_frame(analog_mux_staging, completed);
   // Overwrite guard: if the next completion already landed while copying,
   // the staged frame may be torn; reject instead of publishing.
-  if (dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET ||
-      dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET ||
-      dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
+  const bool gpio_error = dma_flag_get(DMA2_DTERR1_FLAG) == SET;
+  const bool adc_error = dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET;
+  if (gpio_error || adc_error ||
+      dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET ||
+      dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET) {
     mux_dma_state.rejected_frames++;
-    mux_dma_note_fault(MUX_DMA_FAULT_BOTH_FLAGS);
+    mux_dma_note_fault(gpio_error ? MUX_DMA_FAULT_GPIO_DMA_ERROR
+                                  : (adc_error ? MUX_DMA_FAULT_DMA_ERROR
+                                               : MUX_DMA_FAULT_BOTH_FLAGS));
     analog_dma_error_count++;
     analog_fault_pending = true;
     return;
   }
+  // On startup the first valid half only primes the order check.
+  // The first full completion proves both halves have been checked.
+  if (!mux_dma_can_publish(adc_initialized, half_flag))
+    return;
   for (uint32_t step = 0u; step < MUX_DMA_STEPS; step++) {
     analog_scan_store_samples(analog_mux_staging[step], (uint8_t)step);
   }
   analog_record_full_scan_cycle(board_cycle_count());
   analog_scan_record_full_scan_generation();
   mux_dma_state.published_generations++;
-  analog_mux_validated = true;
   adc_initialized = true;
   const uint32_t elapsed = board_cycle_count() - start_cycle;
   if (elapsed > mux_dma_state.max_isr_cycles) {
@@ -1645,6 +1681,10 @@ void DMA2_Channel1_IRQHandler(void) {
 #endif // HMK_ADC_MUX_TIMER_DMA
 
 void DMA1_Channel1_IRQHandler(void) {
+#if HMK_ADC_CLOCK_AUDIT
+  // C0 has one ADC DMA interrupt per step. Count actual entries.
+  mux_dma_state.irq_entries++;
+#endif
 #if HMK_ADC_MUX_TIMER_DMA
   if (analog_mux_active) {
     analog_mux_dma_isr();
@@ -1730,6 +1770,9 @@ void DMA1_Channel1_IRQHandler(void) {
     if (full_scan_wrapped) {
       analog_record_full_scan_cycle(completion_cycle);
       analog_scan_record_full_scan_generation();
+#if HMK_ADC_CLOCK_AUDIT
+      mux_dma_state.published_generations++;
+#endif
     }
 #else
     analog_scan_store_samples(adc_buffer, mux_channel);

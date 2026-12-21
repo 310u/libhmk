@@ -124,31 +124,31 @@ uint32_t mux_dma_validate_irq(bool error_flag, bool half_flag, bool full_flag,
   // next step may already be converting, so allow a small window below.
   // At full the counter reloads to 112 (circular) and the next frame's
   // first step may already be in flight.
-  if (half_flag) {
-    if (adc_remaining > MUX_DMA_HALF_HALFWORDS ||
-        adc_remaining <= MUX_DMA_HALF_HALFWORDS - MUX_DMA_LANES) {
-      return MUX_DMA_FAULT_REMAINING;
-    }
-    // Each half is one full 8-step frame.  GPIO ring: CPU pre-set step 0,
-    // DMA wrote steps 1..7 (remaining 1); the next step-0 overflow may
-    // race the ISR (remaining reloads to 8, then 7 after the write).
-    if (gpio_remaining != 1u && gpio_remaining != 7u &&
-        gpio_remaining != 8u) {
-      return MUX_DMA_FAULT_REMAINING;
-    }
-  } else {
-    if (adc_remaining > MUX_DMA_FRAME_HALFWORDS ||
-        adc_remaining <= MUX_DMA_FRAME_HALFWORDS - MUX_DMA_LANES) {
-      return MUX_DMA_FAULT_REMAINING;
-    }
-    // GPIO ring: steps 1..7 written (remaining 1); the step-0 overflow
-    // may race (remaining reloads to 8, then 7 after the write).
-    if (gpio_remaining != 1u && gpio_remaining != 7u &&
-        gpio_remaining != 8u) {
-      return MUX_DMA_FAULT_REMAINING;
-    }
-  }
+  const uint32_t boundary =
+      half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS;
+  if (adc_remaining > boundary || adc_remaining <= boundary - MUX_DMA_LANES)
+    return MUX_DMA_FAULT_REMAINING;
+  // Once the next ADC sequence has started transferring, the ring
+  // must already have wrapped to step zero.
+  if (gpio_remaining != 8u &&
+      !(gpio_remaining == 1u && adc_remaining == boundary))
+    return MUX_DMA_FAULT_REMAINING;
   return MUX_DMA_FAULT_NONE;
+}
+
+bool mux_dma_phase_ok(bool progressed, uint32_t remaining, uint32_t pins,
+                      uint32_t timer_count, uint32_t compare_k) {
+  // Before overflow, the final compare must have passed on step 7.
+  // After overflow the ring has reloaded and step 0 is selected.
+  if (!progressed)
+    return false;
+  if (remaining == 1u)
+    return pins == 7u && timer_count >= compare_k;
+  return remaining == 8u && pins == 0u;
+}
+
+bool mux_dma_can_publish(bool initialized, bool half_flag) {
+  return initialized || !half_flag;
 }
 
 void mux_dma_stage_frame(uint16_t frame[MUX_DMA_STEPS][MUX_DMA_LANES],
