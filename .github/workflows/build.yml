@@ -427,9 +427,7 @@ jobs:
         if: matrix.keyboard == 'mochiko40he'
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-mochiko40he-matrix-16k-hw-dma-lite \
-            firmware-mochiko40he-matrix-16k-hw-dma-audit \
-            firmware-mochiko40he-matrix-16k-hw-dma-mux
+          name: firmware-mochiko40he-matrix-16k-hw-dma-lite
           if-no-files-found: error
           path: |
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_lite/mochiko40he_matrix_16k_hw_dma_lite.bin
@@ -476,7 +474,7 @@ jobs:
 
       - name: Zip Firmware Binaries
         run: |
-          # Matrix 16k comparison artifacts (Phase 2 / 3-A / 3-A2) are
+          # Matrix 16k comparison artifacts (Phase 2 / 3-A / 3-A2 / 3-C) are
           # CI-only; keep them out of releases.
           rm -rf firmware-mochiko40he-matrix-16k-hw \
             firmware-mochiko40he-matrix-16k-dma \
@@ -485,7 +483,9 @@ jobs:
             firmware-mochiko40he-matrix-16k-hw-dma-profile \
             firmware-mochiko40he-matrix-16k-hw-dma-lite-irq \
             firmware-mochiko40he-matrix-16k-hw-dma-lite-fg \
-            firmware-mochiko40he-matrix-16k-hw-dma-lite
+            firmware-mochiko40he-matrix-16k-hw-dma-lite \
+            firmware-mochiko40he-matrix-16k-hw-dma-audit \
+            firmware-mochiko40he-matrix-16k-hw-dma-mux
           zip -r firmware.zip firmware-*
 
       - name: Create Release Draft
