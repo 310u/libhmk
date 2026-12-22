@@ -2463,5 +2463,289 @@ class ScanMuxTest(unittest.TestCase):
         self.assertIn("published_hz", output)
 
 
+def mux_fault_record_bytes(**overrides):
+    """Synthetic first-fault record: reason 6 / GPIO_RANGE, raw gpio 7."""
+    fields = {name: 0 for name in scan_rate_diag.MUX_FAULT_FIELDS}
+    fields.update(
+        version=1,
+        byte_length=384,
+        record_id=1,
+        reset_id_at_fault=0,
+        source=1,
+        stage=1,
+        fault_reason=6,
+        detail_reason=4,  # GPIO_RANGE
+        fail_mask=1 << 3,
+        uptime_ms=6480,
+        isr_entry_cycle=1000000,
+        detect_cycle=1000500,
+        prev_good_entry_cycle=984400,
+        entry_delta_cycles=15600,
+        hclk_hz=216_000_000,
+        tmr2_hz=216_000_000,
+        adc_hz=27_000_000,
+        prev_good_isr_cycles=4924,
+        max_isr_cycles_at_fault=4924,
+        adc_start_path_at_fault=3,
+        start_serial=1,
+        requested_delay_us=2,
+        tmr_period_n=1944,
+        tmr_compare_k=540,
+        expected_boundary=56,
+        expect_half=1,
+        first_ht_pending=0,
+        dma1_flags=1,
+        adc_dma_remaining=56,
+        dma2_flags=1,
+        gpio_attempt_count=1,
+        attempt0_before=7,
+        attempt0_after=7,
+        attempt0_odt=0,
+        attempt0_cnt=100,
+        gpio_remaining_raw=7,
+        gpio_remaining_normalized=0,
+        odt_final=0,
+        timer_count_final=100,
+        half_count=15136,
+        full_count=15136,
+        irq_entries=30273,
+        published_generations=30270,
+        rejected_frames=0,
+        full_scan_generation=30270,
+        mode=1,
+    )
+    fields.update(overrides)
+    # Every field except the unexecuted attempts 1/2 and post-copy flags
+    # is observed in this synthetic record.
+    unobserved = {
+        "attempt1_before", "attempt1_after", "attempt1_odt", "attempt1_cnt",
+        "attempt2_before", "attempt2_after", "attempt2_odt", "attempt2_cnt",
+        "post_copy_flags",
+    }
+    masks = [0, 0, 0]
+    for index, name in enumerate(scan_rate_diag.MUX_FAULT_FIELDS):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    fields["valid_mask_0"], fields["valid_mask_1"], fields["valid_mask_2"] = masks
+    return struct.pack(
+        "<" + "I" * len(scan_rate_diag.MUX_FAULT_FIELDS),
+        *[fields[name] & 0xFFFFFFFF for name in scan_rate_diag.MUX_FAULT_FIELDS],
+    )
+
+
+class FakeMuxFaultDevice:
+    """Scripted FAULT_INFO/FAULT_PAGE device (ops 4/5 only)."""
+
+    def __init__(self, state=2, record=None, unsupported=False,
+                 writing_reads=0, current_path=1, current_reset_id=2,
+                 secondary=0):
+        self.state = state
+        self.record = record if record is not None else mux_fault_record_bytes()
+        self.unsupported = unsupported
+        self.writing_reads = writing_reads
+        self.current_path = current_path
+        self.current_reset_id = current_reset_id
+        self.secondary = secondary
+        self.ops = []
+        self.queue = []
+        self.corrupt_page = None
+        self.missing_page = None
+        self.short_page = None
+        self.duplicate_page = None
+        self.info_version = 1
+        self.info_byte_length = 384
+
+    def _info(self, state):
+        record_id = 0 if state == 0 else 1
+        data = struct.pack(
+            "<IIIIIIIIII", state, self.info_version, self.info_byte_length,
+            record_id, 9, self.secondary, self.current_reset_id,
+            self.current_path, 6 if state == 2 else 0,
+            4 if state == 2 else 0,
+        )
+        return mux_response(
+            4, data, page_index=0,
+            page_count=9 if state == 2 else 0,
+            snapshot_id=record_id, reset_id=self.current_reset_id,
+        )
+
+    def write(self, report):
+        if self.unsupported:
+            self.queue.append(bytes([255]) + bytes(63))
+            return len(report)
+        payload = report[2:]
+        op = payload[0]
+        self.ops.append(op)
+        if op == 4:
+            if self.writing_reads > 0:
+                self.writing_reads -= 1
+                self.queue.append(self._info(1))
+            else:
+                self.queue.append(self._info(self.state))
+        elif op == 5:
+            page_index, expected_id = struct.unpack_from("<HI", payload, 1)
+            assert expected_id == 1
+            header_id = expected_id
+            header_page = page_index
+            if self.corrupt_page == page_index:
+                header_id = expected_id + 9
+            if self.missing_page == page_index:
+                header_page = page_index + 1
+            if self.duplicate_page == page_index and page_index > 0:
+                header_page = page_index - 1
+            start = page_index * 47
+            data = self.record[start:start + 47]
+            data_bytes = len(data)
+            if self.short_page == page_index:
+                data_bytes = len(data) - 1
+                data = data[:data_bytes]
+            self.queue.append(mux_response(
+                op, data, page_index=header_page, page_count=9,
+                snapshot_id=header_id, reset_id=self.current_reset_id,
+                data_bytes=data_bytes))
+        else:
+            raise AssertionError(f"unexpected op {op}")
+        return len(report)
+
+    def read(self, size, timeout_ms):
+        return self.queue.pop(0)
+
+
+class ScanMuxFaultTest(unittest.TestCase):
+    def fault_args(self, **overrides):
+        args = SimpleNamespace(mux_fault=True, fault_json=None)
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_valid_record_fetch_and_json(self):
+        device = FakeMuxFaultDevice(state=2, secondary=3)
+        result = scan_rate_diag.fetch_mux_fault(device)
+        # FAULT_INFO first; no QUERY/COMMIT/RESET precedes it.
+        self.assertEqual(device.ops, [4] + [5] * 9)
+        record = result["record"]
+        self.assertEqual(record["fault_reason"], 6)
+        self.assertEqual(record["detail_reason"], 4)
+        self.assertEqual(record["gpio_remaining_raw"], 7)
+        self.assertEqual(record["gpio_remaining_normalized"], 0)
+        # Unexecuted attempts are null, not measured zeroes.
+        self.assertIsNone(record["attempt1_before"])
+        self.assertIsNone(record["post_copy_flags"])
+        obj = scan_rate_diag.mux_fault_json_obj(result)
+        self.assertEqual(obj["state"], "VALID")
+        self.assertTrue(obj["fault_detected"])
+        self.assertEqual(obj["secondary_fault_count"], 3)
+        # At-fault path (C1) and current path (C0 fallback) stay distinct.
+        self.assertEqual(obj["current_adc_start_path"], 1)
+        self.assertEqual(
+            obj["record"]["fields"]["adc_start_path_at_fault"], 3)
+        self.assertEqual(obj["record"]["detail_reason_name"], "GPIO_RANGE")
+        self.assertEqual(obj["record"]["fail_bits"], ["GPIO_RANGE"])
+        self.assertEqual(obj["record"]["units"]["uptime_ms"], "ms")
+        self.assertEqual(obj["record"]["units"]["hclk_hz"], "Hz")
+        self.assertIsNone(obj["record"]["fields"]["attempt2_cnt"])
+
+    def test_empty_is_explicit_and_writing_retries(self):
+        device = FakeMuxFaultDevice(state=0)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_fault_mode(
+                device, self.fault_args())
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(device.ops, [4])
+        self.assertIn("EMPTY", stdout.getvalue())
+
+        device = FakeMuxFaultDevice(state=2, writing_reads=2)
+        result = scan_rate_diag.fetch_mux_fault(
+            device, writing_retries=5, retry_sleep_s=0)
+        self.assertEqual(result["info"]["state_name"], "VALID")
+        self.assertEqual(device.ops[:3], [4, 4, 4])
+
+        device = FakeMuxFaultDevice(state=2, writing_reads=99)
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_fault(
+                device, writing_retries=2, retry_sleep_s=0)
+        self.assertEqual(ctx.exception.reason, "fault_record_writing")
+
+    def test_unsupported_and_corrupt_are_nonzero(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            exit_code = scan_rate_diag.run_mux_fault_mode(
+                FakeMuxFaultDevice(unsupported=True), self.fault_args())
+        self.assertEqual(exit_code, 1)
+        self.assertIn("mux_fault_unsupported", stderr.getvalue())
+
+        for mutate, reason in (
+            (lambda d: setattr(d, "corrupt_page", 3),
+             "fault_record_id_mismatch"),
+            (lambda d: setattr(d, "missing_page", 3), "page_missing"),
+            (lambda d: setattr(d, "duplicate_page", 3), "page_missing"),
+            (lambda d: setattr(d, "short_page", 3), "page_short"),
+            (lambda d: setattr(d, "info_version", 2),
+             "unsupported_fault_version"),
+            (lambda d: setattr(d, "info_byte_length", 100),
+             "unsupported_fault_layout"),
+        ):
+            device = FakeMuxFaultDevice(state=2)
+            mutate(device)
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.fetch_mux_fault(device)
+            self.assertEqual(ctx.exception.reason, reason)
+
+        # Unknown record version / wrong body id / bad length in record.
+        for record, reason in (
+            (mux_fault_record_bytes(version=2), "unsupported_fault_version"),
+            (mux_fault_record_bytes(record_id=7),
+             "fault_record_id_mismatch"),
+            (mux_fault_record_bytes(byte_length=10),
+             "corrupt_fault_record"),
+            (mux_fault_record_bytes(detail_reason=99),
+             "corrupt_fault_record"),
+        ):
+            device = FakeMuxFaultDevice(state=2, record=record)
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.fetch_mux_fault(device)
+            self.assertEqual(ctx.exception.reason, reason)
+
+    def test_fault_json_file_and_cycle_wrap_delta(self):
+        # Entry delta is an unsigned 32-bit subtraction across the wrap.
+        record = mux_fault_record_bytes(
+            isr_entry_cycle=100, prev_good_entry_cycle=0xFFFFFF00,
+            entry_delta_cycles=(100 - 0xFFFFFF00) & 0xFFFFFFFF,
+        )
+        device = FakeMuxFaultDevice(state=2, record=record)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fault.json")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = scan_rate_diag.run_mux_fault_mode(
+                    device, self.fault_args(fault_json=path))
+            self.assertEqual(exit_code, 0)
+            self.assertIn("VALID", stdout.getvalue())
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(
+            obj["record"]["fields"]["entry_delta_cycles"],
+            (100 - 0xFFFFFF00) & 0xFFFFFFFF,
+        )
+        self.assertEqual(obj["record"]["units"]["entry_delta_cycles"],
+                         "cycles")
+
+    def test_fault_cli_combination_rejected(self):
+        # --mux-fault with --mux-dma or --reset is refused by argparse
+        # validation before any device is opened.
+        for argv in (
+            ["scan_rate_diag.py", "--mux-fault", "--mux-dma"],
+            ["scan_rate_diag.py", "--mux-fault", "--reset"],
+            ["scan_rate_diag.py", "--fault-json", "x.json"],
+        ):
+            with patch.object(scan_rate_diag.sys, "argv", argv):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        scan_rate_diag.main()
+            self.assertNotEqual(ctx.exception.code, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

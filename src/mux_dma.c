@@ -105,46 +105,259 @@ bool mux_dma_timing(uint32_t timer_hz, uint32_t requested_delay_us,
   return true;
 }
 
+// Phase 3-C1.2: the judgement below is the pre-existing acceptance rule
+// reorganised to return a detail reason and fail mask for one observation
+// set.  No condition is relaxed: HT boundary 56 / TC boundary 112, ADC
+// remaining in (B-7, B], a stable GPIO attempt with (1, ODT 7, CNT >= K,
+// ADC == B) or (8, ODT 0), and DMA2 HDT progress evidence are all still
+// required, in the original priority order.
+bool mux_dma_phase_evaluate(bool progressed, uint32_t remaining,
+                            uint32_t pins, uint32_t timer_count,
+                            uint32_t compare_k, uint32_t *detail_out,
+                            uint32_t *fail_mask_out) {
+  uint32_t detail = MUX_DMA_DETAIL_NONE;
+  uint32_t fail_mask = 0u;
+  if (!progressed) {
+    fail_mask |= MUX_DMA_FAIL_GPIO_NO_HDT;
+    detail = MUX_DMA_DETAIL_GPIO_NO_HDT;
+  }
+  if (remaining == 1u) {
+    if (pins != 7u) {
+      fail_mask |= MUX_DMA_FAIL_PIN_MISMATCH;
+      if (detail == MUX_DMA_DETAIL_NONE) {
+        detail = MUX_DMA_DETAIL_PIN_MISMATCH;
+      }
+    }
+    if (timer_count < compare_k) {
+      fail_mask |= MUX_DMA_FAIL_TIMER_PHASE;
+      if (detail == MUX_DMA_DETAIL_NONE) {
+        detail = MUX_DMA_DETAIL_TIMER_PHASE;
+      }
+    }
+  } else if (remaining == 8u) {
+    if (pins != 0u) {
+      fail_mask |= MUX_DMA_FAIL_PIN_MISMATCH;
+      if (detail == MUX_DMA_DETAIL_NONE) {
+        detail = MUX_DMA_DETAIL_PIN_MISMATCH;
+      }
+    }
+  } else {
+    fail_mask |= MUX_DMA_FAIL_GPIO_RANGE;
+    if (detail == MUX_DMA_DETAIL_NONE) {
+      detail = MUX_DMA_DETAIL_GPIO_RANGE;
+    }
+  }
+  if (detail_out != NULL) {
+    *detail_out = detail;
+  }
+  if (fail_mask_out != NULL) {
+    *fail_mask_out = fail_mask;
+  }
+  return fail_mask == 0u;
+}
+
+void mux_dma_evaluate(const mux_dma_observation_t *observation,
+                      mux_dma_verdict_t *verdict) {
+  memset(verdict, 0, sizeof(*verdict));
+  verdict->fault_reason = MUX_DMA_FAULT_NONE;
+  verdict->detail_reason = MUX_DMA_DETAIL_NONE;
+  if (observation == NULL) {
+    verdict->fault_reason = MUX_DMA_FAULT_ORDER;
+    verdict->detail_reason = MUX_DMA_DETAIL_UNKNOWN;
+    return;
+  }
+  const mux_dma_observation_t *obs = observation;
+  uint32_t fail_mask = 0u;
+
+  // GPIO phase: the first stable attempt satisfying the phase rule wins,
+  // exactly like the ISR retry loop.  Transient unstable attempts that a
+  // later stable attempt recovers from are not final-rejection evidence.
+  uint32_t normalized = 0u;
+  bool phase_ok = false;
+  uint32_t phase_detail = MUX_DMA_DETAIL_NONE;
+  if (obs->attempt_count > 0u) {
+    bool any_stable = false;
+    uint32_t stable_fail_mask = 0u;
+    uint32_t last_stable_detail = MUX_DMA_DETAIL_NONE;
+    const uint32_t attempts =
+        obs->attempt_count < 3u ? obs->attempt_count : 3u;
+    for (uint32_t i = 0u; i < attempts; i++) {
+      const mux_dma_attempt_t *attempt = &obs->attempts[i];
+      if (attempt->before != attempt->after) {
+        continue;
+      }
+      any_stable = true;
+      uint32_t detail = MUX_DMA_DETAIL_NONE;
+      uint32_t mask = 0u;
+      if (mux_dma_phase_evaluate(obs->progressed, attempt->after,
+                                 attempt->odt, attempt->cnt,
+                                 obs->compare_k, &detail, &mask)) {
+        phase_ok = true;
+        normalized = attempt->after;
+        break;
+      }
+      stable_fail_mask |= mask;
+      last_stable_detail = detail;
+    }
+    if (!phase_ok) {
+      normalized = 0u;
+      if (!obs->progressed) {
+        fail_mask |= MUX_DMA_FAIL_GPIO_NO_HDT;
+        phase_detail = MUX_DMA_DETAIL_GPIO_NO_HDT;
+      }
+      if (!any_stable) {
+        fail_mask |= MUX_DMA_FAIL_GPIO_UNSTABLE;
+        if (phase_detail == MUX_DMA_DETAIL_NONE) {
+          phase_detail = MUX_DMA_DETAIL_GPIO_UNSTABLE;
+        }
+      } else {
+        fail_mask |= stable_fail_mask;
+        if (phase_detail == MUX_DMA_DETAIL_NONE) {
+          phase_detail = last_stable_detail;
+        }
+      }
+    }
+  } else if (obs->gpio_normalized_valid) {
+    normalized = obs->gpio_normalized;
+    phase_ok = normalized == 1u || normalized == 8u;
+    if (!phase_ok) {
+      fail_mask |= MUX_DMA_FAIL_GPIO_RANGE;
+      phase_detail = MUX_DMA_DETAIL_GPIO_RANGE;
+    }
+  }
+  verdict->gpio_normalized = normalized;
+  verdict->phase_ok = phase_ok;
+
+  const uint32_t boundary =
+      (obs->half_flag && !obs->full_flag)
+          ? MUX_DMA_HALF_HALFWORDS
+          : ((obs->full_flag && !obs->half_flag)
+                 ? MUX_DMA_FRAME_HALFWORDS
+                 : (obs->expected_half ? MUX_DMA_HALF_HALFWORDS
+                                       : MUX_DMA_FRAME_HALFWORDS));
+  const bool adc_range = obs->adc_remaining > boundary ||
+                         obs->adc_remaining <= boundary - MUX_DMA_LANES;
+  if (adc_range) {
+    fail_mask |= MUX_DMA_FAIL_ADC_RANGE;
+  }
+  // ADC already advanced into the next step while GPIO still shows the
+  // pre-overflow position.
+  const bool skew = normalized == 1u && obs->adc_remaining < boundary;
+  if (skew) {
+    fail_mask |= MUX_DMA_FAIL_ADC_GPIO_SKEW;
+  }
+  const bool gpio_check_fail =
+      normalized != 8u &&
+      !(normalized == 1u && obs->adc_remaining == boundary);
+
+  if (obs->error_flag) {
+    fail_mask |= MUX_DMA_FAIL_DMA1_DTERR;
+  }
+  if (obs->gpio_error) {
+    fail_mask |= MUX_DMA_FAIL_DMA2_DTERR;
+  }
+  if (obs->half_flag && obs->full_flag) {
+    fail_mask |= MUX_DMA_FAIL_HT_TC_BOTH;
+  } else if (!obs->half_flag && !obs->full_flag) {
+    fail_mask |= MUX_DMA_FAIL_HT_TC_MISSING;
+  } else if (obs->half_flag != obs->expected_half) {
+    fail_mask |= MUX_DMA_FAIL_HT_TC_ORDER;
+  }
+  if (obs->post_copy) {
+    if (obs->post_ht) {
+      fail_mask |= MUX_DMA_FAIL_NEXT_HT_DURING_COPY;
+    }
+    if (obs->post_tc) {
+      fail_mask |= MUX_DMA_FAIL_NEXT_TC_DURING_COPY;
+    }
+    if (obs->post_adc_error) {
+      fail_mask |= MUX_DMA_FAIL_DMA1_DTERR;
+    }
+    if (obs->post_gpio_error) {
+      fail_mask |= MUX_DMA_FAIL_DMA2_DTERR;
+    }
+  }
+  verdict->fail_mask = fail_mask;
+
+  // Existing priority: DMA1 error, both flags, missing/order, remaining.
+  if (obs->error_flag) {
+    verdict->fault_reason = MUX_DMA_FAULT_DMA_ERROR;
+    verdict->detail_reason = MUX_DMA_DETAIL_DMA1_ERROR;
+    return;
+  }
+  if (obs->half_flag && obs->full_flag) {
+    verdict->fault_reason = MUX_DMA_FAULT_BOTH_FLAGS;
+    verdict->detail_reason = MUX_DMA_DETAIL_HT_TC_BOTH;
+    return;
+  }
+  if (!obs->half_flag && !obs->full_flag) {
+    verdict->fault_reason = MUX_DMA_FAULT_ORDER;
+    verdict->detail_reason = MUX_DMA_DETAIL_HT_TC_MISSING;
+    return;
+  }
+  if (obs->half_flag != obs->expected_half) {
+    verdict->fault_reason = MUX_DMA_FAULT_ORDER;
+    verdict->detail_reason = MUX_DMA_DETAIL_HT_TC_ORDER;
+    return;
+  }
+  if (adc_range || gpio_check_fail) {
+    verdict->fault_reason = MUX_DMA_FAULT_REMAINING;
+    if (!phase_ok && phase_detail != MUX_DMA_DETAIL_NONE) {
+      // The phase loop runs before the remaining check in the ISR, so a
+      // phase failure is the primary cause; ADC_RANGE stays in the mask.
+      verdict->detail_reason = phase_detail;
+    } else if (adc_range) {
+      verdict->detail_reason = MUX_DMA_DETAIL_ADC_RANGE;
+    } else if (skew) {
+      verdict->detail_reason = MUX_DMA_DETAIL_ADC_GPIO_SKEW;
+    } else {
+      verdict->detail_reason = MUX_DMA_DETAIL_GPIO_RANGE;
+    }
+    return;
+  }
+  // Post-copy overwrite guard, original priority: GPIO error, ADC error,
+  // then a next completion during the copy.
+  if (obs->post_copy &&
+      (obs->post_gpio_error || obs->post_adc_error || obs->post_ht ||
+       obs->post_tc)) {
+    if (obs->post_gpio_error) {
+      verdict->fault_reason = MUX_DMA_FAULT_GPIO_DMA_ERROR;
+      verdict->detail_reason = MUX_DMA_DETAIL_DMA2_ERROR;
+    } else if (obs->post_adc_error) {
+      verdict->fault_reason = MUX_DMA_FAULT_DMA_ERROR;
+      verdict->detail_reason = MUX_DMA_DETAIL_DMA1_ERROR;
+    } else {
+      verdict->fault_reason = MUX_DMA_FAULT_BOTH_FLAGS;
+      verdict->detail_reason = MUX_DMA_DETAIL_NEXT_DURING_COPY;
+    }
+    return;
+  }
+  verdict->fault_reason = MUX_DMA_FAULT_NONE;
+  verdict->detail_reason = MUX_DMA_DETAIL_NONE;
+}
+
 uint32_t mux_dma_validate_irq(bool error_flag, bool half_flag, bool full_flag,
                               bool expected_half, uint32_t adc_remaining,
                               uint32_t gpio_remaining) {
-  if (error_flag) {
-    return MUX_DMA_FAULT_DMA_ERROR;
-  }
-  if (half_flag && full_flag) {
-    return MUX_DMA_FAULT_BOTH_FLAGS;
-  }
-  if (!half_flag && !full_flag) {
-    return MUX_DMA_FAULT_ORDER;
-  }
-  if (half_flag != expected_half) {
-    return MUX_DMA_FAULT_ORDER;
-  }
-  // ADC DMA remaining: at half it has just crossed 56; by ISR entry the
-  // next step may already be converting, so allow a small window below.
-  // At full the counter reloads to 112 (circular) and the next frame's
-  // first step may already be in flight.
-  const uint32_t boundary =
-      half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS;
-  if (adc_remaining > boundary || adc_remaining <= boundary - MUX_DMA_LANES)
-    return MUX_DMA_FAULT_REMAINING;
-  // Once the next ADC sequence has started transferring, the ring
-  // must already have wrapped to step zero.
-  if (gpio_remaining != 8u &&
-      !(gpio_remaining == 1u && adc_remaining == boundary))
-    return MUX_DMA_FAULT_REMAINING;
-  return MUX_DMA_FAULT_NONE;
+  mux_dma_observation_t observation;
+  memset(&observation, 0, sizeof(observation));
+  observation.error_flag = error_flag;
+  observation.half_flag = half_flag;
+  observation.full_flag = full_flag;
+  observation.expected_half = expected_half;
+  observation.progressed = true;
+  observation.adc_remaining = adc_remaining;
+  observation.gpio_normalized_valid = true;
+  observation.gpio_normalized = gpio_remaining;
+  mux_dma_verdict_t verdict;
+  mux_dma_evaluate(&observation, &verdict);
+  return verdict.fault_reason;
 }
 
 bool mux_dma_phase_ok(bool progressed, uint32_t remaining, uint32_t pins,
                       uint32_t timer_count, uint32_t compare_k) {
-  // Before overflow, the final compare must have passed on step 7.
-  // After overflow the ring has reloaded and step 0 is selected.
-  if (!progressed)
-    return false;
-  if (remaining == 1u)
-    return pins == 7u && timer_count >= compare_k;
-  return remaining == 8u && pins == 0u;
+  return mux_dma_phase_evaluate(progressed, remaining, pins, timer_count,
+                                compare_k, NULL, NULL);
 }
 
 bool mux_dma_can_publish(bool initialized, bool half_flag) {
@@ -179,7 +392,8 @@ void mux_dma_reset_diagnostics(void) {
   state->max_isr_cycles = 0u;
   state->read_failed = false;
   state->reset_id++;
-  // error/fallback/recovery counts and the latched fault reason are the
+  // error/fallback/recovery counts, the latched fault reason and the
+  // C1.1 first-fault record (plus its secondary counter) are the
   // since-boot history and deliberately survive.
 }
 
@@ -191,6 +405,178 @@ void mux_dma_note_fault(uint32_t reason) {
 
 void mux_dma_note_fallback(void) { mux_dma_state.fallback_count++; }
 void mux_dma_note_recovery(void) { mux_dma_state.recovery_count++; }
+
+// ---------------------------------------------------------------------------
+// Phase 3-C1.1 first-fault record (observation only)
+// ---------------------------------------------------------------------------
+
+static bool mux_dma_fault_field_valid(const uint32_t *fields,
+                                      uint32_t index) {
+  return (fields[MUX_DMA_FF_VALID_MASK_0 + index / 32u] &
+          (1u << (index % 32u))) != 0u;
+}
+
+uint32_t mux_dma_fault_record_state(void) {
+  return __atomic_load_n((uint32_t *)&mux_dma_state.fault_record_state,
+                         __ATOMIC_ACQUIRE);
+}
+
+void mux_dma_fault_note_secondary(void) {
+  (void)__atomic_fetch_add((uint32_t *)&mux_dma_state.secondary_fault_count,
+                           1u, __ATOMIC_ACQ_REL);
+}
+
+uint32_t *mux_dma_fault_reserve(void) {
+  uint32_t expected = MUX_DMA_FAULT_STATE_EMPTY;
+  if (!__atomic_compare_exchange_n(
+          (uint32_t *)&mux_dma_state.fault_record_state, &expected,
+          MUX_DMA_FAULT_STATE_WRITING, false, __ATOMIC_ACQ_REL,
+          __ATOMIC_ACQUIRE)) {
+    // A record already exists (or is being written): count, never wait.
+    mux_dma_fault_note_secondary();
+    return NULL;
+  }
+  memset(mux_dma_state.fault_record_fields, 0,
+         sizeof(mux_dma_state.fault_record_fields));
+  return mux_dma_state.fault_record_fields;
+}
+
+void mux_dma_fault_set(uint32_t *fields, uint32_t index, uint32_t value) {
+  if (fields == NULL || index >= MUX_DMA_FAULT_RECORD_FIELDS) {
+    return;
+  }
+  fields[index] = value;
+  fields[MUX_DMA_FF_VALID_MASK_0 + index / 32u] |= 1u << (index % 32u);
+}
+
+static void mux_dma_fault_set_if_unset(uint32_t *fields, uint32_t index,
+                                       uint32_t value) {
+  if (!mux_dma_fault_field_valid(fields, index)) {
+    mux_dma_fault_set(fields, index, value);
+  }
+}
+
+static void mux_dma_fault_set_if_unset_nonzero(uint32_t *fields,
+                                               uint32_t index,
+                                               uint32_t value) {
+  if (value != 0u) {
+    mux_dma_fault_set_if_unset(fields, index, value);
+  }
+}
+
+void mux_dma_fault_publish(uint32_t *fields) {
+  if (fields == NULL) {
+    return;
+  }
+  mux_dma_state_t *state = &mux_dma_state;
+  const mux_dma_audit_t *audit = &state->audit;
+  mux_dma_fault_set(fields, MUX_DMA_FF_VERSION,
+                    MUX_DMA_FAULT_RECORD_VERSION);
+  mux_dma_fault_set(fields, MUX_DMA_FF_BYTE_LENGTH,
+                    MUX_DMA_FAULT_RECORD_BYTES);
+  // Only the first fault is kept, so the record id is fixed at 1.
+  mux_dma_fault_set(fields, MUX_DMA_FF_RECORD_ID, 1u);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_RESET_ID_AT_FAULT,
+                             state->reset_id);
+  mux_dma_fault_set(fields, MUX_DMA_FF_SECONDARY_COUNT_AT_CAPTURE,
+                    state->secondary_fault_count);
+  mux_dma_fault_set(fields, MUX_DMA_FF_MODE, MUX_DMA_MODE);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_HCLK_HZ,
+                                     audit->hclk_hz);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_TMR2_HZ,
+                                     audit->tmr2_hz);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_ADC_HZ,
+                                     audit->adc_hz);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_PCLK2_HZ,
+                                     audit->pclk2_hz);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_ADC_DIV_FIELD,
+                             audit->adc_div_field);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_REQUESTED_DELAY_US,
+                                     audit->requested_delay_us);
+  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_TMR_PERIOD_N,
+                                     audit->tmr_period_n);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_TMR_COMPARE_K,
+                             audit->tmr_compare_k);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_HALF_COUNT,
+                             state->half_count);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_FULL_COUNT,
+                             state->full_count);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_IRQ_ENTRIES,
+                             state->irq_entries);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_PUBLISHED_GENERATIONS,
+                             state->published_generations);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_REJECTED_FRAMES,
+                             state->rejected_frames);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_MAX_ISR_CYCLES_AT_FAULT,
+                             state->max_isr_cycles);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_ERROR_COUNT_AT_FAULT,
+                             state->error_count);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_FALLBACK_COUNT_AT_FAULT,
+                             state->fallback_count);
+  mux_dma_fault_set_if_unset(
+      fields, MUX_DMA_FF_GPIO_DMA_ERROR_COUNT_AT_FAULT,
+      state->gpio_dma_error_count);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_RECOVERY_COUNT_AT_FAULT,
+                             state->recovery_count);
+  if (state->cmd_seen) {
+    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_ID,
+                               state->cmd_last_id);
+    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_OP,
+                               state->cmd_last_op);
+    if (state->cmd_page_valid) {
+      mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_PAGE,
+                                 state->cmd_last_page);
+    }
+    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_START_CYCLE,
+                               state->cmd_last_start_cycle);
+    if (state->cmd_end_valid && !state->cmd_in_progress) {
+      mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_END_CYCLE,
+                                 state->cmd_last_end_cycle);
+    }
+    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_IN_PROGRESS,
+                               state->cmd_in_progress ? 1u : 0u);
+  }
+  if (state->cmd_commit_count != 0u) {
+    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_COMMIT_ID,
+                               state->cmd_last_commit_id);
+  }
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_COMMIT_COUNT_AT_FAULT,
+                             state->cmd_commit_count);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_SEQ_LEN, audit->seq_len);
+  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_SAMPLE_TIME_CODE,
+                             audit->sample_time_code);
+  mux_dma_fault_set(fields, MUX_DMA_FF_RESERVED1, 0u);
+  mux_dma_fault_set(fields, MUX_DMA_FF_RESERVED0, 0u);
+  // The masks describe themselves as observed.
+  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_0,
+                    fields[MUX_DMA_FF_VALID_MASK_0]);
+  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_1,
+                    fields[MUX_DMA_FF_VALID_MASK_1]);
+  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_2,
+                    fields[MUX_DMA_FF_VALID_MASK_2]);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n((uint32_t *)&state->fault_record_state,
+                   MUX_DMA_FAULT_STATE_VALID, __ATOMIC_RELEASE);
+}
+
+void mux_dma_note_command_begin(uint32_t command_id, uint32_t op,
+                                uint32_t page, bool page_valid,
+                                uint32_t start_cycle) {
+  mux_dma_state.cmd_last_id = command_id;
+  mux_dma_state.cmd_last_op = op;
+  mux_dma_state.cmd_last_page = page;
+  mux_dma_state.cmd_page_valid = page_valid;
+  mux_dma_state.cmd_last_start_cycle = start_cycle;
+  mux_dma_state.cmd_end_valid = false;
+  mux_dma_state.cmd_in_progress = true;
+  mux_dma_state.cmd_seen = true;
+}
+
+void mux_dma_note_command_end(uint32_t end_cycle) {
+  mux_dma_state.cmd_last_end_cycle = end_cycle;
+  mux_dma_state.cmd_end_valid = true;
+  mux_dma_state.cmd_in_progress = false;
+}
 
 // ---------------------------------------------------------------------------
 // Command 172 serialization
@@ -298,6 +684,8 @@ bool mux_dma_command_commit(const mux_dma_snapshot_source_t *source,
   mux_dma_state_t *state = &mux_dma_state;
   const mux_dma_audit_t *audit = &state->audit;
   state->snapshot_id++;
+  state->cmd_last_commit_id = state->snapshot_id;
+  state->cmd_commit_count++;
   state->read_failed = false;
 
   uint32_t fields[MUX_DMA_SNAPSHOT_FIELDS];
@@ -379,6 +767,79 @@ bool mux_dma_command_read_page(uint16_t page_index,
                       (uint16_t)MUX_DMA_MAX_PAGES, (uint16_t)data_bytes);
   memcpy(payload + MUX_DMA_PAGE_HEADER_BYTES,
          mux_dma_state.snapshot_data + offset, data_bytes);
+  return true;
+}
+
+bool mux_dma_command_fault_info(uint32_t current_adc_start_path,
+                                uint8_t *payload) {
+  if (payload == NULL) {
+    return false;
+  }
+  const uint32_t record_state = mux_dma_fault_record_state();
+  const uint32_t record_id =
+      record_state == MUX_DMA_FAULT_STATE_EMPTY ? 0u : 1u;
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_FAULT_INFO;
+  mux_dma_put_u16(payload + 2, 0u);
+  mux_dma_put_u16(payload + 4,
+                  record_state == MUX_DMA_FAULT_STATE_VALID
+                      ? (uint16_t)MUX_DMA_FAULT_RECORD_PAGES
+                      : (uint16_t)0u);
+  mux_dma_put_u16(payload + 6, (uint16_t)MUX_DMA_FAULT_INFO_BYTES);
+  // Header id slots: record_id and the *current* reset_id (the at-fault
+  // reset_id lives inside the record and may differ after a RESET).
+  mux_dma_put_u32(payload + 8, record_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  mux_dma_put_u32(data + 0, record_state);
+  mux_dma_put_u32(data + 4, MUX_DMA_FAULT_RECORD_VERSION);
+  mux_dma_put_u32(data + 8, MUX_DMA_FAULT_RECORD_BYTES);
+  mux_dma_put_u32(data + 12, record_id);
+  mux_dma_put_u32(data + 16, MUX_DMA_FAULT_RECORD_PAGES);
+  mux_dma_put_u32(data + 20, mux_dma_state.secondary_fault_count);
+  mux_dma_put_u32(data + 24, mux_dma_state.reset_id);
+  mux_dma_put_u32(data + 28, current_adc_start_path);
+  mux_dma_put_u32(data + 32, mux_dma_state.fault_reason);
+  mux_dma_put_u32(data + 36,
+                  record_state == MUX_DMA_FAULT_STATE_VALID
+                      ? mux_dma_state.fault_record_fields
+                            [MUX_DMA_FF_DETAIL_REASON]
+                      : 0u);
+  return true;
+}
+
+bool mux_dma_command_fault_page(uint16_t page_index,
+                                uint32_t expected_record_id,
+                                uint8_t *payload) {
+  if (payload == NULL ||
+      mux_dma_fault_record_state() != MUX_DMA_FAULT_STATE_VALID ||
+      expected_record_id != 1u ||
+      page_index >= MUX_DMA_FAULT_RECORD_PAGES) {
+    return false;
+  }
+  const uint32_t offset = (uint32_t)page_index * MUX_DMA_PAGE_DATA_BYTES;
+  uint32_t data_bytes = MUX_DMA_FAULT_RECORD_BYTES - offset;
+  if (data_bytes > MUX_DMA_PAGE_DATA_BYTES) {
+    data_bytes = MUX_DMA_PAGE_DATA_BYTES;
+  }
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_FAULT_PAGE;
+  mux_dma_put_u16(payload + 2, page_index);
+  mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_FAULT_RECORD_PAGES);
+  mux_dma_put_u16(payload + 6, (uint16_t)data_bytes);
+  mux_dma_put_u32(payload + 8, 1u);
+  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  // Serialise the fixed u32LE field table; the record struct itself is
+  // never sent.  A VALID record is immutable, so no lock is needed.
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  for (uint32_t i = 0u; i < data_bytes; i++) {
+    const uint32_t byte_index = offset + i;
+    const uint32_t field =
+        mux_dma_state.fault_record_fields[byte_index / 4u];
+    data[i] = (uint8_t)(field >> ((byte_index % 4u) * 8u));
+  }
   return true;
 }
 

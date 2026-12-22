@@ -31,10 +31,18 @@ command 172 answers 255 and --mux-dma exits nonzero without writing a
 CSV.  C1 rates are direct published/half/full/irq counter deltas over
 host time; the command-171 8x delta-G DMA estimate is not used.  This
 measurement does not guarantee Raw 32 kHz / Actual 16 kHz.
+
+--mux-fault reads the Phase 3-C1.1 first-fault record (command 172
+FAULT_INFO/FAULT_PAGE) without any preceding QUERY/COMMIT/RESET, so a
+record kept since boot survives diagnostic resets and C0 fallback.
+--fault-json PATH also writes it as JSON.  It cannot be combined with
+--mux-dma or --reset.  EMPTY (no fault since boot) is reported
+explicitly; unsupported firmware or a corrupt record exits nonzero.
 """
 
 import argparse
 import csv
+import json
 import struct
 import sys
 import time
@@ -261,6 +269,211 @@ MUX_SNAPSHOT_FIELDS = (
     "device_cycle_count",
     "gpio_dma_error_count",
     "recovery_count",
+    "reserved0",
+)
+
+# Phase 3-C1.1 first-fault record (command 172 ops 4/5).  FAULT_INFO is
+# answered without a COMMIT; FAULT_PAGE pages the fixed 96-field u32LE
+# record from a buffer separate from the normal snapshot.  Firmware
+# without these ops answers 255 to FAULT_INFO (unsupported, nonzero).
+MUX_OP_FAULT_INFO = 4
+MUX_OP_FAULT_PAGE = 5
+MUX_FAULT_RECORD_VERSION = 1
+MUX_FAULT_RECORD_BYTES = 384
+MUX_FAULT_PAGE_COUNT = 9  # ceil(384 / 47)
+MUX_FAULT_INFO_BYTES = 40
+MUX_FAULT_STATE_EMPTY = 0
+MUX_FAULT_STATE_WRITING = 1
+MUX_FAULT_STATE_VALID = 2
+MUX_FAULT_STATE_NAMES = {0: "EMPTY", 1: "WRITING", 2: "VALID"}
+MUX_FAULT_WRITING_RETRIES = 10
+MUX_FAULT_WRITING_RETRY_S = 0.05
+
+MUX_FAULT_REASON_NAMES = {
+    0: "NONE",
+    1: "CLOCK_REJECTED",
+    2: "DMA_ERROR",
+    3: "GPIO_DMA_ERROR",
+    4: "BOTH_FLAGS",
+    5: "ORDER",
+    6: "REMAINING",
+    7: "TIMEOUT",
+    8: "PIN_CONFIG",
+    9: "STARTUP",
+}
+MUX_FAULT_DETAIL_NAMES = {
+    0: "NONE",
+    1: "ADC_RANGE",
+    2: "GPIO_NO_HDT",
+    3: "GPIO_UNSTABLE",
+    4: "GPIO_RANGE",
+    5: "PIN_MISMATCH",
+    6: "TIMER_PHASE",
+    7: "ADC_GPIO_SKEW",
+    8: "DMA1_ERROR",
+    9: "DMA2_ERROR",
+    10: "HT_TC_BOTH",
+    11: "HT_TC_MISSING",
+    12: "HT_TC_ORDER",
+    13: "NEXT_DURING_COPY",
+    14: "TIMEOUT_STALL",
+    15: "CLOCK_REJECTED",
+    16: "PIN_CONFIG",
+    17: "STARTUP",
+    18: "FAULT_PENDING",
+    19: "UNKNOWN",
+}
+MUX_FAULT_FAIL_BIT_NAMES = (
+    "ADC_RANGE",
+    "GPIO_NO_HDT",
+    "GPIO_UNSTABLE",
+    "GPIO_RANGE",
+    "PIN_MISMATCH",
+    "TIMER_PHASE",
+    "ADC_GPIO_SKEW",
+    "DMA1_DTERR",
+    "DMA2_DTERR",
+    "HT_TC_BOTH",
+    "HT_TC_MISSING",
+    "HT_TC_ORDER",
+    "NEXT_HT_DURING_COPY",
+    "NEXT_TC_DURING_COPY",
+    "TIMEOUT",
+    "CLOCK",
+    "PIN_CONFIG",
+    "STARTUP",
+    "FAULT_PENDING",
+)
+MUX_FAULT_SOURCE_NAMES = {
+    0: "UNKNOWN",
+    1: "DMA1_ISR",
+    2: "DMA2_ISR",
+    3: "ANALOG_TASK",
+    4: "STARTUP",
+    5: "DELAY_RECONFIG",
+    6: "RECOVERY",
+}
+MUX_FAULT_STAGE_NAMES = {
+    0: "UNKNOWN",
+    1: "JUDGEMENT",
+    2: "COPY",
+    3: "STARTUP_CLOCK",
+    4: "STARTUP_PIN",
+    5: "STARTUP_TIMING",
+    6: "FIRST_SCAN",
+    7: "TIMEOUT",
+    8: "RECONFIG",
+    9: "RECOVERY_C0",
+    10: "BOTH_STOPPED",
+    11: "DMA2_ERROR",
+    12: "PENDING",
+}
+# adc_start_path values shared with the snapshot/analog diagnostics.
+MUX_ADC_PATH_NAMES = {
+    0: "stopped/TMR6",
+    1: "C0",
+    2: "TMR6-fallback",
+    3: "C1",
+}
+
+# Fault record field order (96 u32LE values, frozen protocol; mirrors
+# the MUX_DMA_FF_* enum in include/mux_dma.h name for name).
+MUX_FAULT_FIELDS = (
+    "version",
+    "byte_length",
+    "record_id",
+    "valid_mask_0",
+    "valid_mask_1",
+    "valid_mask_2",
+    "reset_id_at_fault",
+    "source",
+    "stage",
+    "fault_reason",
+    "detail_reason",
+    "fail_mask",
+    "secondary_count_at_capture",
+    "uptime_ms",
+    "isr_entry_cycle",
+    "detect_cycle",
+    "prev_good_entry_cycle",
+    "entry_delta_cycles",
+    "hclk_hz",
+    "tmr2_hz",
+    "adc_hz",
+    "prev_good_isr_cycles",
+    "max_isr_cycles_at_fault",
+    "adc_start_path_at_fault",
+    "start_serial",
+    "requested_delay_us",
+    "tmr_period_n",
+    "tmr_compare_k",
+    "expected_boundary",
+    "expect_half",
+    "first_ht_pending",
+    "dma1_flags",
+    "adc_dma_remaining",
+    "post_copy_flags",
+    "dma2_flags",
+    "gpio_attempt_count",
+    "attempt0_before",
+    "attempt0_after",
+    "attempt0_odt",
+    "attempt0_cnt",
+    "attempt1_before",
+    "attempt1_after",
+    "attempt1_odt",
+    "attempt1_cnt",
+    "attempt2_before",
+    "attempt2_after",
+    "attempt2_odt",
+    "attempt2_cnt",
+    "gpio_remaining_raw",
+    "gpio_remaining_normalized",
+    "odt_final",
+    "timer_count_final",
+    "half_count",
+    "full_count",
+    "irq_entries",
+    "published_generations",
+    "rejected_frames",
+    "full_scan_generation",
+    "prev_good_flags",
+    "prev_good_adc_remaining",
+    "prev_good_gpio_remaining",
+    "prev_good_odt",
+    "prev_good_timer_count",
+    "prev_good_published",
+    "error_count_at_fault",
+    "fallback_count_at_fault",
+    "gpio_dma_error_count_at_fault",
+    "recovery_count_at_fault",
+    "cmd_last_id",
+    "cmd_last_op",
+    "cmd_last_page",
+    "cmd_last_start_cycle",
+    "cmd_last_end_cycle",
+    "cmd_last_commit_id",
+    "delay_reconfig_pending",
+    "cmd_in_progress",
+    "mode",
+    "fault_pending_at_detect",
+    "adc_initialized_at_fault",
+    "mux_active_at_fault",
+    "dma2_remaining_at_detect",
+    "adc_remaining_at_detect",
+    "tmr_counter_at_detect",
+    "odt_at_detect",
+    "stall_threshold_ms",
+    "generation_age_ms",
+    "delay_reconfig_count",
+    "initial_ht_held_count",
+    "adc_div_field",
+    "pclk2_hz",
+    "commit_count_at_fault",
+    "cctrl_at_fault",
+    "seq_len",
+    "sample_time_code",
+    "reserved1",
     "reserved0",
 )
 
@@ -1191,10 +1404,19 @@ def _mux_read_response(device, timeout_ms: int = 1000,
         # "unsupported".
         if op == MUX_OP_QUERY:
             raise MuxUnsupportedError()
+        if op == MUX_OP_FAULT_INFO:
+            raise ProfileError(
+                "mux_fault_unsupported",
+                "firmware does not support the mux DMA fault record "
+                f"(command {COMMAND_GET_MUX_DMA} op {MUX_OP_FAULT_INFO} "
+                f"answered {COMMAND_UNKNOWN}); flash a Phase 3-C1.1 "
+                "build. No fault values were treated as zero.",
+            )
         reasons = {
             MUX_OP_RESET: "reset_failed",
             MUX_OP_COMMIT: "commit_failed",
             MUX_OP_PAGE: "page_read_failed",
+            MUX_OP_FAULT_PAGE: "fault_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -1460,6 +1682,364 @@ def fetch_mux_snapshot(device, timeout_ms: int = 1000) -> dict:
     snapshot["fetch_round_trip_s"] = time.monotonic() - fetch_start
     snapshot["control"] = control
     return snapshot
+
+
+def _mux_fault_unit(field: str) -> str:
+    if field.endswith("_ms"):
+        return "ms"
+    if field.endswith("_hz"):
+        return "Hz"
+    if field.endswith("_us"):
+        return "us"
+    if field.endswith("_cycle") or field.endswith("_cycles"):
+        return "cycles"
+    if field in ("byte_length",):
+        return "bytes"
+    return "count"
+
+
+def parse_mux_fault_info(response: bytes) -> dict:
+    """Parse a FAULT_INFO response (no COMMIT involved)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_FAULT_INFO:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_FAULT_INFO})",
+        )
+    if header["data_bytes"] != MUX_FAULT_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_fault_layout",
+            f"Mux DMA fault info data is {header['data_bytes']} bytes "
+            f"(expected {MUX_FAULT_INFO_BYTES})",
+        )
+    (state, version, byte_length, record_id, page_count,
+     secondary_count, current_reset_id, current_path, fault_reason,
+     detail_reason) = struct.unpack_from("<IIIIIIIIII", header["data"], 0)
+    if version != MUX_FAULT_RECORD_VERSION:
+        raise ProfileError(
+            "unsupported_fault_version",
+            f"Unsupported mux DMA fault record version: {version} "
+            f"(expected {MUX_FAULT_RECORD_VERSION})",
+        )
+    if state not in MUX_FAULT_STATE_NAMES:
+        raise ProfileError(
+            "corrupt_fault_info",
+            f"Mux DMA fault record state {state} is not EMPTY/WRITING/VALID",
+        )
+    if byte_length != MUX_FAULT_RECORD_BYTES or \
+            page_count != MUX_FAULT_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_fault_layout",
+            f"Unsupported mux DMA fault record layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_FAULT_RECORD_BYTES} bytes, "
+            f"{MUX_FAULT_PAGE_COUNT} pages)",
+        )
+    expected_header_pages = (
+        MUX_FAULT_PAGE_COUNT if state == MUX_FAULT_STATE_VALID else 0
+    )
+    if header["page_index"] != 0 or \
+            header["page_count"] != expected_header_pages or \
+            header["snapshot_id"] != record_id or \
+            header["reset_id"] != current_reset_id:
+        raise ProfileError(
+            "corrupt_fault_info",
+            "Mux DMA fault info header disagrees with its body: "
+            f"page={header['page_index']}/{header['page_count']} "
+            f"record_id={header['snapshot_id']} vs {record_id} "
+            f"reset_id={header['reset_id']} vs {current_reset_id}",
+        )
+    if state == MUX_FAULT_STATE_EMPTY and record_id != 0:
+        raise ProfileError(
+            "corrupt_fault_info",
+            f"EMPTY fault record claims record_id {record_id}",
+        )
+    if state == MUX_FAULT_STATE_VALID and record_id == 0:
+        raise ProfileError(
+            "corrupt_fault_info",
+            "VALID fault record claims record_id 0",
+        )
+    return {
+        "state": state,
+        "state_name": MUX_FAULT_STATE_NAMES[state],
+        "version": version,
+        "byte_length": byte_length,
+        "record_id": record_id,
+        "page_count": page_count,
+        "secondary_fault_count": secondary_count,
+        "current_reset_id": current_reset_id,
+        "current_adc_start_path": current_path,
+        "fault_reason": fault_reason,
+        "detail_reason": detail_reason,
+    }
+
+
+def parse_mux_fault_record(data: bytes, expected_record_id: int) -> dict:
+    """Parse the reassembled 384-byte fault record (96 u32LE fields).
+
+    Fields whose valid-mask bit is clear were not observed and become
+    None (JSON null), never a measured zero.
+    """
+    if len(data) != MUX_FAULT_RECORD_BYTES:
+        raise ProfileError(
+            "corrupt_fault_record",
+            f"Mux DMA fault record is {len(data)} bytes "
+            f"(expected {MUX_FAULT_RECORD_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_FAULT_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_FAULT_FIELDS, values))
+    if raw["version"] != MUX_FAULT_RECORD_VERSION:
+        raise ProfileError(
+            "unsupported_fault_version",
+            f"Unsupported mux DMA fault record version: {raw['version']} "
+            f"(expected {MUX_FAULT_RECORD_VERSION})",
+        )
+    if raw["byte_length"] != MUX_FAULT_RECORD_BYTES:
+        raise ProfileError(
+            "corrupt_fault_record",
+            f"Mux DMA fault record byte_length is {raw['byte_length']} "
+            f"(expected {MUX_FAULT_RECORD_BYTES})",
+        )
+    if raw["record_id"] != expected_record_id:
+        raise ProfileError(
+            "fault_record_id_mismatch",
+            f"Mux DMA fault record body id {raw['record_id']} does not "
+            f"match FAULT_INFO record_id {expected_record_id}",
+        )
+    masks = (raw["valid_mask_0"], raw["valid_mask_1"], raw["valid_mask_2"])
+    fields = {}
+    for index, name in enumerate(MUX_FAULT_FIELDS):
+        observed = (masks[index // 32] >> (index % 32)) & 1
+        fields[name] = raw[name] if observed else None
+    for name in ("version", "byte_length", "record_id",
+                 "valid_mask_0", "valid_mask_1", "valid_mask_2"):
+        if fields[name] is None:
+            raise ProfileError(
+                "corrupt_fault_record",
+                f"Mux DMA fault record identity field {name} is not "
+                "marked valid",
+            )
+    for name, names in (
+        ("fault_reason", MUX_FAULT_REASON_NAMES),
+        ("detail_reason", MUX_FAULT_DETAIL_NAMES),
+        ("source", MUX_FAULT_SOURCE_NAMES),
+        ("stage", MUX_FAULT_STAGE_NAMES),
+    ):
+        if fields[name] is not None and fields[name] not in names:
+            raise ProfileError(
+                "corrupt_fault_record",
+                f"Mux DMA fault record {name}={fields[name]} is unknown",
+            )
+    return fields
+
+
+def fetch_mux_fault(device, timeout_ms: int = 1000,
+                    writing_retries: int = MUX_FAULT_WRITING_RETRIES,
+                    retry_sleep_s: float = MUX_FAULT_WRITING_RETRY_S) -> dict:
+    """Fetch the first-fault record, starting from FAULT_INFO.
+
+    No QUERY/COMMIT/RESET is sent first.  EMPTY is a successful explicit
+    result; WRITING is re-read a finite number of times; unsupported
+    firmware, corruption, mixed record ids and communication errors
+    raise ProfileError.
+    """
+    info = None
+    for attempt in range(writing_retries + 1):
+        send_command(device, COMMAND_GET_MUX_DMA,
+                     bytes([MUX_OP_FAULT_INFO]))
+        info = parse_mux_fault_info(
+            _mux_read_response(device, timeout_ms, MUX_OP_FAULT_INFO)
+        )
+        if info["state"] != MUX_FAULT_STATE_WRITING:
+            break
+        if attempt < writing_retries and retry_sleep_s > 0:
+            time.sleep(retry_sleep_s)
+    if info["state"] == MUX_FAULT_STATE_WRITING:
+        raise ProfileError(
+            "fault_record_writing",
+            f"Mux DMA fault record still WRITING after "
+            f"{writing_retries + 1} FAULT_INFO reads",
+        )
+    result = {"info": info, "record": None}
+    if info["state"] == MUX_FAULT_STATE_EMPTY:
+        return result
+    pages = []
+    for page_index in range(MUX_FAULT_PAGE_COUNT):
+        payload = struct.pack(
+            "<BHI", MUX_OP_FAULT_PAGE, page_index, info["record_id"]
+        )
+        send_command(device, COMMAND_GET_MUX_DMA, payload)
+        header = parse_mux_header(
+            _mux_read_response(device, timeout_ms, MUX_OP_FAULT_PAGE)
+        )
+        if header["op"] != MUX_OP_FAULT_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Mux DMA op mismatch: got {header['op']} "
+                f"(expected {MUX_OP_FAULT_PAGE})",
+            )
+        if header["snapshot_id"] != info["record_id"]:
+            raise ProfileError(
+                "fault_record_id_mismatch",
+                f"Mux DMA fault page {page_index} belongs to record "
+                f"{header['snapshot_id']} (expected {info['record_id']}); "
+                "pages from different records must not be mixed",
+            )
+        if header["page_count"] != MUX_FAULT_PAGE_COUNT:
+            raise ProfileError(
+                "page_count_mismatch",
+                f"Mux DMA fault page_count {header['page_count']} "
+                f"(expected {MUX_FAULT_PAGE_COUNT})",
+            )
+        if header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Mux DMA fault page missing/out of order: requested "
+                f"{page_index}, got {header['page_index']}",
+            )
+        expected_bytes = min(
+            MUX_PAGE_DATA_SIZE,
+            MUX_FAULT_RECORD_BYTES - page_index * MUX_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Mux DMA fault page {page_index} has "
+                f"{header['data_bytes']} data bytes "
+                f"(expected {expected_bytes})",
+            )
+        pages.append(header["data"])
+    result["record"] = parse_mux_fault_record(
+        b"".join(pages), info["record_id"]
+    )
+    return result
+
+
+def mux_fault_json_obj(result: dict) -> dict:
+    """JSON form: raw integers, units, reason names, state, nulls."""
+    info = result["info"]
+    record = result["record"]
+    obj = {
+        "schema": "libhmk-mux-fault-v1",
+        "state": info["state_name"],
+        "state_code": info["state"],
+        "fault_detected": info["state"] == MUX_FAULT_STATE_VALID,
+        "record_id": info["record_id"],
+        "record_version": info["version"],
+        "byte_length": info["byte_length"],
+        "page_count": info["page_count"],
+        "secondary_fault_count": info["secondary_fault_count"],
+        "current_reset_id": info["current_reset_id"],
+        "current_adc_start_path": info["current_adc_start_path"],
+        "current_adc_start_path_name": MUX_ADC_PATH_NAMES.get(
+            info["current_adc_start_path"],
+            f"unknown({info['current_adc_start_path']})",
+        ),
+        "record": None,
+    }
+    if record is not None:
+        fail_mask = record["fail_mask"] or 0
+        obj["record"] = {
+            "fields": record,
+            "units": {
+                name: _mux_fault_unit(name) for name in MUX_FAULT_FIELDS
+            },
+            "fault_reason_name": MUX_FAULT_REASON_NAMES.get(
+                record["fault_reason"], f"unknown({record['fault_reason']})"
+            ),
+            "detail_reason_name": MUX_FAULT_DETAIL_NAMES.get(
+                record["detail_reason"],
+                f"unknown({record['detail_reason']})",
+            ),
+            "fail_bits": [
+                name
+                for bit, name in enumerate(MUX_FAULT_FAIL_BIT_NAMES)
+                if fail_mask & (1 << bit)
+            ],
+            "source_name": MUX_FAULT_SOURCE_NAMES.get(
+                record["source"], f"unknown({record['source']})"
+            ),
+            "stage_name": MUX_FAULT_STAGE_NAMES.get(
+                record["stage"], f"unknown({record['stage']})"
+            ),
+            "adc_start_path_at_fault_name": MUX_ADC_PATH_NAMES.get(
+                record["adc_start_path_at_fault"],
+                f"unknown({record['adc_start_path_at_fault']})",
+            ),
+        }
+    return obj
+
+
+def print_mux_fault(result: dict):
+    info = result["info"]
+    if info["state"] == MUX_FAULT_STATE_EMPTY:
+        print(
+            "[mux-fault] EMPTY: no first-fault record since boot "
+            f"(secondary_fault_count={info['secondary_fault_count']}, "
+            f"current_reset_id={info['current_reset_id']}, "
+            f"current_path={info['current_adc_start_path']} "
+            f"({MUX_ADC_PATH_NAMES.get(info['current_adc_start_path'], 'unknown')}))"
+        )
+        return
+    record = result["record"]
+    fail_mask = record["fail_mask"] or 0
+    fail_bits = [
+        name for bit, name in enumerate(MUX_FAULT_FAIL_BIT_NAMES)
+        if fail_mask & (1 << bit)
+    ]
+    print(
+        "[mux-fault] VALID: a fault was detected and the first record "
+        f"is kept (record_id={info['record_id']}, "
+        f"secondary_fault_count={info['secondary_fault_count']})"
+    )
+    print(
+        f"  reason={record['fault_reason']} "
+        f"({MUX_FAULT_REASON_NAMES.get(record['fault_reason'], 'unknown')}) "
+        f"detail={record['detail_reason']} "
+        f"({MUX_FAULT_DETAIL_NAMES.get(record['detail_reason'], 'unknown')}) "
+        f"fail_bits={','.join(fail_bits) if fail_bits else 'none'}"
+    )
+    print(
+        f"  source={MUX_FAULT_SOURCE_NAMES.get(record['source'], 'unknown')} "
+        f"stage={MUX_FAULT_STAGE_NAMES.get(record['stage'], 'unknown')} "
+        f"uptime_ms={record['uptime_ms']} "
+        f"reset_id_at_fault={record['reset_id_at_fault']} "
+        f"current_reset_id={info['current_reset_id']}"
+    )
+    print(
+        f"  path_at_fault={record['adc_start_path_at_fault']} "
+        f"({MUX_ADC_PATH_NAMES.get(record['adc_start_path_at_fault'], 'unknown')}) "
+        f"current_path={info['current_adc_start_path']} "
+        f"({MUX_ADC_PATH_NAMES.get(info['current_adc_start_path'], 'unknown')}) "
+        f"delay_us={record['requested_delay_us']} "
+        f"N={record['tmr_period_n']} K={record['tmr_compare_k']}"
+    )
+    print(
+        f"  adc_remaining={record['adc_dma_remaining']} "
+        f"boundary={record['expected_boundary']} "
+        f"gpio_raw={record['gpio_remaining_raw']} "
+        f"gpio_normalized={record['gpio_remaining_normalized']} "
+        f"attempts={record['gpio_attempt_count']}"
+    )
+    for i in range(3):
+        before = record[f"attempt{i}_before"]
+        if before is None:
+            continue
+        print(
+            f"    attempt{i}: before={before} "
+            f"after={record[f'attempt{i}_after']} "
+            f"odt={record[f'attempt{i}_odt']} "
+            f"cnt={record[f'attempt{i}_cnt']}"
+        )
+    print(
+        f"  half={record['half_count']} full={record['full_count']} "
+        f"irq={record['irq_entries']} "
+        f"published={record['published_generations']} "
+        f"rejected={record['rejected_frames']}"
+    )
 
 
 def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
@@ -4333,6 +4913,42 @@ def run_mux_mode(device, args) -> int:
     return 0
 
 
+def run_mux_fault_mode(device, args) -> int:
+    """--mux-fault single-shot readout; returns the process exit code.
+
+    Starts from FAULT_INFO; no QUERY/COMMIT/RESET is sent first, so the
+    record is read exactly as kept since boot.
+    """
+    try:
+        result = fetch_mux_fault(device)
+    except ProfileError as exc:
+        print(f"Error: mux fault readout failed ({exc.reason}): {exc}",
+              file=sys.stderr)
+        if getattr(args, "fault_json", None):
+            with open(args.fault_json, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema": "libhmk-mux-fault-v1",
+                        "state": "ERROR",
+                        "fault_detected": None,
+                        "error_reason": exc.reason,
+                        "error": str(exc),
+                        "record": None,
+                    },
+                    f,
+                    indent=2,
+                )
+                f.write("\n")
+        return 1
+    print_mux_fault(result)
+    if getattr(args, "fault_json", None):
+        with open(args.fault_json, "w", encoding="utf-8") as f:
+            json.dump(mux_fault_json_obj(result), f, indent=2)
+            f.write("\n")
+        print(f"[mux-fault] JSON written to {args.fault_json}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Query libhmk keyboard scan-rate diagnostics via Raw HID"
@@ -4421,6 +5037,21 @@ def main():
         "Actual 16 kHz are not guaranteed",
     )
     parser.add_argument(
+        "--mux-fault",
+        action="store_true",
+        help="Read the Phase 3-C1.1 first-fault record (command 172 "
+        "FAULT_INFO/FAULT_PAGE) and exit; starts from FAULT_INFO with "
+        "no QUERY/COMMIT/RESET first. Cannot be combined with "
+        "--mux-dma/--profile/--lite/--reset",
+    )
+    parser.add_argument(
+        "--fault-json",
+        metavar="PATH",
+        help="With --mux-fault, also write the fault record as JSON "
+        "(raw integers, units, reason names, state; unobserved fields "
+        "are null)",
+    )
+    parser.add_argument(
         "--task-csv",
         metavar="PATH",
         help="Write longitudinal per-task profile rows to CSV "
@@ -4439,6 +5070,34 @@ def main():
             args.max_gap = max(3.0 * args.interval, 5.0)
     elif not args.max_gap > 0:
         parser.error("--max-gap must be > 0")
+    if getattr(args, "fault_json", None) and not getattr(
+        args, "mux_fault", False
+    ):
+        parser.error("--fault-json requires --mux-fault")
+    if getattr(args, "mux_fault", False):
+        if (
+            getattr(args, "mux_dma", False)
+            or getattr(args, "profile", False)
+            or getattr(args, "lite", False)
+        ):
+            parser.error(
+                "--mux-fault cannot be combined with "
+                "--mux-dma/--profile/--lite"
+            )
+        if args.reset:
+            parser.error("--mux-fault cannot be combined with --reset")
+        if args.bootloader or args.diagnostic_mode:
+            parser.error(
+                "--mux-fault cannot be combined with "
+                "--bootloader/--diagnostic-mode"
+            )
+        if args.csv or getattr(args, "task_csv", None) or args.histograms:
+            parser.error(
+                "--mux-fault cannot be combined with "
+                "--csv/--task-csv/--histograms"
+            )
+        if args.duration > 0:
+            parser.error("--mux-fault is single-shot; --duration must be 0")
     if getattr(args, "mux_dma", False) and getattr(args, "task_csv", None):
         parser.error("--task-csv cannot be combined with --mux-dma")
     if getattr(args, "task_csv", None) and not (
@@ -4492,6 +5151,12 @@ def main():
             "Diagnostic mode is "
             + ("active." if response[1] else "inactive.")
         )
+        return
+
+    if getattr(args, "mux_fault", False):
+        exit_code = run_mux_fault_mode(device, args)
+        if exit_code:
+            raise SystemExit(exit_code)
         return
 
     if getattr(args, "profile", False):

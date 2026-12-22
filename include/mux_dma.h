@@ -79,6 +79,12 @@
 #define MUX_DMA_OP_RESET 1u
 #define MUX_DMA_OP_COMMIT 2u
 #define MUX_DMA_OP_PAGE 3u
+// Phase 3-C1.1: first-fault record readout.  QUERY feature bits are
+// deliberately unchanged so the old CLI keeps accepting QUERY responses;
+// a firmware without these ops answers COMMAND_UNKNOWN (255) to
+// FAULT_INFO, which the new CLI treats as unsupported.
+#define MUX_DMA_OP_FAULT_INFO 4u
+#define MUX_DMA_OP_FAULT_PAGE 5u
 #define MUX_DMA_FEATURE_SUPPORTED (1u << 0)
 #define MUX_DMA_FEATURE_SNAPSHOT (1u << 1)
 #define MUX_DMA_FEATURE_RESET (1u << 2)
@@ -136,6 +142,218 @@ enum {
   MUX_DMA_F_RECOVERY_COUNT,
   MUX_DMA_F_RESERVED,
 };
+
+// ---------------------------------------------------------------------------
+// Phase 3-C1.1 first-fault record v1 (observation only).
+//
+// The first fault after boot is kept in static RAM until power loss:
+// diagnostic RESET, delay reconfiguration, C0 fallback and re-reads never
+// clear it.  State moves EMPTY -> WRITING -> VALID exactly once (atomic
+// compare-exchange on reserve, release store on publish); later faults
+// only increment the secondary counter.  The wire form is a fixed table
+// of u32LE fields (never a raw struct), paged like the snapshot but from
+// a separate buffer.  valid_mask_0/1/2 carry one bit per field index;
+// fields whose bit is clear were not observed and must be read as null,
+// not as the stored zero.  Counter convention: counters are captured
+// before the fault's own increments, except irq_entries, which the ISR
+// has already incremented on entry.
+// ---------------------------------------------------------------------------
+
+#define MUX_DMA_FAULT_RECORD_VERSION 1u
+#define MUX_DMA_FAULT_RECORD_FIELDS 96u
+#define MUX_DMA_FAULT_RECORD_BYTES (MUX_DMA_FAULT_RECORD_FIELDS * 4u)
+#define MUX_DMA_FAULT_RECORD_PAGES                                             \
+  ((MUX_DMA_FAULT_RECORD_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /               \
+   MUX_DMA_PAGE_DATA_BYTES)
+#define MUX_DMA_FAULT_INFO_BYTES 40u
+
+#define MUX_DMA_FAULT_STATE_EMPTY 0u
+#define MUX_DMA_FAULT_STATE_WRITING 1u
+#define MUX_DMA_FAULT_STATE_VALID 2u
+
+// Where the fault was detected.
+#define MUX_DMA_FAULT_SOURCE_UNKNOWN 0u
+#define MUX_DMA_FAULT_SOURCE_DMA1_ISR 1u
+#define MUX_DMA_FAULT_SOURCE_DMA2_ISR 2u
+#define MUX_DMA_FAULT_SOURCE_ANALOG_TASK 3u
+#define MUX_DMA_FAULT_SOURCE_STARTUP 4u
+#define MUX_DMA_FAULT_SOURCE_DELAY_RECONFIG 5u
+#define MUX_DMA_FAULT_SOURCE_RECOVERY 6u
+
+// Processing stage at detection.
+#define MUX_DMA_FAULT_STAGE_UNKNOWN 0u
+#define MUX_DMA_FAULT_STAGE_JUDGEMENT 1u
+#define MUX_DMA_FAULT_STAGE_COPY 2u
+#define MUX_DMA_FAULT_STAGE_STARTUP_CLOCK 3u
+#define MUX_DMA_FAULT_STAGE_STARTUP_PIN 4u
+#define MUX_DMA_FAULT_STAGE_STARTUP_TIMING 5u
+#define MUX_DMA_FAULT_STAGE_FIRST_SCAN 6u
+#define MUX_DMA_FAULT_STAGE_TIMEOUT 7u
+#define MUX_DMA_FAULT_STAGE_RECONFIG 8u
+#define MUX_DMA_FAULT_STAGE_RECOVERY_C0 9u
+#define MUX_DMA_FAULT_STAGE_BOTH_STOPPED 10u
+#define MUX_DMA_FAULT_STAGE_DMA2_ERROR 11u
+#define MUX_DMA_FAULT_STAGE_PENDING 12u
+
+// Detail reason: subdivision of the existing fault reason (whose numbers
+// and priority are unchanged).  fail_mask carries every condition that
+// held; detail_reason is the single primary cause.
+#define MUX_DMA_DETAIL_NONE 0u
+#define MUX_DMA_DETAIL_ADC_RANGE 1u
+#define MUX_DMA_DETAIL_GPIO_NO_HDT 2u
+#define MUX_DMA_DETAIL_GPIO_UNSTABLE 3u
+#define MUX_DMA_DETAIL_GPIO_RANGE 4u
+#define MUX_DMA_DETAIL_PIN_MISMATCH 5u
+#define MUX_DMA_DETAIL_TIMER_PHASE 6u
+#define MUX_DMA_DETAIL_ADC_GPIO_SKEW 7u
+#define MUX_DMA_DETAIL_DMA1_ERROR 8u
+#define MUX_DMA_DETAIL_DMA2_ERROR 9u
+#define MUX_DMA_DETAIL_HT_TC_BOTH 10u
+#define MUX_DMA_DETAIL_HT_TC_MISSING 11u
+#define MUX_DMA_DETAIL_HT_TC_ORDER 12u
+#define MUX_DMA_DETAIL_NEXT_DURING_COPY 13u
+#define MUX_DMA_DETAIL_TIMEOUT_STALL 14u
+#define MUX_DMA_DETAIL_CLOCK_REJECTED 15u
+#define MUX_DMA_DETAIL_PIN_CONFIG 16u
+#define MUX_DMA_DETAIL_STARTUP 17u
+#define MUX_DMA_DETAIL_FAULT_PENDING 18u
+#define MUX_DMA_DETAIL_UNKNOWN 19u
+
+// Failure-condition bits (fail_mask).  Bits 0..6 subdivide reason 6.
+#define MUX_DMA_FAIL_ADC_RANGE (1u << 0)
+#define MUX_DMA_FAIL_GPIO_NO_HDT (1u << 1)
+#define MUX_DMA_FAIL_GPIO_UNSTABLE (1u << 2)
+#define MUX_DMA_FAIL_GPIO_RANGE (1u << 3)
+#define MUX_DMA_FAIL_PIN_MISMATCH (1u << 4)
+#define MUX_DMA_FAIL_TIMER_PHASE (1u << 5)
+#define MUX_DMA_FAIL_ADC_GPIO_SKEW (1u << 6)
+#define MUX_DMA_FAIL_DMA1_DTERR (1u << 7)
+#define MUX_DMA_FAIL_DMA2_DTERR (1u << 8)
+#define MUX_DMA_FAIL_HT_TC_BOTH (1u << 9)
+#define MUX_DMA_FAIL_HT_TC_MISSING (1u << 10)
+#define MUX_DMA_FAIL_HT_TC_ORDER (1u << 11)
+#define MUX_DMA_FAIL_NEXT_HT_DURING_COPY (1u << 12)
+#define MUX_DMA_FAIL_NEXT_TC_DURING_COPY (1u << 13)
+#define MUX_DMA_FAIL_TIMEOUT (1u << 14)
+#define MUX_DMA_FAIL_CLOCK (1u << 15)
+#define MUX_DMA_FAIL_PIN_CONFIG (1u << 16)
+#define MUX_DMA_FAIL_STARTUP (1u << 17)
+#define MUX_DMA_FAIL_FAULT_PENDING (1u << 18)
+
+// DMA flag packing used by the dma1_flags / dma2_flags / post-copy fields.
+#define MUX_DMA_FLAGBIT_HT (1u << 0)
+#define MUX_DMA_FLAGBIT_TC (1u << 1)
+#define MUX_DMA_FLAGBIT_DTERR (1u << 2)
+#define MUX_DMA_FLAGBIT_GPIO_DTERR (1u << 3)
+
+// Fault record field indices (u32LE each).  Frozen with the CLI; the
+// Python table in scripts/scan_rate_diag.py must match name for name.
+enum {
+  MUX_DMA_FF_VERSION = 0,
+  MUX_DMA_FF_BYTE_LENGTH,
+  MUX_DMA_FF_RECORD_ID,
+  MUX_DMA_FF_VALID_MASK_0,
+  MUX_DMA_FF_VALID_MASK_1,
+  MUX_DMA_FF_VALID_MASK_2,
+  MUX_DMA_FF_RESET_ID_AT_FAULT,
+  MUX_DMA_FF_SOURCE,
+  MUX_DMA_FF_STAGE,
+  MUX_DMA_FF_FAULT_REASON,
+  MUX_DMA_FF_DETAIL_REASON,
+  MUX_DMA_FF_FAIL_MASK,
+  MUX_DMA_FF_SECONDARY_COUNT_AT_CAPTURE,
+  MUX_DMA_FF_UPTIME_MS,
+  MUX_DMA_FF_ISR_ENTRY_CYCLE,
+  MUX_DMA_FF_DETECT_CYCLE,
+  MUX_DMA_FF_PREV_GOOD_ENTRY_CYCLE,
+  MUX_DMA_FF_ENTRY_DELTA_CYCLES,
+  MUX_DMA_FF_HCLK_HZ,
+  MUX_DMA_FF_TMR2_HZ,
+  MUX_DMA_FF_ADC_HZ,
+  MUX_DMA_FF_PREV_GOOD_ISR_CYCLES,
+  MUX_DMA_FF_MAX_ISR_CYCLES_AT_FAULT,
+  MUX_DMA_FF_ADC_START_PATH_AT_FAULT,
+  MUX_DMA_FF_START_SERIAL,
+  MUX_DMA_FF_REQUESTED_DELAY_US,
+  MUX_DMA_FF_TMR_PERIOD_N,
+  MUX_DMA_FF_TMR_COMPARE_K,
+  MUX_DMA_FF_EXPECTED_BOUNDARY,
+  MUX_DMA_FF_EXPECT_HALF,
+  MUX_DMA_FF_FIRST_HT_PENDING,
+  MUX_DMA_FF_DMA1_FLAGS,
+  MUX_DMA_FF_ADC_DMA_REMAINING,
+  MUX_DMA_FF_POST_COPY_FLAGS,
+  MUX_DMA_FF_DMA2_FLAGS,
+  MUX_DMA_FF_GPIO_ATTEMPT_COUNT,
+  MUX_DMA_FF_ATTEMPT0_BEFORE,
+  MUX_DMA_FF_ATTEMPT0_AFTER,
+  MUX_DMA_FF_ATTEMPT0_ODT,
+  MUX_DMA_FF_ATTEMPT0_CNT,
+  MUX_DMA_FF_ATTEMPT1_BEFORE,
+  MUX_DMA_FF_ATTEMPT1_AFTER,
+  MUX_DMA_FF_ATTEMPT1_ODT,
+  MUX_DMA_FF_ATTEMPT1_CNT,
+  MUX_DMA_FF_ATTEMPT2_BEFORE,
+  MUX_DMA_FF_ATTEMPT2_AFTER,
+  MUX_DMA_FF_ATTEMPT2_ODT,
+  MUX_DMA_FF_ATTEMPT2_CNT,
+  MUX_DMA_FF_GPIO_REMAINING_RAW,
+  MUX_DMA_FF_GPIO_REMAINING_NORMALIZED,
+  MUX_DMA_FF_ODT_FINAL,
+  MUX_DMA_FF_TIMER_COUNT_FINAL,
+  MUX_DMA_FF_HALF_COUNT,
+  MUX_DMA_FF_FULL_COUNT,
+  MUX_DMA_FF_IRQ_ENTRIES,
+  MUX_DMA_FF_PUBLISHED_GENERATIONS,
+  MUX_DMA_FF_REJECTED_FRAMES,
+  MUX_DMA_FF_FULL_SCAN_GENERATION,
+  MUX_DMA_FF_PREV_GOOD_FLAGS,
+  MUX_DMA_FF_PREV_GOOD_ADC_REMAINING,
+  MUX_DMA_FF_PREV_GOOD_GPIO_REMAINING,
+  MUX_DMA_FF_PREV_GOOD_ODT,
+  MUX_DMA_FF_PREV_GOOD_TIMER_COUNT,
+  MUX_DMA_FF_PREV_GOOD_PUBLISHED,
+  MUX_DMA_FF_ERROR_COUNT_AT_FAULT,
+  MUX_DMA_FF_FALLBACK_COUNT_AT_FAULT,
+  MUX_DMA_FF_GPIO_DMA_ERROR_COUNT_AT_FAULT,
+  MUX_DMA_FF_RECOVERY_COUNT_AT_FAULT,
+  MUX_DMA_FF_CMD_LAST_ID,
+  MUX_DMA_FF_CMD_LAST_OP,
+  MUX_DMA_FF_CMD_LAST_PAGE,
+  MUX_DMA_FF_CMD_LAST_START_CYCLE,
+  MUX_DMA_FF_CMD_LAST_END_CYCLE,
+  MUX_DMA_FF_CMD_LAST_COMMIT_ID,
+  MUX_DMA_FF_DELAY_RECONFIG_PENDING,
+  MUX_DMA_FF_CMD_IN_PROGRESS,
+  MUX_DMA_FF_MODE,
+  MUX_DMA_FF_FAULT_PENDING_AT_DETECT,
+  MUX_DMA_FF_ADC_INITIALIZED_AT_FAULT,
+  MUX_DMA_FF_MUX_ACTIVE_AT_FAULT,
+  MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
+  MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
+  MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
+  MUX_DMA_FF_ODT_AT_DETECT,
+  MUX_DMA_FF_STALL_THRESHOLD_MS,
+  MUX_DMA_FF_GENERATION_AGE_MS,
+  MUX_DMA_FF_DELAY_RECONFIG_COUNT,
+  MUX_DMA_FF_INITIAL_HT_HELD_COUNT,
+  MUX_DMA_FF_ADC_DIV_FIELD,
+  MUX_DMA_FF_PCLK2_HZ,
+  MUX_DMA_FF_COMMIT_COUNT_AT_FAULT,
+  MUX_DMA_FF_CCTRL_AT_FAULT,
+  MUX_DMA_FF_SEQ_LEN,
+  MUX_DMA_FF_SAMPLE_TIME_CODE,
+  MUX_DMA_FF_RESERVED1,
+  MUX_DMA_FF_RESERVED0,
+};
+_Static_assert(MUX_DMA_FF_RESERVED0 + 1 == MUX_DMA_FAULT_RECORD_FIELDS,
+               "fault record field table size");
+
+// prev_good_flags packing.
+#define MUX_DMA_PREV_GOOD_VALID (1u << 0)
+#define MUX_DMA_PREV_GOOD_HALF (1u << 1)
+#define MUX_DMA_PREV_GOOD_EXPECT_HALF_AFTER (1u << 2)
+#define MUX_DMA_PREV_GOOD_PROGRESSED (1u << 3)
 
 // Audit values captured during analog init (C0 and C1 both fill these).
 typedef struct {
@@ -198,6 +416,24 @@ typedef struct {
   bool snapshot_valid;
   bool read_failed;
   uint8_t snapshot_data[MUX_DMA_SNAPSHOT_BYTES];
+  // Phase 3-C1.1 first-fault record: separate buffer from snapshot_data
+  // so FAULT_PAGE and PAGE reads never mix.  fault_record_state is only
+  // touched through the atomic reserve/publish/read helpers.
+  volatile uint32_t fault_record_state;
+  volatile uint32_t secondary_fault_count;
+  uint32_t fault_record_fields[MUX_DMA_FAULT_RECORD_FIELDS];
+  // Most recent host command context (for the fault record's USB group).
+  volatile uint32_t cmd_last_id;
+  volatile uint32_t cmd_last_op;
+  volatile uint32_t cmd_last_page;
+  volatile uint32_t cmd_last_start_cycle;
+  volatile uint32_t cmd_last_end_cycle;
+  volatile uint32_t cmd_last_commit_id;
+  volatile uint32_t cmd_commit_count;
+  volatile bool cmd_seen;
+  volatile bool cmd_page_valid;
+  volatile bool cmd_in_progress;
+  volatile bool cmd_end_valid;
 } mux_dma_state_t;
 
 extern mux_dma_state_t mux_dma_state;
@@ -237,6 +473,62 @@ bool mux_dma_phase_ok(bool progressed, uint32_t remaining, uint32_t pins,
                       uint32_t timer_count, uint32_t compare_k);
 bool mux_dma_can_publish(bool initialized, bool half_flag);
 
+// --- Phase 3-C1.2 pure judgement ---------------------------------------------
+// One observation set in, verdict out.  The acceptance conditions are
+// exactly the pre-C1.2 ones (HT boundary 56 / TC boundary 112, ADC
+// remaining in (B-7, B], GPIO attempts stable with (1, ODT 7, CNT >= K,
+// ADC == B) or (8, ODT 0), HDT progress evidence required); C1.2 adds
+// the detail reason and fail mask, it does not relax anything.
+// mux_dma_validate_irq() and mux_dma_phase_ok() are wrappers over this.
+
+typedef struct {
+  uint32_t before; // DMA2 remaining read before ODT/CNT
+  uint32_t after;  // DMA2 remaining read after ODT/CNT (raw, pre-normalise)
+  uint32_t odt;    // PC1..PC3 output latch extracted to 0..7
+  uint32_t cnt;    // TMR2 counter
+} mux_dma_attempt_t;
+
+typedef struct {
+  // Bools first so the ISR stack frame stays small.
+  bool error_flag;    // DMA1 DTERR at judgement
+  bool half_flag;     // DMA1 HDT at judgement
+  bool full_flag;     // DMA1 FDT at judgement
+  bool expected_half; // state machine expectation
+  bool progressed;    // DMA2 HDT evidence for this frame
+  bool gpio_error;    // DMA2 DTERR observed (recorded; the DMA2 ISR owns
+                      // the fault decision for it at judgement time)
+  // Legacy validate_irq() callers pass the already-normalised GPIO
+  // remaining instead of attempts.
+  bool gpio_normalized_valid;
+  // Post-copy overwrite guard inputs (stage COPY only).
+  bool post_copy;
+  bool post_ht;
+  bool post_tc;
+  bool post_adc_error;
+  bool post_gpio_error;
+  uint32_t adc_remaining;
+  uint32_t compare_k;
+  uint32_t attempt_count; // 0..3 executed GPIO attempts
+  uint32_t gpio_normalized;
+  mux_dma_attempt_t attempts[3];
+} mux_dma_observation_t;
+
+typedef struct {
+  uint32_t fault_reason;  // existing MUX_DMA_FAULT_* numbering/priority
+  uint32_t detail_reason; // MUX_DMA_DETAIL_* primary cause
+  uint32_t fail_mask;     // every MUX_DMA_FAIL_* condition that held
+  uint32_t gpio_normalized; // remaining value the legacy check used
+  bool phase_ok;            // a stable attempt satisfied the phase rule
+} mux_dma_verdict_t;
+
+void mux_dma_evaluate(const mux_dma_observation_t *observation,
+                      mux_dma_verdict_t *verdict);
+// Single-attempt phase rule with detail; stability is the caller's check.
+bool mux_dma_phase_evaluate(bool progressed, uint32_t remaining,
+                            uint32_t pins, uint32_t timer_count,
+                            uint32_t compare_k, uint32_t *detail_out,
+                            uint32_t *fail_mask_out);
+
 // Copy one completed half (56 halfwords = one full 8-step frame) into the
 // staging frame [8][7].  Rank order within a step is preserved.
 void mux_dma_stage_frame(uint16_t frame[MUX_DMA_STEPS][MUX_DMA_LANES],
@@ -258,3 +550,30 @@ bool mux_dma_command_commit(const mux_dma_snapshot_source_t *source,
 bool mux_dma_command_read_page(uint16_t page_index,
                                uint32_t expected_snapshot_id,
                                uint8_t *payload);
+
+// --- Phase 3-C1.1 first-fault record -----------------------------------------
+// Reserve returns a pointer to the record's field array in static RAM
+// (EMPTY -> WRITING) or NULL when a record already exists, in which case
+// the secondary counter has been incremented.  The caller fills fields
+// with mux_dma_fault_set() (raw values, before any normalisation) and
+// publishes; publish stamps identity/counters/clocks/command context for
+// fields the caller did not set, then release-stores VALID.  Readers
+// only ever see EMPTY, WRITING or a complete VALID record.
+uint32_t *mux_dma_fault_reserve(void);
+void mux_dma_fault_set(uint32_t *fields, uint32_t index, uint32_t value);
+void mux_dma_fault_publish(uint32_t *fields);
+void mux_dma_fault_note_secondary(void);
+uint32_t mux_dma_fault_record_state(void);
+// Host command context tracking (C0/C1 builds only; called from
+// commands.c).  page_valid is false for commands without a page.
+void mux_dma_note_command_begin(uint32_t command_id, uint32_t op,
+                                uint32_t page, bool page_valid,
+                                uint32_t start_cycle);
+void mux_dma_note_command_end(uint32_t end_cycle);
+// FAULT_INFO: state/version/length/record_id/page count plus the current
+// reset_id, secondary count and current ADC start path (kept distinct
+// from the at-fault values inside the record).  No COMMIT is involved.
+bool mux_dma_command_fault_info(uint32_t current_adc_start_path,
+                                uint8_t *payload);
+bool mux_dma_command_fault_page(uint16_t page_index,
+                                uint32_t expected_record_id, uint8_t *payload);
