@@ -336,6 +336,108 @@ void mux_dma_evaluate(const mux_dma_observation_t *observation,
   verdict->detail_reason = MUX_DMA_DETAIL_NONE;
 }
 
+
+void mux_dma_evaluate_ext(const mux_dma_observation_t *base_observation,
+                          const mux_dma_ext_attempt_t ext_attempts[3],
+                          uint32_t period_n,
+                          mux_dma_ext_verdict_t *verdict) {
+  memset(verdict, 0, sizeof(*verdict));
+  if (base_observation == NULL || ext_attempts == NULL) {
+    verdict->verdict.fault_reason = MUX_DMA_FAULT_ORDER;
+    verdict->verdict.detail_reason = MUX_DMA_DETAIL_UNKNOWN;
+    return;
+  }
+  const uint32_t attempts =
+      base_observation->attempt_count < 3u ? base_observation->attempt_count
+                                           : 3u;
+
+  // Re-evaluate with the last attempt's adc_after: the ADC remaining
+  // at the end of the synchronised observation, not the stale value
+  // from before the GPIO reads.
+  mux_dma_observation_t base = *base_observation;
+  if (attempts > 0u) {
+    base.adc_remaining = ext_attempts[attempts - 1u].adc_after;
+  }
+  mux_dma_evaluate(&base, &verdict->verdict);
+
+  bool adc_changed = false;
+  bool timer_wrap = false;
+  for (uint32_t i = 0u; i < attempts; i++) {
+    const mux_dma_ext_attempt_t *attempt = &ext_attempts[i];
+    if (attempt->adc_before != attempt->adc_after) {
+      adc_changed = true;
+    }
+    if (attempt->cnt_after < attempt->cnt_before) {
+      timer_wrap = true;
+    }
+  }
+  verdict->adc_changed = adc_changed;
+  verdict->timer_wrap_suspected = timer_wrap;
+  if (attempts > 0u) {
+    verdict->span_valid = true;
+    // Unsigned deltas from ISR entry; correct across one cycle wrap.
+    verdict->span_cycles = ext_attempts[attempts - 1u].t1_delta -
+                           ext_attempts[0].t0_delta;
+  }
+  const bool span_exceeded = verdict->span_valid && period_n > 0u &&
+                             verdict->span_cycles >= period_n;
+  if (period_n > 0u && attempts > 0u) {
+    for (uint32_t i = 0u; i < attempts; i++) {
+      if (ext_attempts[i].t1_delta - ext_attempts[0].t0_delta >=
+          period_n) {
+        verdict->time_limit_exceeded_count++;
+      }
+    }
+  }
+
+  // Retry reasons: why each attempt was not the accepted one.  The
+  // accepted attempt is the first stable phase-ok attempt, matching
+  // the legacy loop; timing incoherence still marks it.
+  int32_t accepted = -1;
+  for (uint32_t i = 0u; i < attempts; i++) {
+    const mux_dma_attempt_t *attempt = &base_observation->attempts[i];
+    if (attempt->before == attempt->after &&
+        mux_dma_phase_ok(base_observation->progressed, attempt->after,
+                         attempt->odt, attempt->cnt,
+                         base_observation->compare_k)) {
+      accepted = (int32_t)i;
+      break;
+    }
+  }
+  for (uint32_t i = 0u; i < attempts; i++) {
+    const mux_dma_ext_attempt_t *attempt = &ext_attempts[i];
+    uint32_t reason = MUX_DMA_RETRY_NONE;
+    if (attempt->cnt_after < attempt->cnt_before) {
+      reason = MUX_DMA_RETRY_TIMER_WRAP;
+    } else if (attempt->adc_before != attempt->adc_after) {
+      reason = MUX_DMA_RETRY_ADC_CHANGED;
+    } else if (period_n > 0u &&
+               attempt->t1_delta - ext_attempts[0].t0_delta >=
+                   period_n) {
+      reason = MUX_DMA_RETRY_TIME_LIMIT;
+    } else if ((int32_t)i != accepted) {
+      reason = attempt->gpio_before != attempt->gpio_after
+                   ? MUX_DMA_RETRY_GPIO_UNSTABLE
+                   : MUX_DMA_RETRY_PHASE_MISMATCH;
+    }
+    verdict->retry_reasons[i] = reason;
+  }
+
+  // Timing incoherence rejects in the new judgement only; the legacy
+  // verdict (and publication) is untouched.  Higher-priority legacy
+  // faults keep their reason/detail.
+  if ((adc_changed || timer_wrap || span_exceeded) &&
+      (verdict->verdict.fault_reason == MUX_DMA_FAULT_NONE ||
+       verdict->verdict.fault_reason == MUX_DMA_FAULT_REMAINING)) {
+    verdict->verdict.fault_reason = MUX_DMA_FAULT_REMAINING;
+    verdict->verdict.detail_reason = MUX_DMA_DETAIL_ADC_GPIO_SKEW;
+    verdict->verdict.fail_mask |= MUX_DMA_FAIL_ADC_GPIO_SKEW;
+    if (timer_wrap) {
+      verdict->verdict.fail_mask |= MUX_DMA_FAIL_TIMER_PHASE;
+    }
+  }
+}
+
 uint32_t mux_dma_validate_irq(bool error_flag, bool half_flag, bool full_flag,
                               bool expected_half, uint32_t adc_remaining,
                               uint32_t gpio_remaining) {
@@ -407,14 +509,8 @@ void mux_dma_note_fallback(void) { mux_dma_state.fallback_count++; }
 void mux_dma_note_recovery(void) { mux_dma_state.recovery_count++; }
 
 // ---------------------------------------------------------------------------
-// Phase 3-C1.1 first-fault record (observation only)
+// Phase 3-C1.1 first-fault record + C1.2 unit A extension
 // ---------------------------------------------------------------------------
-
-static bool mux_dma_fault_field_valid(const uint32_t *fields,
-                                      uint32_t index) {
-  return (fields[MUX_DMA_FF_VALID_MASK_0 + index / 32u] &
-          (1u << (index % 32u))) != 0u;
-}
 
 uint32_t mux_dma_fault_record_state(void) {
   return __atomic_load_n((uint32_t *)&mux_dma_state.fault_record_state,
@@ -426,7 +522,60 @@ void mux_dma_fault_note_secondary(void) {
                            1u, __ATOMIC_ACQ_REL);
 }
 
-uint32_t *mux_dma_fault_reserve(void) {
+void mux_dma_command_context_snapshot(mux_dma_command_context_t *out) {
+  const uint32_t index =
+      __atomic_load_n((uint32_t *)&mux_dma_state.cmd_ctx_index,
+                      __ATOMIC_ACQUIRE) &
+      1u;
+  *out = mux_dma_state.cmd_ctx[index];
+}
+
+// Single-writer publish: fill the inactive copy from the completed
+// one plus the caller's update, then release-store the index.  The
+// ISR only ever reads the completed side.
+static mux_dma_command_context_t *mux_dma_cmd_ctx_begin_update(void) {
+  const uint32_t index =
+      __atomic_load_n((uint32_t *)&mux_dma_state.cmd_ctx_index,
+                      __ATOMIC_ACQUIRE) &
+      1u;
+  mux_dma_state.cmd_ctx[index ^ 1u] = mux_dma_state.cmd_ctx[index];
+  return &mux_dma_state.cmd_ctx[index ^ 1u];
+}
+
+static void mux_dma_cmd_ctx_publish(void) {
+  const uint32_t index =
+      __atomic_load_n((uint32_t *)&mux_dma_state.cmd_ctx_index,
+                      __ATOMIC_ACQUIRE) &
+      1u;
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n((uint32_t *)&mux_dma_state.cmd_ctx_index, index ^ 1u,
+                   __ATOMIC_RELEASE);
+}
+
+void mux_dma_note_command_begin(uint32_t command_id, uint32_t op,
+                                uint32_t page, bool page_valid,
+                                uint32_t start_cycle) {
+  mux_dma_command_context_t *ctx = mux_dma_cmd_ctx_begin_update();
+  ctx->id = command_id;
+  ctx->op = op;
+  ctx->page = page;
+  ctx->page_valid = page_valid;
+  ctx->start_cycle = start_cycle;
+  ctx->end_valid = false;
+  ctx->in_progress = true;
+  ctx->seen = true;
+  mux_dma_cmd_ctx_publish();
+}
+
+void mux_dma_note_command_end(uint32_t end_cycle) {
+  mux_dma_command_context_t *ctx = mux_dma_cmd_ctx_begin_update();
+  ctx->end_cycle = end_cycle;
+  ctx->end_valid = true;
+  ctx->in_progress = false;
+  mux_dma_cmd_ctx_publish();
+}
+
+mux_dma_fault_capture_t *mux_dma_fault_capture_begin(void) {
   uint32_t expected = MUX_DMA_FAULT_STATE_EMPTY;
   if (!__atomic_compare_exchange_n(
           (uint32_t *)&mux_dma_state.fault_record_state, &expected,
@@ -436,147 +585,446 @@ uint32_t *mux_dma_fault_reserve(void) {
     mux_dma_fault_note_secondary();
     return NULL;
   }
-  memset(mux_dma_state.fault_record_fields, 0,
-         sizeof(mux_dma_state.fault_record_fields));
-  return mux_dma_state.fault_record_fields;
-}
-
-void mux_dma_fault_set(uint32_t *fields, uint32_t index, uint32_t value) {
-  if (fields == NULL || index >= MUX_DMA_FAULT_RECORD_FIELDS) {
-    return;
-  }
-  fields[index] = value;
-  fields[MUX_DMA_FF_VALID_MASK_0 + index / 32u] |= 1u << (index % 32u);
-}
-
-static void mux_dma_fault_set_if_unset(uint32_t *fields, uint32_t index,
-                                       uint32_t value) {
-  if (!mux_dma_fault_field_valid(fields, index)) {
-    mux_dma_fault_set(fields, index, value);
-  }
-}
-
-static void mux_dma_fault_set_if_unset_nonzero(uint32_t *fields,
-                                               uint32_t index,
-                                               uint32_t value) {
-  if (value != 0u) {
-    mux_dma_fault_set_if_unset(fields, index, value);
-  }
-}
-
-void mux_dma_fault_publish(uint32_t *fields) {
-  if (fields == NULL) {
-    return;
-  }
+  mux_dma_fault_capture_t *capture = &mux_dma_state.fault_capture;
+  memset(capture, 0, sizeof(*capture));
+  // Snapshot counters/audit/command context now: deferred packing
+  // must not pick up values from after the fault (RESET, fallback or
+  // a later command must not rewrite the first fault's context).
   mux_dma_state_t *state = &mux_dma_state;
-  const mux_dma_audit_t *audit = &state->audit;
-  mux_dma_fault_set(fields, MUX_DMA_FF_VERSION,
-                    MUX_DMA_FAULT_RECORD_VERSION);
-  mux_dma_fault_set(fields, MUX_DMA_FF_BYTE_LENGTH,
-                    MUX_DMA_FAULT_RECORD_BYTES);
-  // Only the first fault is kept, so the record id is fixed at 1.
-  mux_dma_fault_set(fields, MUX_DMA_FF_RECORD_ID, 1u);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_RESET_ID_AT_FAULT,
-                             state->reset_id);
-  mux_dma_fault_set(fields, MUX_DMA_FF_SECONDARY_COUNT_AT_CAPTURE,
-                    state->secondary_fault_count);
-  mux_dma_fault_set(fields, MUX_DMA_FF_MODE, MUX_DMA_MODE);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_HCLK_HZ,
-                                     audit->hclk_hz);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_TMR2_HZ,
-                                     audit->tmr2_hz);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_ADC_HZ,
-                                     audit->adc_hz);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_PCLK2_HZ,
-                                     audit->pclk2_hz);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_ADC_DIV_FIELD,
-                             audit->adc_div_field);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_REQUESTED_DELAY_US,
-                                     audit->requested_delay_us);
-  mux_dma_fault_set_if_unset_nonzero(fields, MUX_DMA_FF_TMR_PERIOD_N,
-                                     audit->tmr_period_n);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_TMR_COMPARE_K,
-                             audit->tmr_compare_k);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_HALF_COUNT,
-                             state->half_count);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_FULL_COUNT,
-                             state->full_count);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_IRQ_ENTRIES,
-                             state->irq_entries);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_PUBLISHED_GENERATIONS,
-                             state->published_generations);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_REJECTED_FRAMES,
-                             state->rejected_frames);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_MAX_ISR_CYCLES_AT_FAULT,
-                             state->max_isr_cycles);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_ERROR_COUNT_AT_FAULT,
-                             state->error_count);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_FALLBACK_COUNT_AT_FAULT,
-                             state->fallback_count);
-  mux_dma_fault_set_if_unset(
-      fields, MUX_DMA_FF_GPIO_DMA_ERROR_COUNT_AT_FAULT,
-      state->gpio_dma_error_count);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_RECOVERY_COUNT_AT_FAULT,
-                             state->recovery_count);
-  if (state->cmd_seen) {
-    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_ID,
-                               state->cmd_last_id);
-    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_OP,
-                               state->cmd_last_op);
-    if (state->cmd_page_valid) {
-      mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_PAGE,
-                                 state->cmd_last_page);
-    }
-    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_START_CYCLE,
-                               state->cmd_last_start_cycle);
-    if (state->cmd_end_valid && !state->cmd_in_progress) {
-      mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_END_CYCLE,
-                                 state->cmd_last_end_cycle);
-    }
-    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_IN_PROGRESS,
-                               state->cmd_in_progress ? 1u : 0u);
-  }
-  if (state->cmd_commit_count != 0u) {
-    mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_CMD_LAST_COMMIT_ID,
-                               state->cmd_last_commit_id);
-  }
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_COMMIT_COUNT_AT_FAULT,
-                             state->cmd_commit_count);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_SEQ_LEN, audit->seq_len);
-  mux_dma_fault_set_if_unset(fields, MUX_DMA_FF_SAMPLE_TIME_CODE,
-                             audit->sample_time_code);
-  mux_dma_fault_set(fields, MUX_DMA_FF_RESERVED1, 0u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_RESERVED0, 0u);
-  // The masks describe themselves as observed.
-  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_0,
-                    fields[MUX_DMA_FF_VALID_MASK_0]);
-  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_1,
-                    fields[MUX_DMA_FF_VALID_MASK_1]);
-  mux_dma_fault_set(fields, MUX_DMA_FF_VALID_MASK_2,
-                    fields[MUX_DMA_FF_VALID_MASK_2]);
+  capture->reset_id_at_fault = state->reset_id;
+  capture->secondary_count_at_capture = state->secondary_fault_count;
+  capture->half_count = state->half_count;
+  capture->full_count = state->full_count;
+  capture->irq_entries = state->irq_entries;
+  capture->published_generations = state->published_generations;
+  capture->rejected_frames = state->rejected_frames;
+  capture->max_isr_cycles = state->max_isr_cycles;
+  capture->error_count = state->error_count;
+  capture->fallback_count = state->fallback_count;
+  capture->gpio_dma_error_count = state->gpio_dma_error_count;
+  capture->recovery_count = state->recovery_count;
+  capture->audit = state->audit;
+  mux_dma_command_context_snapshot(&capture->cmd);
+  return capture;
+}
+
+void mux_dma_fault_capture_defer(void) {
   __atomic_thread_fence(__ATOMIC_RELEASE);
-  __atomic_store_n((uint32_t *)&state->fault_record_state,
+  __atomic_store_n((bool *)&mux_dma_state.fault_capture_pack_pending, true,
+                   __ATOMIC_RELEASE);
+}
+
+bool mux_dma_fault_capture_pack_pending(void) {
+  return __atomic_load_n((bool *)&mux_dma_state.fault_capture_pack_pending,
+                         __ATOMIC_ACQUIRE);
+}
+
+static void mux_dma_fault_field_set(uint32_t *fields, uint32_t mask_base,
+                                    uint32_t index, uint32_t value) {
+  fields[index] = value;
+  fields[mask_base + index / 32u] |= 1u << (index % 32u);
+}
+
+static bool mux_dma_fault_field_valid(const uint32_t *fields,
+                                      uint32_t mask_base, uint32_t index) {
+  return (fields[mask_base + index / 32u] & (1u << (index % 32u))) != 0u;
+}
+
+static void mux_dma_fault_field_set_if_unset(uint32_t *fields,
+                                             uint32_t mask_base,
+                                             uint32_t index, uint32_t value) {
+  if (!mux_dma_fault_field_valid(fields, mask_base, index)) {
+    mux_dma_fault_field_set(fields, mask_base, index, value);
+  }
+}
+
+static void mux_dma_fault_field_set_if_unset_nonzero(uint32_t *fields,
+                                                     uint32_t mask_base,
+                                                     uint32_t index,
+                                                     uint32_t value) {
+  if (value != 0u) {
+    mux_dma_fault_field_set_if_unset(fields, mask_base, index, value);
+  }
+}
+
+#define MUX_DMA_FF_SET(index, value)                                           \
+  mux_dma_fault_field_set(fields, MUX_DMA_FF_VALID_MASK_0, (index), (value))
+#define MUX_DMA_FE_SET(index, value)                                           \
+  mux_dma_fault_field_set(ext, MUX_DMA_FE_VALID_MASK_0, (index), (value))
+
+// Pack both tables from the raw capture and publish VALID last.
+// Runs outside the ISR only; a no-op unless a capture is WRITING.
+void mux_dma_fault_capture_pack(void) {
+  if (mux_dma_fault_record_state() != MUX_DMA_FAULT_STATE_WRITING) {
+    return;
+  }
+  __atomic_store_n((bool *)&mux_dma_state.fault_capture_pack_pending, false,
+                   __ATOMIC_RELEASE);
+  const mux_dma_fault_capture_t *capture = &mux_dma_state.fault_capture;
+  uint32_t *fields = mux_dma_state.fault_record_fields;
+  uint32_t *ext = mux_dma_state.fault_ext_fields;
+  memset(fields, 0, sizeof(mux_dma_state.fault_record_fields));
+  memset(ext, 0, sizeof(mux_dma_state.fault_ext_fields));
+  const uint32_t valid = capture->valid_flags;
+
+  // --- v1 common context (semantics unchanged from C1.1) ---
+  MUX_DMA_FF_SET(MUX_DMA_FF_SOURCE, capture->source);
+  MUX_DMA_FF_SET(MUX_DMA_FF_STAGE, capture->stage);
+  MUX_DMA_FF_SET(MUX_DMA_FF_FAULT_REASON, capture->fault_reason);
+  MUX_DMA_FF_SET(MUX_DMA_FF_DETAIL_REASON, capture->detail_reason);
+  MUX_DMA_FF_SET(MUX_DMA_FF_FAIL_MASK, capture->fail_mask);
+  MUX_DMA_FF_SET(MUX_DMA_FF_UPTIME_MS, capture->uptime_ms);
+  if ((valid & MUX_DMA_CAPTURE_VALID_ENTRY) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_ISR_ENTRY_CYCLE, capture->entry_cycle);
+  }
+  MUX_DMA_FF_SET(MUX_DMA_FF_DETECT_CYCLE, capture->detect_cycle);
+  if ((valid & MUX_DMA_CAPTURE_VALID_PREV_GOOD) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_ENTRY_CYCLE,
+                   capture->prev_good_entry_cycle);
+    if ((valid & MUX_DMA_CAPTURE_VALID_ENTRY) != 0u) {
+      // Unsigned subtraction: correct across one 32-bit cycle wrap.
+      MUX_DMA_FF_SET(MUX_DMA_FF_ENTRY_DELTA_CYCLES,
+                     capture->entry_cycle -
+                         capture->prev_good_entry_cycle);
+    }
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_ISR_CYCLES,
+                   capture->prev_good_isr_cycles);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_FLAGS, capture->prev_good_flags);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_ADC_REMAINING,
+                   capture->prev_good_adc_remaining);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_GPIO_REMAINING,
+                   capture->prev_good_gpio_remaining);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_ODT, capture->prev_good_odt);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_TIMER_COUNT,
+                   capture->prev_good_timer_count);
+    MUX_DMA_FF_SET(MUX_DMA_FF_PREV_GOOD_PUBLISHED,
+                   capture->prev_good_published);
+  }
+  MUX_DMA_FF_SET(MUX_DMA_FF_ADC_START_PATH_AT_FAULT,
+                 capture->adc_start_path);
+  MUX_DMA_FF_SET(MUX_DMA_FF_START_SERIAL, capture->start_serial);
+  MUX_DMA_FF_SET(MUX_DMA_FF_DELAY_RECONFIG_COUNT,
+                 capture->delay_reconfig_count);
+  MUX_DMA_FF_SET(MUX_DMA_FF_INITIAL_HT_HELD_COUNT,
+                 capture->initial_ht_held_count);
+  MUX_DMA_FF_SET(MUX_DMA_FF_DELAY_RECONFIG_PENDING,
+                 capture->delay_reconfig_pending);
+  MUX_DMA_FF_SET(MUX_DMA_FF_FAULT_PENDING_AT_DETECT,
+                 capture->fault_pending_at_detect);
+  MUX_DMA_FF_SET(MUX_DMA_FF_ADC_INITIALIZED_AT_FAULT,
+                 capture->adc_initialized);
+  MUX_DMA_FF_SET(MUX_DMA_FF_MUX_ACTIVE_AT_FAULT, capture->mux_active);
+  if ((valid & MUX_DMA_CAPTURE_VALID_FIRST_HT_PENDING) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_FIRST_HT_PENDING, capture->first_ht_pending);
+  }
+  MUX_DMA_FF_SET(MUX_DMA_FF_FULL_SCAN_GENERATION,
+                 capture->full_scan_generation);
+  MUX_DMA_FF_SET(MUX_DMA_FF_REQUESTED_DELAY_US,
+                 capture->requested_delay_us);
+  MUX_DMA_FF_SET(MUX_DMA_FF_CCTRL_AT_FAULT, capture->cctrl);
+
+  // --- v1 observation groups ---
+  if ((valid & MUX_DMA_CAPTURE_VALID_EXPECT) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_EXPECT_HALF, capture->expect_half);
+    MUX_DMA_FF_SET(MUX_DMA_FF_EXPECTED_BOUNDARY,
+                   capture->expected_boundary);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_DMA1_FLAGS) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_DMA1_FLAGS, capture->dma1_flags);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_ADC_REMAINING) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_ADC_DMA_REMAINING, capture->adc_remaining);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_DMA2_FLAGS) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_DMA2_FLAGS, capture->dma2_flags);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_ATTEMPTS) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_GPIO_ATTEMPT_COUNT, capture->attempt_count);
+    const uint32_t attempts =
+        capture->attempt_count < 3u ? capture->attempt_count : 3u;
+    for (uint32_t i = 0u; i < attempts; i++) {
+      const uint32_t base = MUX_DMA_FF_ATTEMPT0_BEFORE + i * 4u;
+      MUX_DMA_FF_SET(base + 0u, capture->attempts[i].before);
+      MUX_DMA_FF_SET(base + 1u, capture->attempts[i].after);
+      MUX_DMA_FF_SET(base + 2u, capture->attempts[i].odt);
+      MUX_DMA_FF_SET(base + 3u, capture->attempts[i].cnt);
+    }
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_GPIO_RAW) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_GPIO_REMAINING_RAW,
+                   capture->gpio_remaining_raw);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_ODT_FINAL) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_ODT_FINAL, capture->odt_final);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_CNT_FINAL) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_TIMER_COUNT_FINAL,
+                   capture->timer_count_final);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_GPIO_NORMALIZED) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_GPIO_REMAINING_NORMALIZED,
+                   capture->gpio_remaining_normalized);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_PERIOD) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_TMR_PERIOD_N, capture->period_n);
+    MUX_DMA_FF_SET(MUX_DMA_FF_TMR_COMPARE_K, capture->compare_k);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_POST_COPY_FLAGS) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_POST_COPY_FLAGS, capture->post_copy_flags);
+  }
+  if ((valid & (MUX_DMA_CAPTURE_VALID_AT_DETECT |
+                MUX_DMA_CAPTURE_VALID_ADC_AT_DETECT)) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
+                   capture->adc_remaining_at_detect);
+  }
+  if ((valid & (MUX_DMA_CAPTURE_VALID_AT_DETECT |
+                MUX_DMA_CAPTURE_VALID_ODT_CNT_AT_DETECT)) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_ODT_AT_DETECT, capture->odt_at_detect);
+    MUX_DMA_FF_SET(MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
+                   capture->tmr_counter_at_detect);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
+                   capture->dma2_remaining_at_detect);
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_TIMEOUT) != 0u) {
+    MUX_DMA_FF_SET(MUX_DMA_FF_STALL_THRESHOLD_MS,
+                   capture->stall_threshold_ms);
+    MUX_DMA_FF_SET(MUX_DMA_FF_GENERATION_AGE_MS,
+                   capture->generation_age_ms);
+  }
+
+  // --- v1 identity / snapshot stamps (C1.1 publish semantics) ---
+  const mux_dma_audit_t *audit = &capture->audit;
+  MUX_DMA_FF_SET(MUX_DMA_FF_VERSION, MUX_DMA_FAULT_RECORD_VERSION);
+  MUX_DMA_FF_SET(MUX_DMA_FF_BYTE_LENGTH, MUX_DMA_FAULT_RECORD_BYTES);
+  // Only the first fault is kept, so the record id is fixed at 1.
+  MUX_DMA_FF_SET(MUX_DMA_FF_RECORD_ID, 1u);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_RESET_ID_AT_FAULT,
+                                   capture->reset_id_at_fault);
+  MUX_DMA_FF_SET(MUX_DMA_FF_SECONDARY_COUNT_AT_CAPTURE,
+                 capture->secondary_count_at_capture);
+  MUX_DMA_FF_SET(MUX_DMA_FF_MODE, MUX_DMA_MODE);
+  mux_dma_fault_field_set_if_unset_nonzero(fields, MUX_DMA_FF_VALID_MASK_0,
+                                           MUX_DMA_FF_HCLK_HZ,
+                                           audit->hclk_hz);
+  mux_dma_fault_field_set_if_unset_nonzero(fields, MUX_DMA_FF_VALID_MASK_0,
+                                           MUX_DMA_FF_TMR2_HZ,
+                                           audit->tmr2_hz);
+  mux_dma_fault_field_set_if_unset_nonzero(fields, MUX_DMA_FF_VALID_MASK_0,
+                                           MUX_DMA_FF_ADC_HZ, audit->adc_hz);
+  mux_dma_fault_field_set_if_unset_nonzero(fields, MUX_DMA_FF_VALID_MASK_0,
+                                           MUX_DMA_FF_PCLK2_HZ,
+                                           audit->pclk2_hz);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_ADC_DIV_FIELD,
+                                   audit->adc_div_field);
+  mux_dma_fault_field_set_if_unset_nonzero(
+      fields, MUX_DMA_FF_VALID_MASK_0, MUX_DMA_FF_REQUESTED_DELAY_US,
+      audit->requested_delay_us);
+  mux_dma_fault_field_set_if_unset_nonzero(fields, MUX_DMA_FF_VALID_MASK_0,
+                                           MUX_DMA_FF_TMR_PERIOD_N,
+                                           audit->tmr_period_n);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_TMR_COMPARE_K,
+                                   audit->tmr_compare_k);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_HALF_COUNT,
+                                   capture->half_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_FULL_COUNT,
+                                   capture->full_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_IRQ_ENTRIES,
+                                   capture->irq_entries);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_PUBLISHED_GENERATIONS,
+                                   capture->published_generations);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_REJECTED_FRAMES,
+                                   capture->rejected_frames);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_MAX_ISR_CYCLES_AT_FAULT,
+                                   capture->max_isr_cycles);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_ERROR_COUNT_AT_FAULT,
+                                   capture->error_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_FALLBACK_COUNT_AT_FAULT,
+                                   capture->fallback_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_GPIO_DMA_ERROR_COUNT_AT_FAULT,
+                                   capture->gpio_dma_error_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_RECOVERY_COUNT_AT_FAULT,
+                                   capture->recovery_count);
+  if (capture->cmd.seen) {
+    mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                     MUX_DMA_FF_CMD_LAST_ID,
+                                     capture->cmd.id);
+    mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                     MUX_DMA_FF_CMD_LAST_OP,
+                                     capture->cmd.op);
+    if (capture->cmd.page_valid) {
+      mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                       MUX_DMA_FF_CMD_LAST_PAGE,
+                                       capture->cmd.page);
+    }
+    mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                     MUX_DMA_FF_CMD_LAST_START_CYCLE,
+                                     capture->cmd.start_cycle);
+    if (capture->cmd.end_valid && !capture->cmd.in_progress) {
+      mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                       MUX_DMA_FF_CMD_LAST_END_CYCLE,
+                                       capture->cmd.end_cycle);
+    }
+    mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                     MUX_DMA_FF_CMD_IN_PROGRESS,
+                                     capture->cmd.in_progress ? 1u : 0u);
+  }
+  if (capture->cmd.commit_count != 0u) {
+    mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                     MUX_DMA_FF_CMD_LAST_COMMIT_ID,
+                                     capture->cmd.commit_id);
+  }
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_COMMIT_COUNT_AT_FAULT,
+                                   capture->cmd.commit_count);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_SEQ_LEN, audit->seq_len);
+  mux_dma_fault_field_set_if_unset(fields, MUX_DMA_FF_VALID_MASK_0,
+                                   MUX_DMA_FF_SAMPLE_TIME_CODE,
+                                   audit->sample_time_code);
+  MUX_DMA_FF_SET(MUX_DMA_FF_RESERVED1, 0u);
+  MUX_DMA_FF_SET(MUX_DMA_FF_RESERVED0, 0u);
+  // The masks describe themselves as observed.
+  MUX_DMA_FF_SET(MUX_DMA_FF_VALID_MASK_0, fields[MUX_DMA_FF_VALID_MASK_0]);
+  MUX_DMA_FF_SET(MUX_DMA_FF_VALID_MASK_1, fields[MUX_DMA_FF_VALID_MASK_1]);
+  MUX_DMA_FF_SET(MUX_DMA_FF_VALID_MASK_2, fields[MUX_DMA_FF_VALID_MASK_2]);
+
+  // --- extension table (same reservation, determined before VALID) ---
+  MUX_DMA_FE_SET(MUX_DMA_FE_VERSION, MUX_DMA_FAULT_EXT_VERSION);
+  MUX_DMA_FE_SET(MUX_DMA_FE_BYTE_LENGTH, MUX_DMA_FAULT_EXT_BYTES);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECORD_ID, 1u);
+  if ((valid & MUX_DMA_CAPTURE_VALID_ENTRY) != 0u) {
+    MUX_DMA_FE_SET(MUX_DMA_FE_MATCH_ISR_ENTRY_CYCLE, capture->entry_cycle);
+  }
+  MUX_DMA_FE_SET(MUX_DMA_FE_MATCH_DETECT_CYCLE, capture->detect_cycle);
+  MUX_DMA_FE_SET(MUX_DMA_FE_MATCH_START_SERIAL, capture->start_serial);
+  MUX_DMA_FE_SET(MUX_DMA_FE_MATCH_UPTIME_MS, capture->uptime_ms);
+  if ((valid & MUX_DMA_CAPTURE_VALID_EXT_ATTEMPTS) != 0u) {
+    MUX_DMA_FE_SET(MUX_DMA_FE_ENTRY_TO_FIRST_GPIO_CYCLES,
+                   capture->entry_to_first_gpio_cycles);
+    const uint32_t attempts =
+        capture->attempt_count < 3u ? capture->attempt_count : 3u;
+    for (uint32_t i = 0u; i < attempts; i++) {
+      const mux_dma_ext_attempt_t *attempt = &capture->ext_attempts[i];
+      const uint32_t base = MUX_DMA_FE_ATTEMPT0_T0_DELTA + i * 11u;
+      MUX_DMA_FE_SET(base + 0u, attempt->t0_delta);
+      MUX_DMA_FE_SET(base + 1u, attempt->t1_delta);
+      MUX_DMA_FE_SET(base + 2u, attempt->adc_before);
+      MUX_DMA_FE_SET(base + 3u, attempt->adc_after);
+      MUX_DMA_FE_SET(base + 4u, attempt->cnt_before);
+      MUX_DMA_FE_SET(base + 5u, attempt->cnt_after);
+      MUX_DMA_FE_SET(base + 6u, attempt->gpio_before);
+      MUX_DMA_FE_SET(base + 7u, attempt->gpio_after);
+      MUX_DMA_FE_SET(base + 8u, attempt->odt);
+      MUX_DMA_FE_SET(base + 9u, attempt->flags_before);
+      MUX_DMA_FE_SET(base + 10u, attempt->flags_after);
+    }
+  }
+  if ((valid & MUX_DMA_CAPTURE_VALID_NEW_VERDICT) != 0u) {
+    const mux_dma_ext_verdict_t *nv = &capture->new_verdict;
+    const uint32_t attempts =
+        capture->attempt_count < 3u ? capture->attempt_count : 3u;
+    for (uint32_t i = 0u; i < attempts; i++) {
+      MUX_DMA_FE_SET(MUX_DMA_FE_RETRY_REASON0 + i, nv->retry_reasons[i]);
+    }
+    MUX_DMA_FE_SET(MUX_DMA_FE_TIME_LIMIT_EXCEEDED_COUNT,
+                   nv->time_limit_exceeded_count);
+    if (nv->span_valid) {
+      MUX_DMA_FE_SET(MUX_DMA_FE_OBSERVATION_SPAN_CYCLES, nv->span_cycles);
+    }
+    MUX_DMA_FE_SET(MUX_DMA_FE_TIMER_WRAP_SUSPECTED,
+                   nv->timer_wrap_suspected ? 1u : 0u);
+    MUX_DMA_FE_SET(MUX_DMA_FE_ADC_CHANGED_DURING_ATTEMPTS,
+                   nv->adc_changed ? 1u : 0u);
+    MUX_DMA_FE_SET(MUX_DMA_FE_NEW_FAULT_REASON, nv->verdict.fault_reason);
+    MUX_DMA_FE_SET(MUX_DMA_FE_NEW_DETAIL_REASON, nv->verdict.detail_reason);
+    MUX_DMA_FE_SET(MUX_DMA_FE_NEW_FAIL_MASK, nv->verdict.fail_mask);
+    MUX_DMA_FE_SET(MUX_DMA_FE_NEW_GPIO_NORMALIZED,
+                   nv->verdict.gpio_normalized);
+  }
+  MUX_DMA_FE_SET(MUX_DMA_FE_OLD_FAULT_REASON, capture->fault_reason);
+  MUX_DMA_FE_SET(MUX_DMA_FE_OLD_DETAIL_REASON, capture->detail_reason);
+  MUX_DMA_FE_SET(MUX_DMA_FE_OLD_FAIL_MASK, capture->fail_mask);
+  if ((valid & MUX_DMA_CAPTURE_VALID_PREV_GOOD) != 0u) {
+    MUX_DMA_FE_SET(MUX_DMA_FE_PREV_GOOD_T0_CYCLE,
+                   capture->prev_good_t0_cycle);
+    MUX_DMA_FE_SET(MUX_DMA_FE_PREV_GOOD_ADC_AFTER,
+                   capture->prev_good_adc_after);
+    MUX_DMA_FE_SET(MUX_DMA_FE_PREV_GOOD_GPIO_AFTER,
+                   capture->prev_good_gpio_after);
+    MUX_DMA_FE_SET(MUX_DMA_FE_PREV_GOOD_CNT_AFTER,
+                   capture->prev_good_cnt_after);
+    MUX_DMA_FE_SET(MUX_DMA_FE_PREV_GOOD_START_SERIAL,
+                   capture->prev_good_start_serial);
+  }
+  // adc_overrun is deliberately never set: no such flag exists in
+  // the AT32 ADC status register, so it reads as null (unobserved).
+  if ((valid & MUX_DMA_CAPTURE_VALID_HW_JUDGEMENT) != 0u) {
+    MUX_DMA_FE_SET(MUX_DMA_FE_ADC_STS_AT_JUDGEMENT,
+                   capture->adc_sts_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_DMA1_STS_ENTRY, capture->dma1_sts_entry);
+    MUX_DMA_FE_SET(MUX_DMA_FE_DMA1_STS_AT_JUDGEMENT,
+                   capture->dma1_sts_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_DMA2_STS_ENTRY, capture->dma2_sts_entry);
+    MUX_DMA_FE_SET(MUX_DMA_FE_DMA2_STS_AT_JUDGEMENT,
+                   capture->dma2_sts_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_TMR_IDEN_AT_JUDGEMENT,
+                   capture->tmr_iden_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_TMR_ISTS_AT_JUDGEMENT,
+                   capture->tmr_ists_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_TMR_CTRL1_AT_JUDGEMENT,
+                   capture->tmr_ctrl1_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_ADC_CTRL2_AT_JUDGEMENT,
+                   capture->adc_ctrl2_at_judgement);
+    MUX_DMA_FE_SET(MUX_DMA_FE_TMR_DMA_REQUEST_ENABLED,
+                   capture->tmr_dma_request_enabled);
+    MUX_DMA_FE_SET(MUX_DMA_FE_ADC_TRIGGER_ENABLED,
+                   capture->adc_trigger_enabled);
+  }
+  MUX_DMA_FE_SET(MUX_DMA_FE_INITIAL_HT_STATE, capture->initial_ht_state);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_SOURCE, capture->reconfig_source);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_REQUESTED_DELAY_US,
+                 capture->reconfig_requested_delay_us);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_OLD_PERIOD_N,
+                 capture->reconfig_old_period_n);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_OLD_COMPARE_K,
+                 capture->reconfig_old_compare_k);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_NEW_PERIOD_N,
+                 capture->reconfig_new_period_n);
+  MUX_DMA_FE_SET(MUX_DMA_FE_RECONFIG_NEW_COMPARE_K,
+                 capture->reconfig_new_compare_k);
+  if ((valid & MUX_DMA_CAPTURE_VALID_PUBLISHED_SINCE_RESTART) != 0u) {
+    MUX_DMA_FE_SET(MUX_DMA_FE_PUBLISHED_SINCE_RESTART,
+                   capture->published_since_restart);
+  }
+  MUX_DMA_FE_SET(MUX_DMA_FE_DELAY_RECONFIG_IN_PROGRESS,
+                 capture->delay_reconfig_in_progress);
+  MUX_DMA_FE_SET(MUX_DMA_FE_VALID_MASK_0, ext[MUX_DMA_FE_VALID_MASK_0]);
+  MUX_DMA_FE_SET(MUX_DMA_FE_VALID_MASK_1, ext[MUX_DMA_FE_VALID_MASK_1]);
+  MUX_DMA_FE_SET(MUX_DMA_FE_VALID_MASK_2, ext[MUX_DMA_FE_VALID_MASK_2]);
+
+  // Both tables are complete; publish VALID last, exactly once.
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n((uint32_t *)&mux_dma_state.fault_record_state,
                    MUX_DMA_FAULT_STATE_VALID, __ATOMIC_RELEASE);
 }
 
-void mux_dma_note_command_begin(uint32_t command_id, uint32_t op,
-                                uint32_t page, bool page_valid,
-                                uint32_t start_cycle) {
-  mux_dma_state.cmd_last_id = command_id;
-  mux_dma_state.cmd_last_op = op;
-  mux_dma_state.cmd_last_page = page;
-  mux_dma_state.cmd_page_valid = page_valid;
-  mux_dma_state.cmd_last_start_cycle = start_cycle;
-  mux_dma_state.cmd_end_valid = false;
-  mux_dma_state.cmd_in_progress = true;
-  mux_dma_state.cmd_seen = true;
-}
-
-void mux_dma_note_command_end(uint32_t end_cycle) {
-  mux_dma_state.cmd_last_end_cycle = end_cycle;
-  mux_dma_state.cmd_end_valid = true;
-  mux_dma_state.cmd_in_progress = false;
-}
+#undef MUX_DMA_FF_SET
+#undef MUX_DMA_FE_SET
 
 // ---------------------------------------------------------------------------
 // Command 172 serialization
@@ -684,8 +1132,12 @@ bool mux_dma_command_commit(const mux_dma_snapshot_source_t *source,
   mux_dma_state_t *state = &mux_dma_state;
   const mux_dma_audit_t *audit = &state->audit;
   state->snapshot_id++;
-  state->cmd_last_commit_id = state->snapshot_id;
-  state->cmd_commit_count++;
+  {
+    mux_dma_command_context_t *ctx = mux_dma_cmd_ctx_begin_update();
+    ctx->commit_id = state->snapshot_id;
+    ctx->commit_count++;
+    mux_dma_cmd_ctx_publish();
+  }
   state->read_failed = false;
 
   uint32_t fields[MUX_DMA_SNAPSHOT_FIELDS];
@@ -838,6 +1290,81 @@ bool mux_dma_command_fault_page(uint16_t page_index,
     const uint32_t byte_index = offset + i;
     const uint32_t field =
         mux_dma_state.fault_record_fields[byte_index / 4u];
+    data[i] = (uint8_t)(field >> ((byte_index % 4u) * 8u));
+  }
+  return true;
+}
+
+
+bool mux_dma_command_fault_ext_info(uint8_t *payload) {
+  if (payload == NULL) {
+    return false;
+  }
+  const uint32_t record_state = mux_dma_fault_record_state();
+  const uint32_t record_id =
+      record_state == MUX_DMA_FAULT_STATE_EMPTY ? 0u : 1u;
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_FAULT_EXT_INFO;
+  mux_dma_put_u16(payload + 2, 0u);
+  mux_dma_put_u16(payload + 4,
+                  record_state == MUX_DMA_FAULT_STATE_VALID
+                      ? (uint16_t)MUX_DMA_FAULT_EXT_PAGES
+                      : (uint16_t)0u);
+  mux_dma_put_u16(payload + 6, (uint16_t)MUX_DMA_FAULT_EXT_INFO_BYTES);
+  mux_dma_put_u32(payload + 8, record_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  mux_dma_put_u32(data + 0, record_state);
+  mux_dma_put_u32(data + 4, MUX_DMA_FAULT_EXT_VERSION);
+  mux_dma_put_u32(data + 8, MUX_DMA_FAULT_EXT_BYTES);
+  mux_dma_put_u32(data + 12, record_id);
+  mux_dma_put_u32(data + 16, MUX_DMA_FAULT_EXT_PAGES);
+  mux_dma_put_u32(data + 20, mux_dma_state.secondary_fault_count);
+  mux_dma_put_u32(data + 24, mux_dma_state.reset_id);
+  // Match fields, valid only once the record pair is VALID.
+  const bool valid_record = record_state == MUX_DMA_FAULT_STATE_VALID;
+  mux_dma_put_u32(data + 28,
+                  valid_record ? mux_dma_state.fault_ext_fields
+                                     [MUX_DMA_FE_MATCH_DETECT_CYCLE]
+                               : 0u);
+  mux_dma_put_u32(data + 32,
+                  valid_record ? mux_dma_state.fault_ext_fields
+                                     [MUX_DMA_FE_MATCH_START_SERIAL]
+                               : 0u);
+  mux_dma_put_u32(data + 36,
+                  valid_record ? mux_dma_state.fault_ext_fields
+                                     [MUX_DMA_FE_MATCH_ISR_ENTRY_CYCLE]
+                               : 0u);
+  return true;
+}
+
+bool mux_dma_command_fault_ext_page(uint16_t page_index,
+                                    uint32_t expected_record_id,
+                                    uint8_t *payload) {
+  if (payload == NULL ||
+      mux_dma_fault_record_state() != MUX_DMA_FAULT_STATE_VALID ||
+      expected_record_id != 1u || page_index >= MUX_DMA_FAULT_EXT_PAGES) {
+    return false;
+  }
+  const uint32_t offset = (uint32_t)page_index * MUX_DMA_PAGE_DATA_BYTES;
+  uint32_t data_bytes = MUX_DMA_FAULT_EXT_BYTES - offset;
+  if (data_bytes > MUX_DMA_PAGE_DATA_BYTES) {
+    data_bytes = MUX_DMA_PAGE_DATA_BYTES;
+  }
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_FAULT_EXT_PAGE;
+  mux_dma_put_u16(payload + 2, page_index);
+  mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_FAULT_EXT_PAGES);
+  mux_dma_put_u16(payload + 6, (uint16_t)data_bytes);
+  mux_dma_put_u32(payload + 8, 1u);
+  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  for (uint32_t i = 0u; i < data_bytes; i++) {
+    const uint32_t byte_index = offset + i;
+    const uint32_t field =
+        mux_dma_state.fault_ext_fields[byte_index / 4u];
     data[i] = (uint8_t)(field >> ((byte_index % 4u) * 8u));
   }
   return true;

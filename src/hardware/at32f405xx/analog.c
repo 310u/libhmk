@@ -350,6 +350,25 @@ static uint32_t analog_prev_good_gpio_remaining = 0u;
 static uint32_t analog_prev_good_odt = 0u;
 static uint32_t analog_prev_good_timer_count = 0u;
 static uint32_t analog_prev_good_published = 0u;
+// C1.2 unit A extension context for the previous good frame.
+static uint32_t analog_prev_good_t0_cycle = 0u;
+static uint32_t analog_prev_good_adc_after = 0u;
+static uint32_t analog_prev_good_gpio_after = 0u;
+static uint32_t analog_prev_good_cnt_after = 0u;
+static uint32_t analog_prev_good_start_serial = 0u;
+static bool analog_mux_initial_ht_held = false;
+// Reconfiguration context: what started the current run, with the
+// requested delay and the N/K in effect before it.
+static uint32_t analog_mux_next_start_source =
+    MUX_DMA_RECONFIG_SOURCE_INITIAL;
+static uint32_t analog_mux_next_start_requested_us = 0u;
+static uint32_t analog_mux_last_start_source =
+    MUX_DMA_RECONFIG_SOURCE_UNKNOWN;
+static uint32_t analog_mux_last_reconfig_requested_us = 0u;
+static uint32_t analog_mux_reconfig_old_n = 0u;
+static uint32_t analog_mux_reconfig_old_k = 0u;
+static uint32_t analog_mux_published_at_start = 0u;
+static bool analog_mux_published_at_start_valid = false;
 #endif
 static analog_scan_diagnostics_t analog_scan_diagnostics;
 static volatile uint16_t analog_mux_sample_delay_us = ADC_SAMPLE_DELAY_DEFAULT;
@@ -360,6 +379,11 @@ static uint32_t analog_timer_isr_thin_counter;
 
 #if ADC_NUM_MUX_INPUTS > 0
 static volatile bool analog_mux_delay_reconfigure_pending = false;
+#if HMK_MUX_DMA_ENABLED
+// True only while a delay reconfiguration is being processed (the
+// pending flag drops at processing start); cleared on every exit.
+static volatile bool analog_mux_delay_reconfig_in_progress = false;
+#endif
 static uint32_t analog_mux_last_full_scan_cycle = 0u;
 static bool analog_mux_last_full_scan_cycle_valid = false;
 static uint32_t analog_mux_last_diag_refresh_count = UINT32_MAX;
@@ -409,7 +433,9 @@ static void analog_apply_pending_mux_delay(void) {
   if (!analog_mux_delay_reconfigure_pending) {
     return;
   }
-
+#if HMK_MUX_DMA_ENABLED
+  analog_mux_delay_reconfig_in_progress = true;
+#endif
 #if HMK_ADC_HW_TRIGGER
   if (analog_hw_active) {
     // TMR2 is stopped here (one-cycle mode, DMA ISR step boundary), so the
@@ -426,11 +452,17 @@ static void analog_apply_pending_mux_delay(void) {
 #endif
     }
     analog_mux_delay_reconfigure_pending = false;
+#if HMK_MUX_DMA_ENABLED
+    analog_mux_delay_reconfig_in_progress = false;
+#endif
     return;
   }
 #endif
   analog_program_mux_delay_timer();
   analog_mux_delay_reconfigure_pending = false;
+#if HMK_MUX_DMA_ENABLED
+  analog_mux_delay_reconfig_in_progress = false;
+#endif
 }
 
 static void analog_record_full_scan_cycle(uint32_t end_cycle) {
@@ -478,7 +510,8 @@ static void analog_update_mux_scan_delay_in_diagnostics(void) {
 #endif
 
 #if HMK_MUX_DMA_ENABLED
-static uint32_t *analog_mux_fault_begin(uint32_t source, uint32_t stage,
+static mux_dma_fault_capture_t *analog_mux_fault_begin(
+    uint32_t source, uint32_t stage,
                                         uint32_t reason, uint32_t detail,
                                         uint32_t fail_mask, bool entry_valid,
                                         uint32_t entry_cycle,
@@ -554,98 +587,114 @@ static bool analog_mux_pins_ok(void) {
 #endif // HMK_MUX_DMA_ENABLED
 
 #if HMK_MUX_DMA_ENABLED
-// Begin the first-fault record with the common context.  Returns NULL
-// when a record already exists; count_secondary distinguishes a new
-// fault episode (counted) from a consequence of the recorded fault
-// such as the fallback that follows it (not counted again).
-static uint32_t *analog_mux_fault_begin(uint32_t source, uint32_t stage,
-                                        uint32_t reason, uint32_t detail,
-                                        uint32_t fail_mask, bool entry_valid,
-                                        uint32_t entry_cycle,
-                                        uint32_t detect_cycle,
-                                        bool count_secondary) {
+// Begin the first-fault capture with the common context.  Returns
+// NULL when a record already exists; count_secondary distinguishes a
+// new fault episode (counted) from a consequence of the recorded
+// fault such as the fallback that follows it (not counted again).
+// The caller fills observation groups into the capture and then
+// either packs immediately (non-ISR) or defers packing to
+// analog_task (ISR); VALID is published last by the packer.
+static mux_dma_fault_capture_t *analog_mux_fault_begin(
+    uint32_t source, uint32_t stage, uint32_t reason, uint32_t detail,
+    uint32_t fail_mask, bool entry_valid, uint32_t entry_cycle,
+    uint32_t detect_cycle, bool count_secondary) {
   if (!count_secondary &&
       mux_dma_fault_record_state() != MUX_DMA_FAULT_STATE_EMPTY) {
     return NULL;
   }
-  uint32_t *fields = mux_dma_fault_reserve();
-  if (fields == NULL) {
+  mux_dma_fault_capture_t *capture = mux_dma_fault_capture_begin();
+  if (capture == NULL) {
     return NULL;
   }
-  mux_dma_fault_set(fields, MUX_DMA_FF_SOURCE, source);
-  mux_dma_fault_set(fields, MUX_DMA_FF_STAGE, stage);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAULT_REASON, reason);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DETAIL_REASON, detail);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAIL_MASK, fail_mask);
-  mux_dma_fault_set(fields, MUX_DMA_FF_UPTIME_MS, timer_read());
+  capture->source = source;
+  capture->stage = stage;
+  capture->fault_reason = reason;
+  capture->detail_reason = detail;
+  capture->fail_mask = fail_mask;
+  capture->uptime_ms = timer_read();
   if (entry_valid) {
-    mux_dma_fault_set(fields, MUX_DMA_FF_ISR_ENTRY_CYCLE, entry_cycle);
+    capture->valid_flags |= MUX_DMA_CAPTURE_VALID_ENTRY;
+    capture->entry_cycle = entry_cycle;
   }
-  mux_dma_fault_set(fields, MUX_DMA_FF_DETECT_CYCLE, detect_cycle);
-  if (analog_prev_good_valid) {
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_ENTRY_CYCLE,
-                      analog_prev_good_entry_cycle);
-    if (entry_valid) {
-      // Unsigned subtraction: correct across one 32-bit cycle wrap.
-      mux_dma_fault_set(fields, MUX_DMA_FF_ENTRY_DELTA_CYCLES,
-                        entry_cycle - analog_prev_good_entry_cycle);
-    }
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_ISR_CYCLES,
-                      analog_prev_good_isr_cycles);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_FLAGS,
-                      analog_prev_good_flags);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_ADC_REMAINING,
-                      analog_prev_good_adc_remaining);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_GPIO_REMAINING,
-                      analog_prev_good_gpio_remaining);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_ODT,
-                      analog_prev_good_odt);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_TIMER_COUNT,
-                      analog_prev_good_timer_count);
-    mux_dma_fault_set(fields, MUX_DMA_FF_PREV_GOOD_PUBLISHED,
-                      analog_prev_good_published);
+  capture->detect_cycle = detect_cycle;
+  if (analog_prev_good_valid &&
+      analog_prev_good_start_serial == analog_mux_start_serial) {
+    capture->valid_flags |= MUX_DMA_CAPTURE_VALID_PREV_GOOD;
+    capture->prev_good_entry_cycle = analog_prev_good_entry_cycle;
+    capture->prev_good_isr_cycles = analog_prev_good_isr_cycles;
+    capture->prev_good_flags = analog_prev_good_flags;
+    capture->prev_good_adc_remaining = analog_prev_good_adc_remaining;
+    capture->prev_good_gpio_remaining = analog_prev_good_gpio_remaining;
+    capture->prev_good_odt = analog_prev_good_odt;
+    capture->prev_good_timer_count = analog_prev_good_timer_count;
+    capture->prev_good_published = analog_prev_good_published;
+    capture->prev_good_t0_cycle = analog_prev_good_t0_cycle;
+    capture->prev_good_adc_after = analog_prev_good_adc_after;
+    capture->prev_good_gpio_after = analog_prev_good_gpio_after;
+    capture->prev_good_cnt_after = analog_prev_good_cnt_after;
+    capture->prev_good_start_serial = analog_prev_good_start_serial;
   }
-  mux_dma_fault_set(fields, MUX_DMA_FF_ADC_START_PATH_AT_FAULT,
-                    analog_adc_start_path);
-  mux_dma_fault_set(fields, MUX_DMA_FF_START_SERIAL,
-                    analog_mux_start_serial);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DELAY_RECONFIG_COUNT,
-                    analog_mux_delay_reconfig_count);
-  mux_dma_fault_set(fields, MUX_DMA_FF_INITIAL_HT_HELD_COUNT,
-                    analog_mux_initial_ht_held_count);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DELAY_RECONFIG_PENDING,
-                    analog_mux_delay_reconfigure_pending ? 1u : 0u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAULT_PENDING_AT_DETECT,
-                    analog_fault_pending ? 1u : 0u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_ADC_INITIALIZED_AT_FAULT,
-                    adc_initialized ? 1u : 0u);
+  capture->adc_start_path = analog_adc_start_path;
+  capture->start_serial = analog_mux_start_serial;
+  capture->delay_reconfig_count = analog_mux_delay_reconfig_count;
+  capture->initial_ht_held_count = analog_mux_initial_ht_held_count;
+  capture->delay_reconfig_pending =
+      analog_mux_delay_reconfigure_pending ? 1u : 0u;
+  capture->delay_reconfig_in_progress =
+      analog_mux_delay_reconfig_in_progress ? 1u : 0u;
+  capture->fault_pending_at_detect = analog_fault_pending ? 1u : 0u;
+  capture->adc_initialized = adc_initialized ? 1u : 0u;
 #if HMK_ADC_MUX_TIMER_DMA
-  mux_dma_fault_set(fields, MUX_DMA_FF_MUX_ACTIVE_AT_FAULT,
-                    analog_mux_active ? 1u : 0u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FIRST_HT_PENDING,
-                    adc_initialized ? 0u : 1u);
+  capture->mux_active = analog_mux_active ? 1u : 0u;
+  capture->valid_flags |= MUX_DMA_CAPTURE_VALID_FIRST_HT_PENDING;
+  capture->first_ht_pending = adc_initialized ? 0u : 1u;
+  capture->initial_ht_state =
+      adc_initialized ? MUX_DMA_INITIAL_HT_INITIALIZED
+                      : (analog_mux_initial_ht_held
+                             ? MUX_DMA_INITIAL_HT_HELD_WAIT_TC
+                             : MUX_DMA_INITIAL_HT_PENDING);
 #else
-  mux_dma_fault_set(fields, MUX_DMA_FF_MUX_ACTIVE_AT_FAULT, 0u);
+  capture->mux_active = 0u;
+  capture->initial_ht_state = adc_initialized
+                                  ? MUX_DMA_INITIAL_HT_INITIALIZED
+                                  : MUX_DMA_INITIAL_HT_PENDING;
 #endif
-  mux_dma_fault_set(fields, MUX_DMA_FF_FULL_SCAN_GENERATION,
-                    analog_scan_get_full_scan_generation());
-  mux_dma_fault_set(fields, MUX_DMA_FF_REQUESTED_DELAY_US,
-                    analog_mux_sample_delay_us);
-  mux_dma_fault_set(fields, MUX_DMA_FF_CCTRL_AT_FAULT, ADCCOM->cctrl);
-  return fields;
+  capture->full_scan_generation = analog_scan_get_full_scan_generation();
+  capture->requested_delay_us = analog_mux_sample_delay_us;
+  capture->cctrl = ADCCOM->cctrl;
+  capture->reconfig_source = analog_mux_last_start_source;
+  capture->reconfig_requested_delay_us =
+      analog_mux_last_reconfig_requested_us;
+  capture->reconfig_old_period_n = analog_mux_reconfig_old_n;
+  capture->reconfig_old_compare_k = analog_mux_reconfig_old_k;
+#if HMK_ADC_MUX_TIMER_DMA
+  capture->reconfig_new_period_n = analog_mux_period_n;
+  capture->reconfig_new_compare_k = analog_mux_compare_k;
+#else
+  capture->reconfig_new_period_n = mux_dma_state.audit.tmr_period_n;
+  capture->reconfig_new_compare_k = mux_dma_state.audit.tmr_compare_k;
+#endif
+  if (analog_mux_published_at_start_valid) {
+    capture->valid_flags |= MUX_DMA_CAPTURE_VALID_PUBLISHED_SINCE_RESTART;
+    capture->published_since_restart =
+        mux_dma_state.published_generations -
+        analog_mux_published_at_start;
+  }
+  return capture;
 }
 
-// Capture a fault outside the DMA ISRs.  read_hw must only be true while
-// the DMA/timer registers still hold the fault-time state (i.e. before
-// analog_phase2_stop() or any flag clear); the values are stored raw.
+// Capture a fault outside the DMA ISRs and pack it immediately.
+// read_hw must only be true while the DMA/timer registers still hold
+// the fault-time state (i.e. before analog_phase2_stop() or any flag
+// clear); the values are stored raw.
 static void analog_mux_fault_capture_simple(uint32_t source, uint32_t stage,
                                             uint32_t reason, uint32_t detail,
                                             uint32_t fail_mask, bool read_hw,
                                             bool count_secondary) {
-  uint32_t *fields = analog_mux_fault_begin(
+  mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
       source, stage, reason, detail, fail_mask, false, 0u,
       board_cycle_count(), count_secondary);
-  if (fields == NULL) {
+  if (capture == NULL) {
     return;
   }
   if (read_hw) {
@@ -659,11 +708,13 @@ static void analog_mux_fault_capture_simple(uint32_t source, uint32_t stage,
     if (dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
       dma1_flags |= MUX_DMA_FLAGBIT_DTERR;
     }
-    mux_dma_fault_set(fields, MUX_DMA_FF_DMA1_FLAGS, dma1_flags);
+    capture->valid_flags |= MUX_DMA_CAPTURE_VALID_DMA1_FLAGS |
+                            MUX_DMA_CAPTURE_VALID_ADC_REMAINING |
+                            MUX_DMA_CAPTURE_VALID_ADC_AT_DETECT;
+    capture->dma1_flags = dma1_flags;
     const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
-    mux_dma_fault_set(fields, MUX_DMA_FF_ADC_DMA_REMAINING, adc_remaining);
-    mux_dma_fault_set(fields, MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
-                      adc_remaining);
+    capture->adc_remaining = adc_remaining;
+    capture->adc_remaining_at_detect = adc_remaining;
 #if HMK_ADC_MUX_TIMER_DMA
     if (analog_mux_active) {
       uint32_t dma2_flags = 0u;
@@ -676,17 +727,18 @@ static void analog_mux_fault_capture_simple(uint32_t source, uint32_t stage,
       if (dma_flag_get(DMA2_DTERR1_FLAG) == SET) {
         dma2_flags |= MUX_DMA_FLAGBIT_DTERR;
       }
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_FLAGS, dma2_flags);
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
-                        dma_data_number_get(DMA2_CHANNEL1));
-      mux_dma_fault_set(fields, MUX_DMA_FF_ODT_AT_DETECT,
-                        (GPIOC->odt >> 1u) & 7u);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
-                        TMR2->cval);
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_DMA2_FLAGS |
+                              MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT |
+                              MUX_DMA_CAPTURE_VALID_ODT_CNT_AT_DETECT;
+      capture->dma2_flags = dma2_flags;
+      capture->dma2_remaining_at_detect =
+          dma_data_number_get(DMA2_CHANNEL1);
+      capture->odt_at_detect = (GPIOC->odt >> 1u) & 7u;
+      capture->tmr_counter_at_detect = TMR2->cval;
     }
 #endif
   }
-  mux_dma_fault_publish(fields);
+  mux_dma_fault_capture_pack();
 }
 #endif // HMK_MUX_DMA_ENABLED (fault capture helpers)
 
@@ -817,7 +869,28 @@ static bool analog_init_common(bool use_hw) {
   current_mux_channel = 0u;
 #endif
 #if HMK_MUX_DMA_ENABLED
+  // New start_serial: the previous run's good frame must not leak
+  // into this run's entry delta (null until the first good frame of
+  // this run).  The first-fault record is deliberately not cleared.
   analog_mux_start_serial++;
+  analog_prev_good_valid = false;
+  analog_mux_initial_ht_held = false;
+  analog_mux_last_start_source = analog_mux_next_start_source;
+  analog_mux_next_start_source = MUX_DMA_RECONFIG_SOURCE_UNKNOWN;
+  analog_mux_last_reconfig_requested_us =
+      analog_mux_next_start_requested_us != 0u
+          ? analog_mux_next_start_requested_us
+          : analog_mux_sample_delay_us;
+  analog_mux_next_start_requested_us = 0u;
+#if HMK_ADC_MUX_TIMER_DMA
+  analog_mux_reconfig_old_n = analog_mux_period_n;
+  analog_mux_reconfig_old_k = analog_mux_compare_k;
+#else
+  analog_mux_reconfig_old_n = mux_dma_state.audit.tmr_period_n;
+  analog_mux_reconfig_old_k = mux_dma_state.audit.tmr_compare_k;
+#endif
+  analog_mux_published_at_start = mux_dma_state.published_generations;
+  analog_mux_published_at_start_valid = true;
 #endif
 #endif
 #if defined(MOCHIKO_R22)
@@ -1036,14 +1109,15 @@ static bool analog_init_common(bool use_hw) {
                           mux_dma_state.audit.adc_hz,
                           (uint32_t)ADC_NUM_SAMPLE_CYCLES, &period_n,
                           &compare_k)) {
-        uint32_t *fault_fields = analog_mux_fault_begin(
+        mux_dma_fault_capture_t *fault_capture = analog_mux_fault_begin(
             MUX_DMA_FAULT_SOURCE_STARTUP, MUX_DMA_FAULT_STAGE_STARTUP_TIMING,
             MUX_DMA_FAULT_STARTUP, MUX_DMA_DETAIL_STARTUP,
             MUX_DMA_FAIL_STARTUP, false, 0u, board_cycle_count(), true);
-        if (fault_fields != NULL) {
-          mux_dma_fault_set(fault_fields, MUX_DMA_FF_TMR_PERIOD_N, 0u);
-          mux_dma_fault_set(fault_fields, MUX_DMA_FF_TMR_COMPARE_K, 0u);
-          mux_dma_fault_publish(fault_fields);
+        if (fault_capture != NULL) {
+          fault_capture->valid_flags |= MUX_DMA_CAPTURE_VALID_PERIOD;
+          fault_capture->period_n = 0u;
+          fault_capture->compare_k = 0u;
+          mux_dma_fault_capture_pack();
         }
         mux_dma_note_fault(MUX_DMA_FAULT_STARTUP);
         return false;
@@ -1460,6 +1534,8 @@ static void analog_mux_publish_neutral(void) {
 }
 // One recovery attempt on the divider-verified C0 per-step route.
 static bool analog_mux_recover_c0(uint16_t delay_us) {
+  analog_mux_next_start_source = MUX_DMA_RECONFIG_SOURCE_C0_RECOVERY;
+  analog_mux_next_start_requested_us = delay_us;
   analog_mux_force_step_route = true;
   const bool ok = hmk_adc_try_hw(&analog_hw_active, analog_init_common);
   analog_mux_force_step_route = false;
@@ -1548,6 +1624,13 @@ enum m22_adc_init_result analog_init_m22(bool (*allowed)(void),
 #endif
 
 void analog_task(void) {
+#if HMK_MUX_DMA_ENABLED
+  // Deferred first-fault packing (captured in a DMA ISR) runs here,
+  // outside the ISR and before any stop/recovery/reconfiguration.
+  if (mux_dma_fault_capture_pack_pending()) {
+    mux_dma_fault_capture_pack();
+  }
+#endif
 #if ANALOG_PHASE2_FAULT_HANDLING && !defined(MOCHIKO_R22)
 #if HMK_ADC_MUX_TIMER_DMA
   if (analog_mux_stopped)
@@ -1558,9 +1641,12 @@ void analog_task(void) {
       !analog_fault_pending) {
     const uint16_t delay_us = analog_mux_sample_delay_us;
     analog_mux_delay_reconfigure_pending = false;
+    analog_mux_delay_reconfig_in_progress = true;
     analog_mux_delay_reconfig_count++;
     analog_phase2_stop();
     analog_mux_sample_delay_us = delay_us;
+    analog_mux_next_start_source = MUX_DMA_RECONFIG_SOURCE_DELAY;
+    analog_mux_next_start_requested_us = delay_us;
     if (hmk_adc_try_hw(&analog_hw_active, analog_init_common)) {
       hw_stage = HMK_ADC_RUNTIME_STALL;
       analog_adc_start_path = 3u;
@@ -1575,6 +1661,9 @@ void analog_task(void) {
       analog_mux_recovery_tried = true;
       (void)analog_mux_recover_c0(delay_us);
     }
+    // Cleared on every exit of the reconfiguration (success, C0
+    // recovery and both-stopped alike).
+    analog_mux_delay_reconfig_in_progress = false;
     return;
   }
 #endif
@@ -1603,21 +1692,21 @@ void analog_task(void) {
 #if HMK_MUX_DMA_ENABLED
   if (stalled && !analog_fault_pending) {
     // First-fault capture before any register clear or C0 initialisation.
-    uint32_t *fault_fields = analog_mux_fault_begin(
+    mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
         MUX_DMA_FAULT_SOURCE_ANALOG_TASK, MUX_DMA_FAULT_STAGE_TIMEOUT,
         MUX_DMA_FAULT_TIMEOUT, MUX_DMA_DETAIL_TIMEOUT_STALL,
         MUX_DMA_FAIL_TIMEOUT, false, 0u, board_cycle_count(), true);
-    if (fault_fields != NULL) {
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_STALL_THRESHOLD_MS, 50u);
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_GENERATION_AGE_MS,
-                        (uint32_t)(now - analog_last_generation_ms));
+    if (capture != NULL) {
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_TIMEOUT;
+      capture->stall_threshold_ms = 50u;
+      capture->generation_age_ms =
+          (uint32_t)(now - analog_last_generation_ms);
 #if HMK_ADC_MUX_TIMER_DMA
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_EXPECT_HALF,
-                        mux_dma_state.expect_half ? 1u : 0u);
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_EXPECTED_BOUNDARY,
-                        mux_dma_state.expect_half
-                            ? MUX_DMA_HALF_HALFWORDS
-                            : MUX_DMA_FRAME_HALFWORDS);
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_EXPECT;
+      capture->expect_half = mux_dma_state.expect_half ? 1u : 0u;
+      capture->expected_boundary = mux_dma_state.expect_half
+                                       ? MUX_DMA_HALF_HALFWORDS
+                                       : MUX_DMA_FRAME_HALFWORDS;
 #endif
       uint32_t dma1_flags = 0u;
       if (dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET) {
@@ -1629,12 +1718,13 @@ void analog_task(void) {
       if (dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET) {
         dma1_flags |= MUX_DMA_FLAGBIT_DTERR;
       }
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_DMA1_FLAGS, dma1_flags);
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_DMA1_FLAGS |
+                              MUX_DMA_CAPTURE_VALID_ADC_REMAINING |
+                              MUX_DMA_CAPTURE_VALID_ADC_AT_DETECT;
+      capture->dma1_flags = dma1_flags;
       const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_ADC_DMA_REMAINING,
-                        adc_remaining);
-      mux_dma_fault_set(fault_fields, MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
-                        adc_remaining);
+      capture->adc_remaining = adc_remaining;
+      capture->adc_remaining_at_detect = adc_remaining;
 #if HMK_ADC_MUX_TIMER_DMA
       if (analog_mux_active) {
         uint32_t dma2_flags = 0u;
@@ -1647,16 +1737,17 @@ void analog_task(void) {
         if (dma_flag_get(DMA2_DTERR1_FLAG) == SET) {
           dma2_flags |= MUX_DMA_FLAGBIT_DTERR;
         }
-        mux_dma_fault_set(fault_fields, MUX_DMA_FF_DMA2_FLAGS, dma2_flags);
-        mux_dma_fault_set(fault_fields, MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
-                          dma_data_number_get(DMA2_CHANNEL1));
-        mux_dma_fault_set(fault_fields, MUX_DMA_FF_ODT_AT_DETECT,
-                          (GPIOC->odt >> 1u) & 7u);
-        mux_dma_fault_set(fault_fields, MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
-                          TMR2->cval);
+        capture->valid_flags |= MUX_DMA_CAPTURE_VALID_DMA2_FLAGS |
+                                MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT |
+                                MUX_DMA_CAPTURE_VALID_ODT_CNT_AT_DETECT;
+        capture->dma2_flags = dma2_flags;
+        capture->dma2_remaining_at_detect =
+            dma_data_number_get(DMA2_CHANNEL1);
+        capture->odt_at_detect = (GPIOC->odt >> 1u) & 7u;
+        capture->tmr_counter_at_detect = TMR2->cval;
       }
 #endif
-      mux_dma_fault_publish(fault_fields);
+      mux_dma_fault_capture_pack();
     }
   }
 #endif
@@ -1845,78 +1936,232 @@ static inline void analog_note_mux_step(void) {
 #endif
 
 #if HMK_ADC_MUX_TIMER_DMA
-// Fill the observation fields of a reserved fault record from one DMA1
-// judgement.  Raw attempt values are stored exactly as read; nothing is
-// re-read or overwritten after the verdict.
+// DMA2 flag defines carry a controller selector in bit 28; the sts
+// register itself uses the low bits (SDK dma_flag_clear masks the
+// selector off before writing clr, dma_interrupt_flag_get ANDs the
+// raw define against sts).
+#define ANALOG_DMA2_STS_BIT(flag) ((flag) & 0x0FFFFFFFu)
+
+// Extension flag packing from one pair of sts reads.
+__attribute__((always_inline)) static inline uint32_t
+analog_mux_ext_flags(uint32_t dma1_sts,
+                                            uint32_t dma2_sts) {
+  uint32_t flags = 0u;
+  if ((dma1_sts & DMA1_HDT1_FLAG) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA1_HT;
+  }
+  if ((dma1_sts & DMA1_FDT1_FLAG) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA1_TC;
+  }
+  if ((dma1_sts & DMA1_DTERR1_FLAG) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA1_DTERR;
+  }
+  if ((dma2_sts & ANALOG_DMA2_STS_BIT(DMA2_HDT1_FLAG)) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA2_HT;
+  }
+  if ((dma2_sts & ANALOG_DMA2_STS_BIT(DMA2_FDT1_FLAG)) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA2_TC;
+  }
+  if ((dma2_sts & ANALOG_DMA2_STS_BIT(DMA2_DTERR1_FLAG)) != 0u) {
+    flags |= MUX_DMA_EXT_FLAG_DMA2_DTERR;
+  }
+  return flags;
+}
+
+// Synchronised-observation scratch.  Static RAM, written only by the
+// DMA1 ISR (same priority as DMA2, so no preemption between them and
+// no re-entry); the fault capture copies it before deferring pack.
+static mux_dma_ext_attempt_t analog_mux_ext_scratch[3];
+
+// Fill the raw capture from one DMA1 judgement.  Raw attempt values
+// are stored exactly as read; nothing is re-read or overwritten
+// after the verdict except the explicitly separate at-detect group.
+// Hardware state for the extension is re-read here (fault path only,
+// so the normal path pays nothing); the entry sts values are the
+// pre-clear reads from ISR entry.
 static void analog_mux_fault_fill_observation(
-    uint32_t *fields, const mux_dma_observation_t *observation,
+    mux_dma_fault_capture_t *capture,
+    const mux_dma_observation_t *observation,
     const mux_dma_verdict_t *verdict, uint32_t dma1_flags,
-    uint32_t dma2_flags) {
-  mux_dma_fault_set(fields, MUX_DMA_FF_EXPECT_HALF,
-                    observation->expected_half ? 1u : 0u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_EXPECTED_BOUNDARY,
-                    (observation->half_flag && !observation->full_flag)
-                        ? MUX_DMA_HALF_HALFWORDS
-                        : ((observation->full_flag && !observation->half_flag)
-                               ? MUX_DMA_FRAME_HALFWORDS
-                               : (observation->expected_half
-                                      ? MUX_DMA_HALF_HALFWORDS
-                                      : MUX_DMA_FRAME_HALFWORDS)));
-  mux_dma_fault_set(fields, MUX_DMA_FF_DMA1_FLAGS, dma1_flags);
-  mux_dma_fault_set(fields, MUX_DMA_FF_ADC_DMA_REMAINING,
-                    observation->adc_remaining);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_FLAGS, dma2_flags);
-  mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_ATTEMPT_COUNT,
-                    observation->attempt_count);
+    uint32_t dma2_flags, uint32_t entry_cycle,
+    uint32_t first_gpio_pre_cycle, uint32_t dma1_sts_entry,
+    uint32_t dma2_sts_entry) {
+  capture->valid_flags |= MUX_DMA_CAPTURE_VALID_EXPECT |
+                          MUX_DMA_CAPTURE_VALID_DMA1_FLAGS |
+                          MUX_DMA_CAPTURE_VALID_ADC_REMAINING |
+                          MUX_DMA_CAPTURE_VALID_DMA2_FLAGS |
+                          MUX_DMA_CAPTURE_VALID_ATTEMPTS |
+                          MUX_DMA_CAPTURE_VALID_GPIO_NORMALIZED |
+                          MUX_DMA_CAPTURE_VALID_PERIOD |
+                          MUX_DMA_CAPTURE_VALID_EXT_ATTEMPTS |
+                          MUX_DMA_CAPTURE_VALID_HW_JUDGEMENT |
+                          MUX_DMA_CAPTURE_VALID_NEW_VERDICT;
+  capture->expect_half = observation->expected_half ? 1u : 0u;
+  capture->expected_boundary =
+      (observation->half_flag && !observation->full_flag)
+          ? MUX_DMA_HALF_HALFWORDS
+          : ((observation->full_flag && !observation->half_flag)
+                 ? MUX_DMA_FRAME_HALFWORDS
+                 : (observation->expected_half ? MUX_DMA_HALF_HALFWORDS
+                                               : MUX_DMA_FRAME_HALFWORDS));
+  capture->dma1_flags = dma1_flags;
+  capture->adc_remaining = observation->adc_remaining;
+  capture->dma2_flags = dma2_flags;
+  capture->attempt_count = observation->attempt_count;
   for (uint32_t i = 0u; i < observation->attempt_count && i < 3u; i++) {
-    const mux_dma_attempt_t *attempt = &observation->attempts[i];
-    const uint32_t base = MUX_DMA_FF_ATTEMPT0_BEFORE + i * 4u;
-    mux_dma_fault_set(fields, base + 0u, attempt->before);
-    mux_dma_fault_set(fields, base + 1u, attempt->after);
-    mux_dma_fault_set(fields, base + 2u, attempt->odt);
-    mux_dma_fault_set(fields, base + 3u, attempt->cnt);
+    capture->attempts[i] = observation->attempts[i];
+    capture->ext_attempts[i] = analog_mux_ext_scratch[i];
   }
   if (observation->attempt_count > 0u) {
     const mux_dma_attempt_t *last =
         &observation->attempts[observation->attempt_count - 1u];
+    capture->valid_flags |= MUX_DMA_CAPTURE_VALID_GPIO_RAW |
+                            MUX_DMA_CAPTURE_VALID_ODT_FINAL |
+                            MUX_DMA_CAPTURE_VALID_CNT_FINAL |
+                            MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT |
+                            MUX_DMA_CAPTURE_VALID_ODT_CNT_AT_DETECT;
     // Raw final remaining before the legacy normalisation to 0.
-    mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_REMAINING_RAW, last->after);
-    mux_dma_fault_set(fields, MUX_DMA_FF_ODT_FINAL, last->odt);
-    mux_dma_fault_set(fields, MUX_DMA_FF_TIMER_COUNT_FINAL, last->cnt);
-    mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
-                      last->after);
-    mux_dma_fault_set(fields, MUX_DMA_FF_ODT_AT_DETECT, last->odt);
-    mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COUNTER_AT_DETECT, last->cnt);
+    capture->gpio_remaining_raw = last->after;
+    capture->odt_final = last->odt;
+    capture->timer_count_final = last->cnt;
+    capture->dma2_remaining_at_detect = last->after;
+    capture->odt_at_detect = last->odt;
+    capture->tmr_counter_at_detect = last->cnt;
   }
-  mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_REMAINING_NORMALIZED,
-                    verdict->gpio_normalized);
-  mux_dma_fault_set(fields, MUX_DMA_FF_TMR_PERIOD_N, analog_mux_period_n);
-  mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COMPARE_K, analog_mux_compare_k);
+  capture->gpio_remaining_normalized = verdict->gpio_normalized;
+  capture->period_n = analog_mux_period_n;
+  capture->compare_k = analog_mux_compare_k;
+  capture->entry_to_first_gpio_cycles =
+      first_gpio_pre_cycle - entry_cycle;
+  // Record-only comparison judgement; publication already followed
+  // the legacy verdict before this capture was taken.
+  mux_dma_evaluate_ext(observation, analog_mux_ext_scratch,
+                       analog_mux_period_n, &capture->new_verdict);
+  capture->dma1_sts_entry = dma1_sts_entry;
+  capture->dma2_sts_entry = dma2_sts_entry;
+  capture->dma1_sts_at_judgement = DMA1->sts;
+  capture->dma2_sts_at_judgement = DMA2->sts;
+  capture->adc_sts_at_judgement = ADC1->sts;
+  capture->tmr_iden_at_judgement = TMR2->iden;
+  capture->tmr_ists_at_judgement = TMR2->ists;
+  capture->tmr_ctrl1_at_judgement = TMR2->ctrl1;
+  capture->adc_ctrl2_at_judgement = ADC1->ctrl2;
+  // TMR2 overflow DMA request enable is iden.ovfden (bit 8, SDK
+  // tmr_dma_request_enable); ADC ordinary trigger enable is
+  // ctrl2.octen (bit 20) with the source in octesel.
+  capture->tmr_dma_request_enabled =
+      (capture->tmr_iden_at_judgement & (1u << 8u)) != 0u ? 1u : 0u;
+  capture->adc_trigger_enabled =
+      (capture->adc_ctrl2_at_judgement & (1u << 20u)) != 0u ? 1u : 0u;
 }
 
-// C1 block ISR: exclusive branch, the per-step MUX write / TMR2 restart /
-// 7-sample copy below never runs on this route.  Each half/full completion
-// is one full 8-step frame; only validated frames are published.
-// C1.1 adds observation capture on the fault path only; the acceptance
-// conditions, retry count and recovery are unchanged.
+// Previous-good frame update shared by the held and published paths.
+static void analog_mux_prev_good_update(uint32_t entry_cycle,
+                                        uint32_t elapsed, bool half_flag,
+                                        bool progressed,
+                                        uint32_t adc_remaining,
+                                        uint32_t gpio_normalized,
+                                        uint32_t pins, uint32_t timer_count,
+                                        uint32_t attempt_count) {
+  analog_prev_good_valid = true;
+  analog_prev_good_entry_cycle = entry_cycle;
+  analog_prev_good_isr_cycles = elapsed;
+  analog_prev_good_flags =
+      MUX_DMA_PREV_GOOD_VALID |
+      (half_flag ? MUX_DMA_PREV_GOOD_HALF : 0u) |
+      (mux_dma_state.expect_half ? MUX_DMA_PREV_GOOD_EXPECT_HALF_AFTER
+                                 : 0u) |
+      (progressed ? MUX_DMA_PREV_GOOD_PROGRESSED : 0u);
+  analog_prev_good_adc_remaining = adc_remaining;
+  analog_prev_good_gpio_remaining = gpio_normalized;
+  analog_prev_good_odt = pins;
+  analog_prev_good_timer_count = timer_count;
+  analog_prev_good_published = mux_dma_state.published_generations;
+  analog_prev_good_t0_cycle =
+      entry_cycle + analog_mux_ext_scratch[0].t0_delta;
+  const mux_dma_ext_attempt_t *last =
+      &analog_mux_ext_scratch[attempt_count - 1u];
+  analog_prev_good_adc_after = last->adc_after;
+  analog_prev_good_gpio_after = last->gpio_after;
+  analog_prev_good_cnt_after = last->cnt_after;
+  analog_prev_good_start_serial = analog_mux_start_serial;
+}
+
+// C1 block ISR: exclusive branch, the per-step MUX write / TMR2
+// restart / 7-sample copy below never runs on this route.  Each
+// half/full completion is one full 8-step frame; only validated
+// frames are published.
+//
+// C1.2 unit A (observation first, judgement unchanged): entry cycle
+// and one sts read per DMA controller come first, only the observed
+// DMA1 HT/TC/DTERR and DMA2 HDT flags are cleared (a next completion
+// or error is never acknowledged unseen; DMA2 FDT/DTERR are left for
+// the DMA2 ISR and FDT residue is not progress evidence), then each
+// attempt reads t0 -> ADC -> CNT -> GPIO -> ODT -> GPIO -> CNT ->
+// ADC -> t1 -> flag recheck as one synchronised set.  The legacy
+// judgement keeps its exact inputs (ADC remaining from attempt 0's
+// adc_before, attempt cnt = cnt_after, max 3 attempts, same break
+// condition) and alone controls publication; the new judgement is
+// recorded in the extension only.
 static void analog_mux_dma_isr(void) {
-  const uint32_t start_cycle = board_cycle_count();
-  mux_dma_state.irq_entries++;
-  const bool error_flag = dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET;
-  const bool half_flag = dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET;
-  const bool full_flag = dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET;
-  const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
-  // DMA2 HDT is sticky even with its interrupt disabled. Require a new
-  // midpoint crossing per frame; the same remaining count can recur.
-  const bool progressed = dma_flag_get(DMA2_HDT1_FLAG) == SET;
-  // Observation only: DMA2 FDT/DTERR are read (not cleared) so the fault
-  // record can distinguish them; the DMA2 ISR still owns DTERR handling.
-  // FDT is sticky and is not cleared per frame, so its recorded bit is
-  // the flag state at judgement, not per-frame progress evidence.
-  const bool gpio_fdt = dma_flag_get(DMA2_FDT1_FLAG) == SET;
+  const uint32_t entry_cycle = board_cycle_count();
+  const uint32_t dma1_sts_entry = DMA1->sts;
+  const uint32_t dma2_sts_entry = DMA2->sts;
+  const bool error_flag = (dma1_sts_entry & DMA1_DTERR1_FLAG) != 0u;
+  const bool half_flag = (dma1_sts_entry & DMA1_HDT1_FLAG) != 0u;
+  const bool full_flag = (dma1_sts_entry & DMA1_FDT1_FLAG) != 0u;
+  // DMA2 HDT is sticky even with its interrupt disabled.  Require a
+  // new midpoint crossing per frame; the same remaining count can
+  // recur.  Consumed exactly once, here, before the attempts.
+  const bool progressed =
+      (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_HDT1_FLAG)) != 0u;
+  const bool gpio_fdt =
+      (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_FDT1_FLAG)) != 0u;
   const bool gpio_error_at_judgement =
-      dma_flag_get(DMA2_DTERR1_FLAG) == SET;
-  dma_flag_clear(DMA2_HDT1_FLAG);
+      (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_DTERR1_FLAG)) != 0u;
+  DMA1->clr = dma1_sts_entry &
+              (DMA1_HDT1_FLAG | DMA1_FDT1_FLAG | DMA1_DTERR1_FLAG);
+  if (progressed) {
+    DMA2->clr = ANALOG_DMA2_STS_BIT(DMA2_HDT1_FLAG);
+  }
+
+  uint32_t flags_before =
+      analog_mux_ext_flags(dma1_sts_entry, dma2_sts_entry);
+  uint32_t first_gpio_pre_cycle = entry_cycle;
+  uint32_t attempt_count = 0u;
+  uint32_t pins = 0u;
+  uint32_t timer_count = 0u;
+  for (uint32_t retry = 0u; retry < 3u; retry++) {
+    mux_dma_ext_attempt_t *attempt = &analog_mux_ext_scratch[retry];
+    attempt->t0_delta = board_cycle_count() - entry_cycle;
+    attempt->adc_before = dma_data_number_get(DMA1_CHANNEL1);
+    attempt->cnt_before = TMR2->cval;
+    if (retry == 0u) {
+      first_gpio_pre_cycle = board_cycle_count();
+    }
+    attempt->gpio_before = dma_data_number_get(DMA2_CHANNEL1);
+    attempt->odt = (GPIOC->odt >> 1u) & 7u;
+    attempt->gpio_after = dma_data_number_get(DMA2_CHANNEL1);
+    attempt->cnt_after = TMR2->cval;
+    attempt->adc_after = dma_data_number_get(DMA1_CHANNEL1);
+    attempt->t1_delta = board_cycle_count() - entry_cycle;
+    const uint32_t dma1_sts_after = DMA1->sts;
+    const uint32_t dma2_sts_after = DMA2->sts;
+    attempt->flags_before = flags_before;
+    attempt->flags_after =
+        analog_mux_ext_flags(dma1_sts_after, dma2_sts_after);
+    flags_before = attempt->flags_after;
+    attempt_count = retry + 1u;
+    pins = attempt->odt;
+    timer_count = attempt->cnt_after;
+    if (attempt->gpio_before == attempt->gpio_after &&
+        mux_dma_phase_ok(progressed, attempt->gpio_after, pins,
+                         timer_count, analog_mux_compare_k)) {
+      break;
+    }
+  }
+  mux_dma_state.irq_entries++;
+
   mux_dma_observation_t observation;
   memset(&observation, 0, sizeof(observation));
   observation.error_flag = error_flag;
@@ -1925,39 +2170,26 @@ static void analog_mux_dma_isr(void) {
   observation.expected_half = mux_dma_state.expect_half;
   observation.progressed = progressed;
   observation.gpio_error = gpio_error_at_judgement;
-  observation.adc_remaining = adc_remaining;
+  observation.adc_remaining = analog_mux_ext_scratch[0].adc_before;
   observation.compare_k = analog_mux_compare_k;
-  uint32_t pins = 0u;
-  uint32_t timer_count = 0u;
-  for (uint32_t retry = 0u; retry < 3u; retry++) {
-    mux_dma_attempt_t *attempt = &observation.attempts[retry];
-    attempt->before = dma_data_number_get(DMA2_CHANNEL1);
-    pins = (GPIOC->odt >> 1u) & 7u;
-    timer_count = TMR2->cval;
-    attempt->after = dma_data_number_get(DMA2_CHANNEL1);
-    attempt->odt = pins;
-    attempt->cnt = timer_count;
-    observation.attempt_count = retry + 1u;
-    if (attempt->before == attempt->after &&
-        mux_dma_phase_ok(progressed, attempt->after, pins, timer_count,
-                         analog_mux_compare_k))
-      break;
+  observation.attempt_count = attempt_count;
+  for (uint32_t i = 0u; i < attempt_count; i++) {
+    observation.attempts[i].before =
+        analog_mux_ext_scratch[i].gpio_before;
+    observation.attempts[i].after = analog_mux_ext_scratch[i].gpio_after;
+    observation.attempts[i].odt = analog_mux_ext_scratch[i].odt;
+    observation.attempts[i].cnt = analog_mux_ext_scratch[i].cnt_after;
   }
-  // Never acknowledge a new completion that arrived after the flag reads.
-  if (error_flag)
-    dma_flag_clear(DMA1_DTERR1_FLAG);
-  if (half_flag)
-    dma_flag_clear(DMA1_HDT1_FLAG);
-  if (full_flag)
-    dma_flag_clear(DMA1_FDT1_FLAG);
+  const uint32_t adc_remaining = observation.adc_remaining;
 
   mux_dma_verdict_t verdict;
   mux_dma_evaluate(&observation, &verdict);
   const uint32_t fault = verdict.fault_reason;
   if (fault != MUX_DMA_FAULT_NONE || analog_fault_pending) {
-    // Capture before the fault counters move and before any stop/clear
-    // in the main loop.  A pending-only rejection keeps the latched
-    // reason; if no record exists yet this is still the first anomaly.
+    // Capture before the fault counters move and before any
+    // stop/clear in the main loop.  A pending-only rejection keeps
+    // the latched reason; if no record exists yet this is still the
+    // first anomaly.  Packing is deferred to analog_task.
     const uint32_t dma1_flags =
         (half_flag ? MUX_DMA_FLAGBIT_HT : 0u) |
         (full_flag ? MUX_DMA_FLAGBIT_TC : 0u) |
@@ -1970,18 +2202,20 @@ static void analog_mux_dma_isr(void) {
     if (analog_fault_pending) {
       fail_mask |= MUX_DMA_FAIL_FAULT_PENDING;
     }
-    uint32_t *fields = analog_mux_fault_begin(
+    mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
         MUX_DMA_FAULT_SOURCE_DMA1_ISR,
         fault != MUX_DMA_FAULT_NONE ? MUX_DMA_FAULT_STAGE_JUDGEMENT
                                     : MUX_DMA_FAULT_STAGE_PENDING,
         fault != MUX_DMA_FAULT_NONE ? fault : mux_dma_state.fault_reason,
         fault != MUX_DMA_FAULT_NONE ? verdict.detail_reason
                                     : MUX_DMA_DETAIL_FAULT_PENDING,
-        fail_mask, true, start_cycle, board_cycle_count(), true);
-    if (fields != NULL) {
-      analog_mux_fault_fill_observation(fields, &observation, &verdict,
-                                        dma1_flags, dma2_flags);
-      mux_dma_fault_publish(fields);
+        fail_mask, true, entry_cycle, board_cycle_count(), true);
+    if (capture != NULL) {
+      analog_mux_fault_fill_observation(
+          capture, &observation, &verdict, dma1_flags, dma2_flags,
+          entry_cycle, first_gpio_pre_cycle, dma1_sts_entry,
+          dma2_sts_entry);
+      mux_dma_fault_capture_defer();
     }
     mux_dma_state.rejected_frames++;
     if (fault != MUX_DMA_FAULT_NONE) {
@@ -2000,12 +2234,16 @@ static void analog_mux_dma_isr(void) {
   const volatile uint16_t *completed =
       &analog_mux_frames[half_flag ? 0u : 1u][0][0];
   mux_dma_stage_frame(analog_mux_staging, completed);
-  // Overwrite guard: if the next completion already landed while copying,
-  // the staged frame may be torn; reject instead of publishing.
-  const bool gpio_error = dma_flag_get(DMA2_DTERR1_FLAG) == SET;
-  const bool adc_error = dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET;
-  const bool post_ht = dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET;
-  const bool post_tc = dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET;
+  // Overwrite guard: if the next completion already landed while
+  // copying, the staged frame may be torn; reject instead of
+  // publishing.  One sts read per controller.
+  const uint32_t dma2_sts_post = DMA2->sts;
+  const uint32_t dma1_sts_post = DMA1->sts;
+  const bool gpio_error =
+      (dma2_sts_post & ANALOG_DMA2_STS_BIT(DMA2_DTERR1_FLAG)) != 0u;
+  const bool adc_error = (dma1_sts_post & DMA1_DTERR1_FLAG) != 0u;
+  const bool post_ht = (dma1_sts_post & DMA1_HDT1_FLAG) != 0u;
+  const bool post_tc = (dma1_sts_post & DMA1_FDT1_FLAG) != 0u;
   if (gpio_error || adc_error || post_ht || post_tc) {
     observation.post_copy = true;
     observation.post_ht = post_ht;
@@ -2022,31 +2260,33 @@ static void analog_mux_dma_isr(void) {
         (progressed ? MUX_DMA_FLAGBIT_HT : 0u) |
         (gpio_fdt ? MUX_DMA_FLAGBIT_TC : 0u) |
         (gpio_error_at_judgement ? MUX_DMA_FLAGBIT_DTERR : 0u);
-    uint32_t *fields = analog_mux_fault_begin(
+    mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
         MUX_DMA_FAULT_SOURCE_DMA1_ISR, MUX_DMA_FAULT_STAGE_COPY,
         post_verdict.fault_reason, post_verdict.detail_reason,
-        post_verdict.fail_mask, true, start_cycle, board_cycle_count(),
+        post_verdict.fail_mask, true, entry_cycle, board_cycle_count(),
         true);
-    if (fields != NULL) {
-      analog_mux_fault_fill_observation(fields, &observation, &post_verdict,
-                                        dma1_flags, dma2_flags);
-      const uint32_t post_flags =
+    if (capture != NULL) {
+      analog_mux_fault_fill_observation(
+          capture, &observation, &post_verdict, dma1_flags, dma2_flags,
+          entry_cycle, first_gpio_pre_cycle, dma1_sts_entry,
+          dma2_sts_entry);
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_POST_COPY_FLAGS |
+                              MUX_DMA_CAPTURE_VALID_AT_DETECT |
+                              MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT;
+      capture->post_copy_flags =
           (post_ht ? MUX_DMA_FLAGBIT_HT : 0u) |
           (post_tc ? MUX_DMA_FLAGBIT_TC : 0u) |
           (adc_error ? MUX_DMA_FLAGBIT_DTERR : 0u) |
           (gpio_error ? MUX_DMA_FLAGBIT_GPIO_DTERR : 0u);
-      mux_dma_fault_set(fields, MUX_DMA_FF_POST_COPY_FLAGS, post_flags);
-      // At-detect re-reads are separate fields; they never overwrite the
-      // judgement values above.
-      mux_dma_fault_set(fields, MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
-                        dma_data_number_get(DMA1_CHANNEL1));
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
-                        dma_data_number_get(DMA2_CHANNEL1));
-      mux_dma_fault_set(fields, MUX_DMA_FF_ODT_AT_DETECT,
-                        (GPIOC->odt >> 1u) & 7u);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
-                        TMR2->cval);
-      mux_dma_fault_publish(fields);
+      // At-detect re-reads are separate fields; they never overwrite
+      // the judgement values above.
+      capture->adc_remaining_at_detect =
+          dma_data_number_get(DMA1_CHANNEL1);
+      capture->dma2_remaining_at_detect =
+          dma_data_number_get(DMA2_CHANNEL1);
+      capture->odt_at_detect = (GPIOC->odt >> 1u) & 7u;
+      capture->tmr_counter_at_detect = TMR2->cval;
+      mux_dma_fault_capture_defer();
     }
     mux_dma_state.rejected_frames++;
     mux_dma_note_fault(post_verdict.fault_reason);
@@ -2058,20 +2298,12 @@ static void analog_mux_dma_isr(void) {
   // The first full completion proves both halves have been checked.
   if (!mux_dma_can_publish(adc_initialized, half_flag)) {
     analog_mux_initial_ht_held_count++;
-    analog_prev_good_valid = true;
-    analog_prev_good_entry_cycle = start_cycle;
-    analog_prev_good_isr_cycles = board_cycle_count() - start_cycle;
-    analog_prev_good_flags = MUX_DMA_PREV_GOOD_VALID |
-                             (half_flag ? MUX_DMA_PREV_GOOD_HALF : 0u) |
-                             (mux_dma_state.expect_half
-                                  ? MUX_DMA_PREV_GOOD_EXPECT_HALF_AFTER
-                                  : 0u) |
-                             (progressed ? MUX_DMA_PREV_GOOD_PROGRESSED : 0u);
-    analog_prev_good_adc_remaining = adc_remaining;
-    analog_prev_good_gpio_remaining = verdict.gpio_normalized;
-    analog_prev_good_odt = pins;
-    analog_prev_good_timer_count = timer_count;
-    analog_prev_good_published = mux_dma_state.published_generations;
+    analog_mux_initial_ht_held = true;
+    analog_mux_prev_good_update(entry_cycle,
+                                board_cycle_count() - entry_cycle,
+                                half_flag, progressed, adc_remaining,
+                                verdict.gpio_normalized, pins,
+                                timer_count, attempt_count);
     return;
   }
   for (uint32_t step = 0u; step < MUX_DMA_STEPS; step++) {
@@ -2081,81 +2313,92 @@ static void analog_mux_dma_isr(void) {
   analog_scan_record_full_scan_generation();
   mux_dma_state.published_generations++;
   adc_initialized = true;
-  const uint32_t elapsed = board_cycle_count() - start_cycle;
+  analog_mux_initial_ht_held = false;
+  const uint32_t elapsed = board_cycle_count() - entry_cycle;
   if (elapsed > mux_dma_state.max_isr_cycles) {
     mux_dma_state.max_isr_cycles = elapsed;
   }
-  analog_prev_good_valid = true;
-  analog_prev_good_entry_cycle = start_cycle;
-  analog_prev_good_isr_cycles = elapsed;
-  analog_prev_good_flags = MUX_DMA_PREV_GOOD_VALID |
-                           (half_flag ? MUX_DMA_PREV_GOOD_HALF : 0u) |
-                           (mux_dma_state.expect_half
-                                ? MUX_DMA_PREV_GOOD_EXPECT_HALF_AFTER
-                                : 0u) |
-                           (progressed ? MUX_DMA_PREV_GOOD_PROGRESSED : 0u);
-  analog_prev_good_adc_remaining = adc_remaining;
-  analog_prev_good_gpio_remaining = verdict.gpio_normalized;
-  analog_prev_good_odt = pins;
-  analog_prev_good_timer_count = timer_count;
-  analog_prev_good_published = mux_dma_state.published_generations;
+  analog_mux_prev_good_update(entry_cycle, elapsed, half_flag,
+                              progressed, adc_remaining,
+                              verdict.gpio_normalized, pins, timer_count,
+                              attempt_count);
 }
 
 void DMA2_Channel1_IRQHandler(void) {
   const uint32_t entry_cycle = board_cycle_count();
-  // Capture every flag and counter before clearing anything.
-  const bool dterr = dma_interrupt_flag_get(DMA2_DTERR1_FLAG) == SET;
+  // Capture every flag and counter before clearing anything: one sts
+  // read per controller.
+  const uint32_t dma2_sts_entry = DMA2->sts;
+  const bool dterr =
+      (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_DTERR1_FLAG)) != 0u;
   if (dterr) {
-    const bool hdt = dma_flag_get(DMA2_HDT1_FLAG) == SET;
-    const bool fdt = dma_flag_get(DMA2_FDT1_FLAG) == SET;
+    const bool hdt =
+        (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_HDT1_FLAG)) != 0u;
+    const bool fdt =
+        (dma2_sts_entry & ANALOG_DMA2_STS_BIT(DMA2_FDT1_FLAG)) != 0u;
     const uint32_t dma2_remaining = dma_data_number_get(DMA2_CHANNEL1);
-    const bool dma1_ht = dma_interrupt_flag_get(DMA1_HDT1_FLAG) == SET;
-    const bool dma1_tc = dma_interrupt_flag_get(DMA1_FDT1_FLAG) == SET;
-    const bool dma1_dterr =
-        dma_interrupt_flag_get(DMA1_DTERR1_FLAG) == SET;
+    const uint32_t dma1_sts_entry = DMA1->sts;
+    const bool dma1_ht = (dma1_sts_entry & DMA1_HDT1_FLAG) != 0u;
+    const bool dma1_tc = (dma1_sts_entry & DMA1_FDT1_FLAG) != 0u;
+    const bool dma1_dterr = (dma1_sts_entry & DMA1_DTERR1_FLAG) != 0u;
     const uint32_t adc_remaining = dma_data_number_get(DMA1_CHANNEL1);
     const uint32_t odt = (GPIOC->odt >> 1u) & 7u;
     const uint32_t timer_count = TMR2->cval;
-    uint32_t *fields = analog_mux_fault_begin(
+    mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
         MUX_DMA_FAULT_SOURCE_DMA2_ISR, MUX_DMA_FAULT_STAGE_DMA2_ERROR,
         MUX_DMA_FAULT_GPIO_DMA_ERROR, MUX_DMA_DETAIL_DMA2_ERROR,
         MUX_DMA_FAIL_DMA2_DTERR |
             (dma1_dterr ? MUX_DMA_FAIL_DMA1_DTERR : 0u),
         true, entry_cycle, board_cycle_count(), true);
-    if (fields != NULL) {
-      mux_dma_fault_set(fields, MUX_DMA_FF_EXPECT_HALF,
-                        mux_dma_state.expect_half ? 1u : 0u);
-      mux_dma_fault_set(fields, MUX_DMA_FF_EXPECTED_BOUNDARY,
-                        mux_dma_state.expect_half
-                            ? MUX_DMA_HALF_HALFWORDS
-                            : MUX_DMA_FRAME_HALFWORDS);
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA1_FLAGS,
-                        (dma1_ht ? MUX_DMA_FLAGBIT_HT : 0u) |
+    if (capture != NULL) {
+      capture->valid_flags |= MUX_DMA_CAPTURE_VALID_EXPECT |
+                              MUX_DMA_CAPTURE_VALID_DMA1_FLAGS |
+                              MUX_DMA_CAPTURE_VALID_ADC_REMAINING |
+                              MUX_DMA_CAPTURE_VALID_ADC_AT_DETECT |
+                              MUX_DMA_CAPTURE_VALID_DMA2_FLAGS |
+                              MUX_DMA_CAPTURE_VALID_ATTEMPTS |
+                              MUX_DMA_CAPTURE_VALID_GPIO_RAW |
+                              MUX_DMA_CAPTURE_VALID_ODT_FINAL |
+                              MUX_DMA_CAPTURE_VALID_CNT_FINAL |
+                              MUX_DMA_CAPTURE_VALID_PERIOD |
+                              MUX_DMA_CAPTURE_VALID_DMA2_AT_DETECT |
+                              MUX_DMA_CAPTURE_VALID_ODT_CNT_AT_DETECT |
+                              MUX_DMA_CAPTURE_VALID_HW_JUDGEMENT;
+      capture->expect_half = mux_dma_state.expect_half ? 1u : 0u;
+      capture->expected_boundary = mux_dma_state.expect_half
+                                       ? MUX_DMA_HALF_HALFWORDS
+                                       : MUX_DMA_FRAME_HALFWORDS;
+      capture->dma1_flags = (dma1_ht ? MUX_DMA_FLAGBIT_HT : 0u) |
                             (dma1_tc ? MUX_DMA_FLAGBIT_TC : 0u) |
-                            (dma1_dterr ? MUX_DMA_FLAGBIT_DTERR : 0u));
-      mux_dma_fault_set(fields, MUX_DMA_FF_ADC_DMA_REMAINING,
-                        adc_remaining);
-      mux_dma_fault_set(fields, MUX_DMA_FF_ADC_REMAINING_AT_DETECT,
-                        adc_remaining);
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_FLAGS,
-                        (hdt ? MUX_DMA_FLAGBIT_HT : 0u) |
+                            (dma1_dterr ? MUX_DMA_FLAGBIT_DTERR : 0u);
+      capture->adc_remaining = adc_remaining;
+      capture->adc_remaining_at_detect = adc_remaining;
+      capture->dma2_flags = (hdt ? MUX_DMA_FLAGBIT_HT : 0u) |
                             (fdt ? MUX_DMA_FLAGBIT_TC : 0u) |
-                            MUX_DMA_FLAGBIT_DTERR);
-      mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_ATTEMPT_COUNT, 0u);
-      mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_REMAINING_RAW,
-                        dma2_remaining);
-      mux_dma_fault_set(fields, MUX_DMA_FF_DMA2_REMAINING_AT_DETECT,
-                        dma2_remaining);
-      mux_dma_fault_set(fields, MUX_DMA_FF_ODT_FINAL, odt);
-      mux_dma_fault_set(fields, MUX_DMA_FF_ODT_AT_DETECT, odt);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TIMER_COUNT_FINAL, timer_count);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COUNTER_AT_DETECT,
-                        timer_count);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TMR_PERIOD_N,
-                        analog_mux_period_n);
-      mux_dma_fault_set(fields, MUX_DMA_FF_TMR_COMPARE_K,
-                        analog_mux_compare_k);
-      mux_dma_fault_publish(fields);
+                            MUX_DMA_FLAGBIT_DTERR;
+      capture->attempt_count = 0u;
+      capture->gpio_remaining_raw = dma2_remaining;
+      capture->dma2_remaining_at_detect = dma2_remaining;
+      capture->odt_final = odt;
+      capture->odt_at_detect = odt;
+      capture->timer_count_final = timer_count;
+      capture->tmr_counter_at_detect = timer_count;
+      capture->period_n = analog_mux_period_n;
+      capture->compare_k = analog_mux_compare_k;
+      capture->dma1_sts_entry = dma1_sts_entry;
+      capture->dma2_sts_entry = dma2_sts_entry;
+      capture->dma1_sts_at_judgement = DMA1->sts;
+      capture->dma2_sts_at_judgement = DMA2->sts;
+      capture->adc_sts_at_judgement = ADC1->sts;
+      capture->tmr_iden_at_judgement = TMR2->iden;
+      capture->tmr_ists_at_judgement = TMR2->ists;
+      capture->tmr_ctrl1_at_judgement = TMR2->ctrl1;
+      capture->adc_ctrl2_at_judgement = ADC1->ctrl2;
+      capture->tmr_dma_request_enabled =
+          (capture->tmr_iden_at_judgement & (1u << 8u)) != 0u ? 1u : 0u;
+      capture->adc_trigger_enabled =
+          (capture->adc_ctrl2_at_judgement & (1u << 20u)) != 0u ? 1u : 0u;
+      mux_dma_fault_capture_defer();
     }
     dma_flag_clear(DMA2_DTERR1_FLAG);
     dma_flag_clear(DMA2_FDT1_FLAG);
@@ -2168,6 +2411,7 @@ void DMA2_Channel1_IRQHandler(void) {
   }
 }
 #endif // HMK_ADC_MUX_TIMER_DMA
+
 
 void DMA1_Channel1_IRQHandler(void) {
 #if HMK_ADC_CLOCK_AUDIT

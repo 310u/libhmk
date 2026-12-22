@@ -498,20 +498,19 @@ static void test_first_ht_held_then_tc_publishes(void) {
 // --- Phase 3-C1.1 first-fault record ---------------------------------------
 
 static uint32_t *test_capture_fault(uint32_t reason, uint32_t detail) {
-  uint32_t *fields = mux_dma_fault_reserve();
-  TEST_ASSERT_NOT_NULL(fields);
-  mux_dma_fault_set(fields, MUX_DMA_FF_SOURCE,
-                    MUX_DMA_FAULT_SOURCE_DMA1_ISR);
-  mux_dma_fault_set(fields, MUX_DMA_FF_STAGE,
-                    MUX_DMA_FAULT_STAGE_JUDGEMENT);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAULT_REASON, reason);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DETAIL_REASON, detail);
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAIL_MASK,
-                    MUX_DMA_FAIL_GPIO_RANGE);
-  mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_REMAINING_RAW, 7u);
-  mux_dma_fault_set(fields, MUX_DMA_FF_GPIO_REMAINING_NORMALIZED, 0u);
-  mux_dma_fault_publish(fields);
-  return fields;
+  mux_dma_fault_capture_t *capture = mux_dma_fault_capture_begin();
+  TEST_ASSERT_NOT_NULL(capture);
+  capture->source = MUX_DMA_FAULT_SOURCE_DMA1_ISR;
+  capture->stage = MUX_DMA_FAULT_STAGE_JUDGEMENT;
+  capture->fault_reason = reason;
+  capture->detail_reason = detail;
+  capture->fail_mask = MUX_DMA_FAIL_GPIO_RANGE;
+  capture->valid_flags |= MUX_DMA_CAPTURE_VALID_GPIO_RAW |
+                          MUX_DMA_CAPTURE_VALID_GPIO_NORMALIZED;
+  capture->gpio_remaining_raw = 7u;
+  capture->gpio_remaining_normalized = 0u;
+  mux_dma_fault_capture_pack();
+  return mux_dma_state.fault_record_fields;
 }
 
 static void test_fault_record_lifecycle(void) {
@@ -541,7 +540,7 @@ static void test_fault_record_lifecycle(void) {
   TEST_ASSERT_EQUAL_UINT32(7u, fields[MUX_DMA_FF_GPIO_REMAINING_RAW]);
 
   // Secondary faults only count; the first record is kept.
-  TEST_ASSERT_NULL(mux_dma_fault_reserve());
+  TEST_ASSERT_NULL(mux_dma_fault_capture_begin());
   TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.secondary_fault_count);
   mux_dma_fault_note_secondary();
   TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_state.secondary_fault_count);
@@ -587,8 +586,8 @@ static void test_fault_record_lifecycle(void) {
 
 static void test_fault_record_writing_and_snapshot_separation(void) {
   uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
-  uint32_t *fields = mux_dma_fault_reserve();
-  TEST_ASSERT_NOT_NULL(fields);
+  mux_dma_fault_capture_t *capture = mux_dma_fault_capture_begin();
+  TEST_ASSERT_NOT_NULL(capture);
   TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_WRITING,
                            mux_dma_fault_record_state());
   TEST_ASSERT_TRUE(mux_dma_command_fault_info(3u, payload));
@@ -596,11 +595,9 @@ static void test_fault_record_writing_and_snapshot_separation(void) {
                            test_get_u32(payload, 16u));
   // Readers never get a half-written record.
   TEST_ASSERT_FALSE(mux_dma_command_fault_page(0u, 1u, payload));
-  mux_dma_fault_set(fields, MUX_DMA_FF_FAULT_REASON,
-                    MUX_DMA_FAULT_TIMEOUT);
-  mux_dma_fault_set(fields, MUX_DMA_FF_DETAIL_REASON,
-                    MUX_DMA_DETAIL_TIMEOUT_STALL);
-  mux_dma_fault_publish(fields);
+  capture->fault_reason = MUX_DMA_FAULT_TIMEOUT;
+  capture->detail_reason = MUX_DMA_DETAIL_TIMEOUT_STALL;
+  mux_dma_fault_capture_pack();
 
   // Normal snapshot pages and fault pages use separate buffers and can
   // be interleaved without mixing.
@@ -631,6 +628,383 @@ static void test_fault_record_command_context(void) {
   TEST_ASSERT_EQUAL_UINT32(0u, fields[MUX_DMA_FF_CMD_IN_PROGRESS]);
 }
 
+
+// --- Phase 3-C1.2 unit A: measured replay + extension ----------------------
+
+// Hardware replay A01/B01/C01 (instruction section 4.1): all three
+// faults are reason=6, detail=4, mask=8 under the legacy judgement.
+// The unobserved ADC post-read is not filled in and no test turns
+// the original log into an acceptance.
+static void test_replay_measured_gpio_range(void) {
+  const struct {
+    bool ht;
+    unsigned adc, cnt[3];
+  } cases[] = {
+      {true, 56, {253, 479, 617}},  // A01
+      {true, 56, {59, 299, 439}},   // B01
+      {false, 112, {51, 275, 407}}, // C01
+  };
+  for (unsigned i = 0; i < 3; ++i) {
+    mux_dma_observation_t o;
+    memset(&o, 0, sizeof(o));
+    o.half_flag = cases[i].ht;
+    o.full_flag = !cases[i].ht;
+    o.expected_half = cases[i].ht;
+    o.progressed = true;
+    o.adc_remaining = cases[i].adc;
+    o.compare_k = 540;
+    o.attempt_count = 3;
+    for (unsigned j = 0; j < 3; ++j) {
+      o.attempts[j] = (mux_dma_attempt_t){
+          .before = 7, .after = 7, .odt = 1, .cnt = cases[i].cnt[j]};
+    }
+    mux_dma_verdict_t v;
+    mux_dma_evaluate(&o, &v);
+    TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING, v.fault_reason);
+    TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_GPIO_RANGE, v.detail_reason);
+    TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAIL_GPIO_RANGE, v.fail_mask);
+    TEST_ASSERT_EQUAL_UINT32(8u, v.fail_mask);
+    TEST_ASSERT_EQUAL_UINT32(0u, v.gpio_normalized);
+  }
+}
+
+static void test_set_ext_attempt(mux_dma_ext_attempt_t attempts[3],
+                                 uint32_t index, uint32_t t0, uint32_t t1,
+                                 uint32_t adc_before, uint32_t adc_after,
+                                 uint32_t cnt_before, uint32_t cnt_after,
+                                 uint32_t gpio_before, uint32_t gpio_after,
+                                 uint32_t odt) {
+  attempts[index] = (mux_dma_ext_attempt_t){
+      .t0_delta = t0,
+      .t1_delta = t1,
+      .adc_before = adc_before,
+      .adc_after = adc_after,
+      .cnt_before = cnt_before,
+      .cnt_after = cnt_after,
+      .gpio_before = gpio_before,
+      .gpio_after = gpio_after,
+      .odt = odt,
+      .flags_before = MUX_DMA_EXT_FLAG_DMA1_HT | MUX_DMA_EXT_FLAG_DMA2_HT,
+      .flags_after = MUX_DMA_EXT_FLAG_DMA2_HT,
+  };
+}
+
+static void test_evaluate_ext_adc_change_and_wrap(void) {
+  mux_dma_ext_attempt_t ext[3];
+  mux_dma_ext_verdict_t nv;
+  // Consistent set: legacy and new judgement both accept.
+  mux_dma_observation_t obs = test_observation(true, 56u);
+  test_set_attempt(&obs, 0u, 8u, 8u, 0u, 20u);
+  memset(ext, 0, sizeof(ext));
+  test_set_ext_attempt(ext, 0u, 100u, 160u, 56u, 56u, 10u, 20u, 8u, 8u,
+                       0u);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_NONE, nv.verdict.fault_reason);
+  TEST_ASSERT_FALSE(nv.adc_changed);
+  TEST_ASSERT_FALSE(nv.timer_wrap_suspected);
+  TEST_ASSERT_TRUE(nv.span_valid);
+  TEST_ASSERT_EQUAL_UINT32(60u, nv.span_cycles);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_NONE, nv.retry_reasons[0]);
+  TEST_ASSERT_EQUAL_UINT32(0u, nv.time_limit_exceeded_count);
+
+  // ADC remaining moved inside the attempt: legacy (adc_before)
+  // accepts, the record-only new judgement rejects as skew.  The
+  // legacy verdict is what publication follows.
+  test_set_ext_attempt(ext, 0u, 100u, 160u, 56u, 49u, 10u, 20u, 8u, 8u,
+                       0u);
+  mux_dma_verdict_t legacy;
+  mux_dma_evaluate(&obs, &legacy);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_NONE, legacy.fault_reason);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING,
+                           nv.verdict.fault_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_ADC_GPIO_SKEW,
+                           nv.verdict.detail_reason);
+  TEST_ASSERT_TRUE(nv.adc_changed);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_ADC_CHANGED,
+                           nv.retry_reasons[0]);
+
+  // Timer count went backwards inside the attempt (wrap).
+  test_set_ext_attempt(ext, 0u, 100u, 160u, 56u, 56u, 1900u, 20u, 8u,
+                       8u, 0u);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_TRUE(nv.timer_wrap_suspected);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING,
+                           nv.verdict.fault_reason);
+  TEST_ASSERT_TRUE((nv.verdict.fail_mask & MUX_DMA_FAIL_TIMER_PHASE) !=
+                   0u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_TIMER_WRAP, nv.retry_reasons[0]);
+
+  // Span reaching one full period N: no single phase can be claimed,
+  // and the attempts past the limit are counted.
+  obs = test_observation(true, 56u);
+  test_set_attempt(&obs, 0u, 7u, 7u, 1u, 100u);
+  test_set_attempt(&obs, 1u, 7u, 7u, 1u, 300u);
+  test_set_attempt(&obs, 2u, 8u, 8u, 0u, 20u);
+  test_set_ext_attempt(ext, 0u, 0u, 100u, 56u, 56u, 90u, 100u, 7u, 7u,
+                       1u);
+  test_set_ext_attempt(ext, 1u, 200u, 300u, 56u, 56u, 290u, 300u, 7u,
+                       7u, 1u);
+  test_set_ext_attempt(ext, 2u, 1900u, 2000u, 56u, 56u, 10u, 20u, 8u,
+                       8u, 0u);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_EQUAL_UINT32(2000u, nv.span_cycles);
+  TEST_ASSERT_EQUAL_UINT32(1u, nv.time_limit_exceeded_count);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING,
+                           nv.verdict.fault_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_PHASE_MISMATCH,
+                           nv.retry_reasons[0]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_TIME_LIMIT,
+                           nv.retry_reasons[2]);
+
+  // GPIO 8 -> 7 crossing then stable 7: unstable then phase mismatch.
+  obs = test_observation(true, 56u);
+  test_set_attempt(&obs, 0u, 8u, 7u, 1u, 100u);
+  test_set_attempt(&obs, 1u, 7u, 7u, 1u, 200u);
+  test_set_ext_attempt(ext, 0u, 0u, 50u, 56u, 56u, 90u, 100u, 8u, 7u,
+                       1u);
+  test_set_ext_attempt(ext, 1u, 60u, 110u, 56u, 56u, 190u, 200u, 7u,
+                       7u, 1u);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_GPIO_UNSTABLE,
+                           nv.retry_reasons[0]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_PHASE_MISMATCH,
+                           nv.retry_reasons[1]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_GPIO_RANGE,
+                           nv.verdict.detail_reason);
+
+  // Higher-priority legacy faults are kept by the new judgement.
+  obs = test_observation(true, 56u);
+  obs.error_flag = true;
+  test_set_attempt(&obs, 0u, 8u, 8u, 0u, 20u);
+  test_set_ext_attempt(ext, 0u, 0u, 50u, 56u, 49u, 10u, 20u, 8u, 8u,
+                       0u);
+  mux_dma_evaluate_ext(&obs, ext, 1944u, &nv);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_DMA_ERROR,
+                           nv.verdict.fault_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_DMA1_ERROR,
+                           nv.verdict.detail_reason);
+}
+
+static void test_evaluate_ext_first_normal_then_seven(void) {
+  // Synthetic: first attempt normal (8/ODT0), a later read shows 7.
+  // The legacy loop accepts the first stable phase-ok attempt; a
+  // copy-time overwrite/next completion still rejects, and the new
+  // judgement records the ADC movement.  This is kept distinct from
+  // the measured all-7 replay above.
+  mux_dma_observation_t obs = test_observation(true, 56u);
+  test_set_attempt(&obs, 0u, 8u, 8u, 0u, 20u);
+  mux_dma_verdict_t v = test_evaluate(&obs);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_NONE, v.fault_reason);
+  obs.post_copy = true;
+  obs.post_ht = true;
+  v = test_evaluate(&obs);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_BOTH_FLAGS, v.fault_reason);
+  // DMA2 error racing the copy keeps GPIO-error priority.
+  obs.post_gpio_error = true;
+  v = test_evaluate(&obs);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_GPIO_DMA_ERROR, v.fault_reason);
+  // HDT missing: no progress evidence, FDT residue is not a substitute
+  // (progressed=false is the only input that matters).
+  obs = test_observation(true, 56u);
+  obs.progressed = false;
+  test_set_attempt(&obs, 0u, 8u, 8u, 0u, 20u);
+  v = test_evaluate(&obs);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_GPIO_NO_HDT, v.detail_reason);
+}
+
+static void test_fault_ext_record_lifecycle(void) {
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  // EMPTY: ext info reports EMPTY with no pages; ext page refused.
+  TEST_ASSERT_TRUE(mux_dma_command_fault_ext_info(payload));
+  TEST_ASSERT_EQUAL_UINT8(MUX_DMA_OP_FAULT_EXT_INFO, payload[1]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_EMPTY,
+                           test_get_u32(payload, 16u));
+  TEST_ASSERT_FALSE(mux_dma_command_fault_ext_page(0u, 1u, payload));
+
+  mux_dma_fault_capture_t *capture = mux_dma_fault_capture_begin();
+  TEST_ASSERT_NOT_NULL(capture);
+  capture->source = MUX_DMA_FAULT_SOURCE_DMA1_ISR;
+  capture->stage = MUX_DMA_FAULT_STAGE_JUDGEMENT;
+  capture->fault_reason = MUX_DMA_FAULT_REMAINING;
+  capture->detail_reason = MUX_DMA_DETAIL_GPIO_RANGE;
+  capture->fail_mask = MUX_DMA_FAIL_GPIO_RANGE;
+  capture->uptime_ms = 270u;
+  capture->valid_flags |= MUX_DMA_CAPTURE_VALID_ENTRY |
+                          MUX_DMA_CAPTURE_VALID_PREV_GOOD |
+                          MUX_DMA_CAPTURE_VALID_ATTEMPTS |
+                          MUX_DMA_CAPTURE_VALID_EXT_ATTEMPTS |
+                          MUX_DMA_CAPTURE_VALID_HW_JUDGEMENT |
+                          MUX_DMA_CAPTURE_VALID_NEW_VERDICT |
+                          MUX_DMA_CAPTURE_VALID_PUBLISHED_SINCE_RESTART;
+  // Entry cycle just after a 32-bit wrap; prev good just before it.
+  capture->entry_cycle = 100u;
+  capture->detect_cycle = 3496u;
+  capture->start_serial = 2u;
+  capture->prev_good_entry_cycle = 0xFFFFFF00u;
+  capture->prev_good_t0_cycle = 0xFFFFFF10u;
+  capture->prev_good_adc_after = 112u;
+  capture->prev_good_gpio_after = 8u;
+  capture->prev_good_cnt_after = 30u;
+  capture->prev_good_start_serial = 2u;
+  capture->attempt_count = 3u;
+  capture->entry_to_first_gpio_cycles = 321u;
+  for (uint32_t i = 0u; i < 3u; i++) {
+    capture->attempts[i] =
+        (mux_dma_attempt_t){.before = 7u, .after = 7u, .odt = 1u,
+                            .cnt = 51u + i * 100u};
+    test_set_ext_attempt(capture->ext_attempts, i, 200u + i * 200u,
+                         260u + i * 200u, 112u, 112u, 40u + i * 100u,
+                         51u + i * 100u, 7u, 7u, 1u);
+  }
+  capture->dma1_sts_entry = 2u;
+  capture->dma2_sts_entry = 3u;
+  capture->initial_ht_state = MUX_DMA_INITIAL_HT_INITIALIZED;
+  capture->reconfig_source = MUX_DMA_RECONFIG_SOURCE_DELAY;
+  capture->reconfig_requested_delay_us = 2u;
+  capture->reconfig_old_period_n = 1944u;
+  capture->reconfig_old_compare_k = 540u;
+  capture->reconfig_new_period_n = 1944u;
+  capture->reconfig_new_compare_k = 540u;
+  capture->published_since_restart = 1234u;
+  capture->new_verdict.verdict.fault_reason = MUX_DMA_FAULT_REMAINING;
+  capture->new_verdict.verdict.detail_reason =
+      MUX_DMA_DETAIL_GPIO_RANGE;
+  capture->new_verdict.verdict.fail_mask = MUX_DMA_FAIL_GPIO_RANGE;
+  capture->new_verdict.span_valid = true;
+  capture->new_verdict.span_cycles = 460u;
+  for (uint32_t i = 0u; i < 3u; i++) {
+    capture->new_verdict.retry_reasons[i] =
+        MUX_DMA_RETRY_PHASE_MISMATCH;
+  }
+  // Deferred packing: WRITING until pack runs (analog_task in FW).
+  mux_dma_fault_capture_defer();
+  TEST_ASSERT_TRUE(mux_dma_fault_capture_pack_pending());
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_WRITING,
+                           mux_dma_fault_record_state());
+  TEST_ASSERT_FALSE(mux_dma_command_fault_ext_page(0u, 1u, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_fault_page(0u, 1u, payload));
+  mux_dma_fault_capture_pack();
+  TEST_ASSERT_FALSE(mux_dma_fault_capture_pack_pending());
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_VALID,
+                           mux_dma_fault_record_state());
+
+  const uint32_t *fields = mux_dma_state.fault_record_fields;
+  const uint32_t *ext = mux_dma_state.fault_ext_fields;
+  // Entry delta across the cycle wrap: 100 - 0xFFFFFF00 = 356.
+  TEST_ASSERT_EQUAL_UINT32(356u, fields[MUX_DMA_FF_ENTRY_DELTA_CYCLES]);
+  TEST_ASSERT_EQUAL_UINT32(1u, ext[MUX_DMA_FE_VERSION]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_EXT_BYTES,
+                           ext[MUX_DMA_FE_BYTE_LENGTH]);
+  TEST_ASSERT_EQUAL_UINT32(100u, ext[MUX_DMA_FE_MATCH_ISR_ENTRY_CYCLE]);
+  TEST_ASSERT_EQUAL_UINT32(3496u, ext[MUX_DMA_FE_MATCH_DETECT_CYCLE]);
+  TEST_ASSERT_EQUAL_UINT32(2u, ext[MUX_DMA_FE_MATCH_START_SERIAL]);
+  TEST_ASSERT_EQUAL_UINT32(270u, ext[MUX_DMA_FE_MATCH_UPTIME_MS]);
+  TEST_ASSERT_EQUAL_UINT32(321u,
+                           ext[MUX_DMA_FE_ENTRY_TO_FIRST_GPIO_CYCLES]);
+  TEST_ASSERT_EQUAL_UINT32(112u, ext[MUX_DMA_FE_ATTEMPT0_ADC_BEFORE]);
+  TEST_ASSERT_EQUAL_UINT32(112u, ext[MUX_DMA_FE_ATTEMPT2_ADC_AFTER]);
+  TEST_ASSERT_EQUAL_UINT32(7u, ext[MUX_DMA_FE_ATTEMPT1_GPIO_BEFORE]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RETRY_PHASE_MISMATCH,
+                           ext[MUX_DMA_FE_RETRY_REASON2]);
+  TEST_ASSERT_EQUAL_UINT32(460u, ext[MUX_DMA_FE_OBSERVATION_SPAN_CYCLES]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING,
+                           ext[MUX_DMA_FE_OLD_FAULT_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING,
+                           ext[MUX_DMA_FE_NEW_FAULT_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(112u, ext[MUX_DMA_FE_PREV_GOOD_ADC_AFTER]);
+  // adc_overrun has no hardware flag: never marked valid (null).
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, (ext[MUX_DMA_FE_VALID_MASK_0 + MUX_DMA_FE_ADC_OVERRUN / 32u] >>
+           (MUX_DMA_FE_ADC_OVERRUN % 32u)) &
+              1u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_RECONFIG_SOURCE_DELAY,
+                           ext[MUX_DMA_FE_RECONFIG_SOURCE]);
+  TEST_ASSERT_EQUAL_UINT32(1234u,
+                           ext[MUX_DMA_FE_PUBLISHED_SINCE_RESTART]);
+
+  // Ext info carries match fields; pages reassemble the table.
+  TEST_ASSERT_TRUE(mux_dma_command_fault_ext_info(payload));
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_VALID,
+                           test_get_u32(payload, 16u));
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_EXT_PAGES,
+                           test_get_u32(payload, 16u + 16u));
+  TEST_ASSERT_EQUAL_UINT32(3496u, test_get_u32(payload, 16u + 28u));
+  TEST_ASSERT_EQUAL_UINT32(2u, test_get_u32(payload, 16u + 32u));
+  uint8_t assembled[MUX_DMA_FAULT_EXT_BYTES];
+  uint32_t offset = 0u;
+  for (uint16_t page = 0u; page < MUX_DMA_FAULT_EXT_PAGES; page++) {
+    TEST_ASSERT_TRUE(mux_dma_command_fault_ext_page(page, 1u, payload));
+    TEST_ASSERT_EQUAL_UINT8(MUX_DMA_OP_FAULT_EXT_PAGE, payload[1]);
+    const uint16_t data_bytes =
+        (uint16_t)(payload[6] | (payload[7] << 8u));
+    memcpy(assembled + offset, payload + MUX_DMA_PAGE_HEADER_BYTES,
+           data_bytes);
+    offset += data_bytes;
+  }
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_EXT_BYTES, offset);
+  TEST_ASSERT_EQUAL_UINT32(
+      321u,
+      test_get_u32(assembled, MUX_DMA_FE_ENTRY_TO_FIRST_GPIO_CYCLES * 4u));
+  TEST_ASSERT_FALSE(mux_dma_command_fault_ext_page(0u, 2u, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_fault_ext_page(
+      (uint16_t)MUX_DMA_FAULT_EXT_PAGES, 1u, payload));
+
+  // Secondary fault + diagnostic RESET never overwrite either table.
+  TEST_ASSERT_NULL(mux_dma_fault_capture_begin());
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.secondary_fault_count);
+  mux_dma_reset_diagnostics();
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_VALID,
+                           mux_dma_fault_record_state());
+  TEST_ASSERT_EQUAL_UINT32(3496u, ext[MUX_DMA_FE_MATCH_DETECT_CYCLE]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_DETAIL_GPIO_RANGE,
+                           fields[MUX_DMA_FF_DETAIL_REASON]);
+  // Pack with nothing WRITING is a no-op.
+  mux_dma_fault_capture_pack();
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_STATE_VALID,
+                           mux_dma_fault_record_state());
+}
+
+static void test_command_context_double_buffer(void) {
+  mux_dma_command_context_t ctx;
+  mux_dma_command_context_snapshot(&ctx);
+  TEST_ASSERT_FALSE(ctx.seen);
+  mux_dma_note_command_begin(172u, MUX_DMA_OP_FAULT_INFO, 0u, false,
+                             5000u);
+  mux_dma_command_context_snapshot(&ctx);
+  TEST_ASSERT_TRUE(ctx.seen);
+  TEST_ASSERT_TRUE(ctx.in_progress);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_OP_FAULT_INFO, ctx.op);
+  // A capture taken mid-command records in_progress and no end cycle.
+  mux_dma_fault_capture_t *capture = mux_dma_fault_capture_begin();
+  TEST_ASSERT_NOT_NULL(capture);
+  capture->fault_reason = MUX_DMA_FAULT_REMAINING;
+  capture->detail_reason = MUX_DMA_DETAIL_GPIO_RANGE;
+  mux_dma_fault_capture_pack();
+  const uint32_t *fields = mux_dma_state.fault_record_fields;
+  TEST_ASSERT_EQUAL_UINT32(1u, fields[MUX_DMA_FF_CMD_IN_PROGRESS]);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u,
+      (fields[MUX_DMA_FF_VALID_MASK_0 +
+              MUX_DMA_FF_CMD_LAST_END_CYCLE / 32u] >>
+       (MUX_DMA_FF_CMD_LAST_END_CYCLE % 32u)) &
+          1u);
+  // Writer continues on the other buffer; completed side stays whole.
+  mux_dma_note_command_end(6000u);
+  mux_dma_command_context_snapshot(&ctx);
+  TEST_ASSERT_FALSE(ctx.in_progress);
+  TEST_ASSERT_TRUE(ctx.end_valid);
+  TEST_ASSERT_EQUAL_UINT32(6000u, ctx.end_cycle);
+  TEST_ASSERT_EQUAL_UINT32(5000u, ctx.start_cycle);
+  mux_dma_note_command_begin(172u, MUX_DMA_OP_FAULT_EXT_PAGE, 3u, true,
+                             7000u);
+  mux_dma_command_context_snapshot(&ctx);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_OP_FAULT_EXT_PAGE, ctx.op);
+  TEST_ASSERT_EQUAL_UINT32(3u, ctx.page);
+  TEST_ASSERT_TRUE(ctx.page_valid);
+}
+
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_scr_masks);
@@ -652,5 +1026,10 @@ int main(void) {
   RUN_TEST(test_fault_record_lifecycle);
   RUN_TEST(test_fault_record_writing_and_snapshot_separation);
   RUN_TEST(test_fault_record_command_context);
+  RUN_TEST(test_replay_measured_gpio_range);
+  RUN_TEST(test_evaluate_ext_adc_change_and_wrap);
+  RUN_TEST(test_evaluate_ext_first_normal_then_seven);
+  RUN_TEST(test_fault_ext_record_lifecycle);
+  RUN_TEST(test_command_context_double_buffer);
   return UNITY_END();
 }

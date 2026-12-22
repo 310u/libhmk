@@ -35,9 +35,14 @@ measurement does not guarantee Raw 32 kHz / Actual 16 kHz.
 --mux-fault reads the Phase 3-C1.1 first-fault record (command 172
 FAULT_INFO/FAULT_PAGE) without any preceding QUERY/COMMIT/RESET, so a
 record kept since boot survives diagnostic resets and C0 fallback.
---fault-json PATH also writes it as JSON.  It cannot be combined with
---mux-dma or --reset.  EMPTY (no fault since boot) is reported
-explicitly; unsupported firmware or a corrupt record exits nonzero.
+When the record is VALID it also reads the Phase 3-C1.2 unit A
+extension record (ops 6/7, synchronised-observation evidence) and
+verifies it belongs to the same fault; older firmware without the
+extension and a corrupt extension are reported distinctly and never
+discard the v1 record.  --fault-json PATH also writes it as JSON.
+It cannot be combined with --mux-dma or --reset.  EMPTY (no fault
+since boot) is reported explicitly and sends no extension traffic;
+unsupported firmware or a corrupt v1 record exits nonzero.
 """
 
 import argparse
@@ -476,6 +481,125 @@ MUX_FAULT_FIELDS = (
     "reserved1",
     "reserved0",
 )
+
+
+# Phase 3-C1.2 unit A extension record (command 172 ops 6/7).  Fetched
+# only when the v1 record is VALID, with the same --mux-fault /
+# --fault-json invocation; --mux-dma traffic is unchanged.  Firmware
+# without the extension answers 255 to op 6 (unsupported, distinct
+# from corruption); either way the v1 record is kept.
+MUX_OP_FAULT_EXT_INFO = 6
+MUX_OP_FAULT_EXT_PAGE = 7
+MUX_FAULT_EXT_VERSION = 1
+MUX_FAULT_EXT_BYTES = 336
+MUX_FAULT_EXT_PAGE_COUNT = 8  # ceil(336 / 47)
+MUX_FAULT_EXT_INFO_BYTES = 40
+MUX_FAULT_EXT_FIELDS = (
+    "version",
+    "byte_length",
+    "record_id",
+    "valid_mask_0",
+    "valid_mask_1",
+    "valid_mask_2",
+    "match_isr_entry_cycle",
+    "match_detect_cycle",
+    "match_start_serial",
+    "match_uptime_ms",
+    "entry_to_first_gpio_cycles",
+    "attempt0_t0_delta",
+    "attempt0_t1_delta",
+    "attempt0_adc_before",
+    "attempt0_adc_after",
+    "attempt0_cnt_before",
+    "attempt0_cnt_after",
+    "attempt0_gpio_before",
+    "attempt0_gpio_after",
+    "attempt0_odt",
+    "attempt0_flags_before",
+    "attempt0_flags_after",
+    "attempt1_t0_delta",
+    "attempt1_t1_delta",
+    "attempt1_adc_before",
+    "attempt1_adc_after",
+    "attempt1_cnt_before",
+    "attempt1_cnt_after",
+    "attempt1_gpio_before",
+    "attempt1_gpio_after",
+    "attempt1_odt",
+    "attempt1_flags_before",
+    "attempt1_flags_after",
+    "attempt2_t0_delta",
+    "attempt2_t1_delta",
+    "attempt2_adc_before",
+    "attempt2_adc_after",
+    "attempt2_cnt_before",
+    "attempt2_cnt_after",
+    "attempt2_gpio_before",
+    "attempt2_gpio_after",
+    "attempt2_odt",
+    "attempt2_flags_before",
+    "attempt2_flags_after",
+    "retry_reason0",
+    "retry_reason1",
+    "retry_reason2",
+    "time_limit_exceeded_count",
+    "observation_span_cycles",
+    "timer_wrap_suspected",
+    "adc_changed_during_attempts",
+    "old_fault_reason",
+    "old_detail_reason",
+    "old_fail_mask",
+    "new_fault_reason",
+    "new_detail_reason",
+    "new_fail_mask",
+    "new_gpio_normalized",
+    "prev_good_t0_cycle",
+    "prev_good_adc_after",
+    "prev_good_gpio_after",
+    "prev_good_cnt_after",
+    "prev_good_start_serial",
+    "adc_overrun",
+    "adc_sts_at_judgement",
+    "dma1_sts_entry",
+    "dma1_sts_at_judgement",
+    "dma2_sts_entry",
+    "dma2_sts_at_judgement",
+    "tmr_iden_at_judgement",
+    "tmr_ists_at_judgement",
+    "tmr_ctrl1_at_judgement",
+    "adc_ctrl2_at_judgement",
+    "tmr_dma_request_enabled",
+    "adc_trigger_enabled",
+    "initial_ht_state",
+    "reconfig_source",
+    "reconfig_requested_delay_us",
+    "reconfig_old_period_n",
+    "reconfig_old_compare_k",
+    "reconfig_new_period_n",
+    "reconfig_new_compare_k",
+    "published_since_restart",
+    "delay_reconfig_in_progress",
+)
+MUX_FAULT_RETRY_REASON_NAMES = {
+    0: "NONE",
+    1: "GPIO_UNSTABLE",
+    2: "PHASE_MISMATCH",
+    3: "ADC_CHANGED",
+    4: "TIMER_WRAP",
+    5: "TIME_LIMIT",
+}
+MUX_FAULT_RECONFIG_SOURCE_NAMES = {
+    0: "UNKNOWN",
+    1: "INITIAL",
+    2: "DELAY",
+    3: "C0_RECOVERY",
+    4: "FALLBACK",
+}
+MUX_FAULT_INITIAL_HT_STATE_NAMES = {
+    0: "INITIALIZED",
+    1: "INITIAL_HT_PENDING",
+    2: "INITIAL_HT_HELD_WAIT_TC",
+}
 
 HISTOGRAM_NAMES = (
     "fast_duration",
@@ -1404,6 +1528,14 @@ def _mux_read_response(device, timeout_ms: int = 1000,
         # "unsupported".
         if op == MUX_OP_QUERY:
             raise MuxUnsupportedError()
+        if op == MUX_OP_FAULT_EXT_INFO:
+            raise ProfileError(
+                "mux_fault_ext_unsupported",
+                "firmware does not support the mux DMA fault extension "
+                f"record (command {COMMAND_GET_MUX_DMA} op "
+                f"{MUX_OP_FAULT_EXT_INFO} answered {COMMAND_UNKNOWN}); "
+                "the v1 fault record was kept.",
+            )
         if op == MUX_OP_FAULT_INFO:
             raise ProfileError(
                 "mux_fault_unsupported",
@@ -1417,6 +1549,7 @@ def _mux_read_response(device, timeout_ms: int = 1000,
             MUX_OP_COMMIT: "commit_failed",
             MUX_OP_PAGE: "page_read_failed",
             MUX_OP_FAULT_PAGE: "fault_page_read_failed",
+            MUX_OP_FAULT_EXT_PAGE: "fault_ext_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -1836,6 +1969,265 @@ def parse_mux_fault_record(data: bytes, expected_record_id: int) -> dict:
     return fields
 
 
+def parse_mux_fault_ext_info(response: bytes) -> dict:
+    """Parse a FAULT_EXT_INFO response (op 6)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_FAULT_EXT_INFO:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_FAULT_EXT_INFO})",
+        )
+    if header["data_bytes"] != MUX_FAULT_EXT_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_fault_ext_layout",
+            f"Mux DMA fault extension info data is "
+            f"{header['data_bytes']} bytes "
+            f"(expected {MUX_FAULT_EXT_INFO_BYTES})",
+        )
+    (state, version, byte_length, record_id, page_count,
+     secondary_count, current_reset_id, match_detect_cycle,
+     match_start_serial, match_isr_entry_cycle) = struct.unpack_from(
+        "<IIIIIIIIII", header["data"], 0)
+    if version != MUX_FAULT_EXT_VERSION:
+        raise ProfileError(
+            "unsupported_fault_ext_version",
+            f"Unsupported mux DMA fault extension version: {version} "
+            f"(expected {MUX_FAULT_EXT_VERSION})",
+        )
+    if state not in MUX_FAULT_STATE_NAMES:
+        raise ProfileError(
+            "corrupt_fault_ext_info",
+            f"Mux DMA fault extension state {state} is not "
+            "EMPTY/WRITING/VALID",
+        )
+    if byte_length != MUX_FAULT_EXT_BYTES or \
+            page_count != MUX_FAULT_EXT_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_fault_ext_layout",
+            f"Unsupported mux DMA fault extension layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_FAULT_EXT_BYTES} bytes, "
+            f"{MUX_FAULT_EXT_PAGE_COUNT} pages)",
+        )
+    expected_header_pages = (
+        MUX_FAULT_EXT_PAGE_COUNT if state == MUX_FAULT_STATE_VALID else 0
+    )
+    if header["page_index"] != 0 or \
+            header["page_count"] != expected_header_pages or \
+            header["snapshot_id"] != record_id or \
+            header["reset_id"] != current_reset_id:
+        raise ProfileError(
+            "corrupt_fault_ext_info",
+            "Mux DMA fault extension info header disagrees with its "
+            f"body: page={header['page_index']}/{header['page_count']} "
+            f"record_id={header['snapshot_id']} vs {record_id} "
+            f"reset_id={header['reset_id']} vs {current_reset_id}",
+        )
+    return {
+        "state": state,
+        "state_name": MUX_FAULT_STATE_NAMES[state],
+        "version": version,
+        "byte_length": byte_length,
+        "record_id": record_id,
+        "page_count": page_count,
+        "secondary_fault_count": secondary_count,
+        "current_reset_id": current_reset_id,
+        "match_detect_cycle": match_detect_cycle,
+        "match_start_serial": match_start_serial,
+        "match_isr_entry_cycle": match_isr_entry_cycle,
+    }
+
+
+def parse_mux_fault_ext_record(data: bytes, expected_record_id: int,
+                               v1_record: dict) -> dict:
+    """Parse the reassembled extension record and prove same-fault
+    identity against the v1 record (record_id alone is not identity:
+    detect cycle, start_serial and uptime must also agree, and the
+    entry cycle whenever both sides observed it)."""
+    if len(data) != MUX_FAULT_EXT_BYTES:
+        raise ProfileError(
+            "corrupt_fault_ext_record",
+            f"Mux DMA fault extension record is {len(data)} bytes "
+            f"(expected {MUX_FAULT_EXT_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_FAULT_EXT_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_FAULT_EXT_FIELDS, values))
+    if raw["version"] != MUX_FAULT_EXT_VERSION:
+        raise ProfileError(
+            "unsupported_fault_ext_version",
+            f"Unsupported mux DMA fault extension version: "
+            f"{raw['version']} (expected {MUX_FAULT_EXT_VERSION})",
+        )
+    if raw["byte_length"] != MUX_FAULT_EXT_BYTES:
+        raise ProfileError(
+            "corrupt_fault_ext_record",
+            f"Mux DMA fault extension byte_length is "
+            f"{raw['byte_length']} (expected {MUX_FAULT_EXT_BYTES})",
+        )
+    if raw["record_id"] != expected_record_id:
+        raise ProfileError(
+            "fault_ext_record_id_mismatch",
+            f"Mux DMA fault extension body id {raw['record_id']} does "
+            f"not match FAULT_EXT_INFO record_id {expected_record_id}",
+        )
+    masks = (raw["valid_mask_0"], raw["valid_mask_1"],
+             raw["valid_mask_2"])
+    fields = {}
+    for index, name in enumerate(MUX_FAULT_EXT_FIELDS):
+        observed = (masks[index // 32] >> (index % 32)) & 1
+        fields[name] = raw[name] if observed else None
+    for name in ("version", "byte_length", "record_id",
+                 "valid_mask_0", "valid_mask_1", "valid_mask_2",
+                 "match_detect_cycle", "match_start_serial",
+                 "match_uptime_ms"):
+        if fields[name] is None:
+            raise ProfileError(
+                "corrupt_fault_ext_record",
+                f"Mux DMA fault extension identity field {name} is "
+                "not marked valid",
+            )
+    mismatches = []
+    if fields["match_detect_cycle"] != v1_record.get("detect_cycle"):
+        mismatches.append(
+            f"detect_cycle ext={fields['match_detect_cycle']} "
+            f"v1={v1_record.get('detect_cycle')}")
+    if fields["match_start_serial"] != v1_record.get("start_serial"):
+        mismatches.append(
+            f"start_serial ext={fields['match_start_serial']} "
+            f"v1={v1_record.get('start_serial')}")
+    if fields["match_uptime_ms"] != v1_record.get("uptime_ms"):
+        mismatches.append(
+            f"uptime_ms ext={fields['match_uptime_ms']} "
+            f"v1={v1_record.get('uptime_ms')}")
+    if fields["match_isr_entry_cycle"] is not None and \
+            v1_record.get("isr_entry_cycle") is not None and \
+            fields["match_isr_entry_cycle"] != \
+            v1_record["isr_entry_cycle"]:
+        mismatches.append(
+            f"isr_entry_cycle ext={fields['match_isr_entry_cycle']} "
+            f"v1={v1_record['isr_entry_cycle']}")
+    if mismatches:
+        raise ProfileError(
+            "fault_ext_mismatch",
+            "Mux DMA fault extension belongs to a different fault "
+            "than the v1 record: " + "; ".join(mismatches),
+        )
+    for name, names in (
+        ("old_fault_reason", MUX_FAULT_REASON_NAMES),
+        ("old_detail_reason", MUX_FAULT_DETAIL_NAMES),
+        ("new_fault_reason", MUX_FAULT_REASON_NAMES),
+        ("new_detail_reason", MUX_FAULT_DETAIL_NAMES),
+        ("retry_reason0", MUX_FAULT_RETRY_REASON_NAMES),
+        ("retry_reason1", MUX_FAULT_RETRY_REASON_NAMES),
+        ("retry_reason2", MUX_FAULT_RETRY_REASON_NAMES),
+        ("reconfig_source", MUX_FAULT_RECONFIG_SOURCE_NAMES),
+        ("initial_ht_state", MUX_FAULT_INITIAL_HT_STATE_NAMES),
+    ):
+        if fields[name] is not None and fields[name] not in names:
+            raise ProfileError(
+                "corrupt_fault_ext_record",
+                f"Mux DMA fault extension {name}={fields[name]} is "
+                "unknown",
+            )
+    return fields
+
+
+def fetch_mux_fault_extension(device, v1_record: dict,
+                              timeout_ms: int = 1000) -> dict:
+    """Fetch the extension for an already-VALID v1 record.
+
+    Returns {"status": "ok", "info": ..., "record": ...}.  Raises
+    ProfileError with reason mux_fault_ext_unsupported for old
+    firmware and a corrupt/mismatch reason otherwise; the caller
+    keeps the v1 record in both cases.
+    """
+    send_command(device, COMMAND_GET_MUX_DMA,
+                 bytes([MUX_OP_FAULT_EXT_INFO]))
+    info = parse_mux_fault_ext_info(
+        _mux_read_response(device, timeout_ms, MUX_OP_FAULT_EXT_INFO)
+    )
+    if info["state"] != MUX_FAULT_STATE_VALID:
+        raise ProfileError(
+            "corrupt_fault_ext_info",
+            f"Mux DMA fault extension state is {info['state_name']} "
+            "while the v1 record is VALID; the pair must be "
+            "determined in the same reservation",
+        )
+    if info["record_id"] != v1_record.get("record_id"):
+        raise ProfileError(
+            "fault_ext_mismatch",
+            f"Mux DMA fault extension record_id {info['record_id']} "
+            f"does not match v1 record_id "
+            f"{v1_record.get('record_id')}",
+        )
+    if info["match_detect_cycle"] != v1_record.get("detect_cycle") or \
+            info["match_start_serial"] != v1_record.get("start_serial"):
+        raise ProfileError(
+            "fault_ext_mismatch",
+            "Mux DMA fault extension info belongs to a different "
+            f"fault: detect_cycle ext={info['match_detect_cycle']} "
+            f"v1={v1_record.get('detect_cycle')}, start_serial "
+            f"ext={info['match_start_serial']} "
+            f"v1={v1_record.get('start_serial')}",
+        )
+    pages = []
+    for page_index in range(MUX_FAULT_EXT_PAGE_COUNT):
+        payload = struct.pack(
+            "<BHI", MUX_OP_FAULT_EXT_PAGE, page_index, info["record_id"]
+        )
+        send_command(device, COMMAND_GET_MUX_DMA, payload)
+        header = parse_mux_header(
+            _mux_read_response(device, timeout_ms,
+                               MUX_OP_FAULT_EXT_PAGE)
+        )
+        if header["op"] != MUX_OP_FAULT_EXT_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Mux DMA op mismatch: got {header['op']} "
+                f"(expected {MUX_OP_FAULT_EXT_PAGE})",
+            )
+        if header["snapshot_id"] != info["record_id"]:
+            raise ProfileError(
+                "fault_ext_record_id_mismatch",
+                f"Mux DMA fault extension page {page_index} belongs "
+                f"to record {header['snapshot_id']} (expected "
+                f"{info['record_id']}); pages from different records "
+                "must not be mixed",
+            )
+        if header["page_count"] != MUX_FAULT_EXT_PAGE_COUNT:
+            raise ProfileError(
+                "page_count_mismatch",
+                f"Mux DMA fault extension page_count "
+                f"{header['page_count']} (expected "
+                f"{MUX_FAULT_EXT_PAGE_COUNT})",
+            )
+        if header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Mux DMA fault extension page missing/out of order: "
+                f"requested {page_index}, got {header['page_index']}",
+            )
+        expected_bytes = min(
+            MUX_PAGE_DATA_SIZE,
+            MUX_FAULT_EXT_BYTES - page_index * MUX_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Mux DMA fault extension page {page_index} has "
+                f"{header['data_bytes']} data bytes (expected "
+                f"{expected_bytes})",
+            )
+        pages.append(header["data"])
+    record = parse_mux_fault_ext_record(
+        b"".join(pages), info["record_id"], v1_record
+    )
+    return {"status": "ok", "info": info, "record": record}
+
+
 def fetch_mux_fault(device, timeout_ms: int = 1000,
                     writing_retries: int = MUX_FAULT_WRITING_RETRIES,
                     retry_sleep_s: float = MUX_FAULT_WRITING_RETRY_S) -> dict:
@@ -1863,8 +2255,10 @@ def fetch_mux_fault(device, timeout_ms: int = 1000,
             f"Mux DMA fault record still WRITING after "
             f"{writing_retries + 1} FAULT_INFO reads",
         )
-    result = {"info": info, "record": None}
+    result = {"info": info, "record": None, "extension": None}
     if info["state"] == MUX_FAULT_STATE_EMPTY:
+        # No extension traffic for EMPTY.
+        result["extension"] = {"status": "not_fetched_empty"}
         return result
     pages = []
     for page_index in range(MUX_FAULT_PAGE_COUNT):
@@ -1915,6 +2309,26 @@ def fetch_mux_fault(device, timeout_ms: int = 1000,
     result["record"] = parse_mux_fault_record(
         b"".join(pages), info["record_id"]
     )
+    # Extension (ops 6/7) only for a VALID v1 record.  Unsupported
+    # old firmware and corruption are distinguished, and neither
+    # discards the v1 record already fetched.
+    try:
+        result["extension"] = fetch_mux_fault_extension(
+            device, result["record"], timeout_ms
+        )
+    except ProfileError as exc:
+        status = (
+            "unsupported"
+            if exc.reason == "mux_fault_ext_unsupported"
+            else "corrupt"
+        )
+        result["extension"] = {
+            "status": status,
+            "error_reason": exc.reason,
+            "error": str(exc),
+            "info": None,
+            "record": None,
+        }
     return result
 
 
@@ -1939,7 +2353,57 @@ def mux_fault_json_obj(result: dict) -> dict:
             f"unknown({info['current_adc_start_path']})",
         ),
         "record": None,
+        "extension": None,
     }
+    extension = result.get("extension")
+    if extension is not None:
+        ext_obj = {
+            "status": extension["status"],
+            "error_reason": extension.get("error_reason"),
+            "error": extension.get("error"),
+            "record": None,
+        }
+        if extension.get("record") is not None:
+            ext_record = extension["record"]
+            ext_obj["record"] = {
+                "fields": ext_record,
+                "units": {
+                    name: _mux_fault_unit(name)
+                    for name in MUX_FAULT_EXT_FIELDS
+                },
+                "old_fault_reason_name": MUX_FAULT_REASON_NAMES.get(
+                    ext_record["old_fault_reason"],
+                    f"unknown({ext_record['old_fault_reason']})",
+                ),
+                "new_fault_reason_name": MUX_FAULT_REASON_NAMES.get(
+                    ext_record["new_fault_reason"],
+                    f"unknown({ext_record['new_fault_reason']})",
+                ),
+                "new_detail_reason_name": MUX_FAULT_DETAIL_NAMES.get(
+                    ext_record["new_detail_reason"],
+                    f"unknown({ext_record['new_detail_reason']})",
+                ),
+                "retry_reason_names": [
+                    MUX_FAULT_RETRY_REASON_NAMES.get(
+                        ext_record[f"retry_reason{i}"],
+                        f"unknown({ext_record[f'retry_reason{i}']})",
+                    )
+                    if ext_record[f"retry_reason{i}"] is not None
+                    else None
+                    for i in range(3)
+                ],
+                "reconfig_source_name":
+                    MUX_FAULT_RECONFIG_SOURCE_NAMES.get(
+                        ext_record["reconfig_source"],
+                        f"unknown({ext_record['reconfig_source']})",
+                    ),
+                "initial_ht_state_name":
+                    MUX_FAULT_INITIAL_HT_STATE_NAMES.get(
+                        ext_record["initial_ht_state"],
+                        f"unknown({ext_record['initial_ht_state']})",
+                    ),
+            }
+        obj["extension"] = ext_obj
     if record is not None:
         fail_mask = record["fail_mask"] or 0
         obj["record"] = {
@@ -2040,6 +2504,55 @@ def print_mux_fault(result: dict):
         f"published={record['published_generations']} "
         f"rejected={record['rejected_frames']}"
     )
+    extension = result.get("extension")
+    if extension is not None:
+        if extension["status"] == "ok":
+            ext = extension["record"]
+            print(
+                "  extension=ok "
+                f"entry_to_first_gpio_cycles="
+                f"{ext['entry_to_first_gpio_cycles']} "
+                f"span_cycles={ext['observation_span_cycles']} "
+                f"adc_changed={ext['adc_changed_during_attempts']} "
+                f"timer_wrap={ext['timer_wrap_suspected']} "
+                f"time_limit_exceeded="
+                f"{ext['time_limit_exceeded_count']}"
+            )
+            for i in range(3):
+                if ext[f"attempt{i}_t0_delta"] is None:
+                    continue
+                print(
+                    f"    ext attempt{i}: "
+                    f"t0={ext[f'attempt{i}_t0_delta']} "
+                    f"t1={ext[f'attempt{i}_t1_delta']} "
+                    f"adc={ext[f'attempt{i}_adc_before']}->"
+                    f"{ext[f'attempt{i}_adc_after']} "
+                    f"cnt={ext[f'attempt{i}_cnt_before']}->"
+                    f"{ext[f'attempt{i}_cnt_after']} "
+                    f"gpio={ext[f'attempt{i}_gpio_before']}->"
+                    f"{ext[f'attempt{i}_gpio_after']} "
+                    f"odt={ext[f'attempt{i}_odt']} "
+                    f"flags={ext[f'attempt{i}_flags_before']}->"
+                    f"{ext[f'attempt{i}_flags_after']} "
+                    f"retry={MUX_FAULT_RETRY_REASON_NAMES.get(ext[f'retry_reason{i}'], ext[f'retry_reason{i}'])}"
+                )
+            print(
+                f"  old_verdict={ext['old_fault_reason']}/"
+                f"{ext['old_detail_reason']} "
+                f"new_verdict={ext['new_fault_reason']}/"
+                f"{ext['new_detail_reason']} (record only) "
+                f"reconfig_source="
+                f"{MUX_FAULT_RECONFIG_SOURCE_NAMES.get(ext['reconfig_source'], ext['reconfig_source'])} "
+                f"published_since_restart="
+                f"{ext['published_since_restart']}"
+            )
+        else:
+            print(
+                f"  extension={extension['status']} "
+                f"({extension.get('error_reason')}): "
+                f"{extension.get('error')} "
+                "[v1 record kept]"
+            )
 
 
 def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:

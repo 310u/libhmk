@@ -210,7 +210,8 @@ void command_process(const uint8_t *buf) {
   {
     const bool has_page =
         in->command_id == COMMAND_GET_MUX_DMA &&
-        (buf[1] == MUX_DMA_OP_PAGE || buf[1] == MUX_DMA_OP_FAULT_PAGE);
+        (buf[1] == MUX_DMA_OP_PAGE || buf[1] == MUX_DMA_OP_FAULT_PAGE ||
+         buf[1] == MUX_DMA_OP_FAULT_EXT_PAGE);
     mux_dma_note_command_begin(
         in->command_id, buf[1],
         has_page ? (uint32_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8))
@@ -1041,6 +1042,20 @@ void command_process(const uint8_t *buf) {
           ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
       success = mux_dma_command_fault_page(page_index, expected_record_id,
                                           out_buf + 1);
+      break;
+    }
+    case MUX_DMA_OP_FAULT_EXT_INFO: {
+      success = mux_dma_command_fault_ext_info(out_buf + 1);
+      break;
+    }
+    case MUX_DMA_OP_FAULT_EXT_PAGE: {
+      const uint16_t page_index =
+          (uint16_t)((uint16_t)buf[2] | ((uint16_t)buf[3] << 8));
+      const uint32_t expected_record_id =
+          (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) |
+          ((uint32_t)buf[6] << 16) | ((uint32_t)buf[7] << 24);
+      success = mux_dma_command_fault_ext_page(page_index, expected_record_id,
+                                              out_buf + 1);
       break;
     }
     default: {

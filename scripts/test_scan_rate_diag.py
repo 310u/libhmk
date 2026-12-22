@@ -2533,12 +2533,94 @@ def mux_fault_record_bytes(**overrides):
     )
 
 
+def mux_fault_ext_record_bytes(**overrides):
+    """Synthetic extension matching mux_fault_record_bytes defaults."""
+    fields = {name: 0 for name in scan_rate_diag.MUX_FAULT_EXT_FIELDS}
+    fields.update(
+        version=1,
+        byte_length=336,
+        record_id=1,
+        match_isr_entry_cycle=1000000,
+        match_detect_cycle=1000500,
+        match_start_serial=1,
+        match_uptime_ms=6480,
+        entry_to_first_gpio_cycles=321,
+        attempt0_t0_delta=200,
+        attempt0_t1_delta=260,
+        attempt0_adc_before=56,
+        attempt0_adc_after=56,
+        attempt0_cnt_before=90,
+        attempt0_cnt_after=100,
+        attempt0_gpio_before=7,
+        attempt0_gpio_after=7,
+        attempt0_odt=1,
+        attempt0_flags_before=0x11,
+        attempt0_flags_after=0x10,
+        retry_reason0=2,
+        time_limit_exceeded_count=0,
+        observation_span_cycles=60,
+        timer_wrap_suspected=0,
+        adc_changed_during_attempts=0,
+        old_fault_reason=6,
+        old_detail_reason=4,
+        old_fail_mask=1 << 3,
+        new_fault_reason=6,
+        new_detail_reason=4,
+        new_fail_mask=1 << 3,
+        new_gpio_normalized=0,
+        prev_good_t0_cycle=984600,
+        prev_good_adc_after=112,
+        prev_good_gpio_after=8,
+        prev_good_cnt_after=30,
+        prev_good_start_serial=1,
+        adc_sts_at_judgement=0x12,
+        dma1_sts_entry=1,
+        dma1_sts_at_judgement=0,
+        dma2_sts_entry=3,
+        dma2_sts_at_judgement=2,
+        tmr_iden_at_judgement=1 << 8,
+        tmr_ists_at_judgement=0,
+        tmr_ctrl1_at_judgement=1,
+        adc_ctrl2_at_judgement=1 << 20,
+        tmr_dma_request_enabled=1,
+        adc_trigger_enabled=1,
+        initial_ht_state=0,
+        reconfig_source=1,
+        reconfig_requested_delay_us=2,
+        reconfig_old_period_n=0,
+        reconfig_old_compare_k=0,
+        reconfig_new_period_n=1944,
+        reconfig_new_compare_k=540,
+        published_since_restart=30270,
+        delay_reconfig_in_progress=0,
+    )
+    fields.update(overrides)
+    unobserved = {"adc_overrun"} | {
+        f"attempt{i}_{part}"
+        for i in (1, 2)
+        for part in ("t0_delta", "t1_delta", "adc_before", "adc_after",
+                     "cnt_before", "cnt_after", "gpio_before",
+                     "gpio_after", "odt", "flags_before", "flags_after")
+    } | {"retry_reason1", "retry_reason2"}
+    masks = [0, 0, 0]
+    for index, name in enumerate(scan_rate_diag.MUX_FAULT_EXT_FIELDS):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    fields["valid_mask_0"], fields["valid_mask_1"], \
+        fields["valid_mask_2"] = masks
+    return struct.pack(
+        "<" + "I" * len(scan_rate_diag.MUX_FAULT_EXT_FIELDS),
+        *[fields[name] & 0xFFFFFFFF
+          for name in scan_rate_diag.MUX_FAULT_EXT_FIELDS],
+    )
+
+
 class FakeMuxFaultDevice:
-    """Scripted FAULT_INFO/FAULT_PAGE device (ops 4/5 only)."""
+    """Scripted fault device (ops 4/5 v1, ops 6/7 extension)."""
 
     def __init__(self, state=2, record=None, unsupported=False,
                  writing_reads=0, current_path=1, current_reset_id=2,
-                 secondary=0):
+                 secondary=0, ext_record=None, ext_mode="ok"):
         self.state = state
         self.record = record if record is not None else mux_fault_record_bytes()
         self.unsupported = unsupported
@@ -2554,6 +2636,11 @@ class FakeMuxFaultDevice:
         self.duplicate_page = None
         self.info_version = 1
         self.info_byte_length = 384
+        self.ext_record = (ext_record if ext_record is not None
+                           else mux_fault_ext_record_bytes())
+        # ok | unsupported | corrupt_page | mismatch | missing
+        self.ext_mode = ext_mode
+        self.ext_corrupt_page = None
 
     def _info(self, state):
         record_id = 0 if state == 0 else 1
@@ -2567,6 +2654,17 @@ class FakeMuxFaultDevice:
             4, data, page_index=0,
             page_count=9 if state == 2 else 0,
             snapshot_id=record_id, reset_id=self.current_reset_id,
+        )
+
+    def _ext_info(self):
+        # Match fields mirror the synthetic v1 record defaults.
+        data = struct.pack(
+            "<IIIIIIIIII", self.state, 1, 336, 1, 8, self.secondary,
+            self.current_reset_id, 1000500, 1, 1000000,
+        )
+        return mux_response(
+            6, data, page_index=0, page_count=8, snapshot_id=1,
+            reset_id=self.current_reset_id,
         )
 
     def write(self, report):
@@ -2603,6 +2701,33 @@ class FakeMuxFaultDevice:
                 op, data, page_index=header_page, page_count=9,
                 snapshot_id=header_id, reset_id=self.current_reset_id,
                 data_bytes=data_bytes))
+        elif op == 6:
+            if self.ext_mode == "unsupported":
+                self.queue.append(bytes([255]) + bytes(63))
+            elif self.ext_mode == "missing":
+                # Extension claims EMPTY while v1 is VALID.
+                data = struct.pack(
+                    "<IIIIIIIIII", 0, 1, 336, 0, 8, self.secondary,
+                    self.current_reset_id, 0, 0, 0,
+                )
+                self.queue.append(mux_response(
+                    6, data, page_index=0, page_count=0, snapshot_id=0,
+                    reset_id=self.current_reset_id))
+            else:
+                self.queue.append(self._ext_info())
+        elif op == 7:
+            page_index, expected_id = struct.unpack_from(
+                "<HI", payload, 1)
+            assert expected_id == 1
+            header_id = expected_id
+            if self.ext_corrupt_page == page_index:
+                header_id = expected_id + 9
+            start = page_index * 47
+            data = self.ext_record[start:start + 47]
+            self.queue.append(mux_response(
+                op, data, page_index=page_index, page_count=8,
+                snapshot_id=header_id, reset_id=self.current_reset_id,
+                data_bytes=len(data)))
         else:
             raise AssertionError(f"unexpected op {op}")
         return len(report)
@@ -2622,7 +2747,7 @@ class ScanMuxFaultTest(unittest.TestCase):
         device = FakeMuxFaultDevice(state=2, secondary=3)
         result = scan_rate_diag.fetch_mux_fault(device)
         # FAULT_INFO first; no QUERY/COMMIT/RESET precedes it.
-        self.assertEqual(device.ops, [4] + [5] * 9)
+        self.assertEqual(device.ops, [4] + [5] * 9 + [6] + [7] * 8)
         record = result["record"]
         self.assertEqual(record["fault_reason"], 6)
         self.assertEqual(record["detail_reason"], 4)
@@ -2731,6 +2856,121 @@ class ScanMuxFaultTest(unittest.TestCase):
         )
         self.assertEqual(obj["record"]["units"]["entry_delta_cycles"],
                          "cycles")
+
+    def test_extension_fetch_and_json(self):
+        device = FakeMuxFaultDevice(state=2, secondary=3)
+        result = scan_rate_diag.fetch_mux_fault(device)
+        self.assertEqual(device.ops, [4] + [5] * 9 + [6] + [7] * 8)
+        ext = result["extension"]
+        self.assertEqual(ext["status"], "ok")
+        record = ext["record"]
+        self.assertEqual(record["entry_to_first_gpio_cycles"], 321)
+        self.assertEqual(record["attempt0_adc_before"], 56)
+        self.assertEqual(record["attempt0_adc_after"], 56)
+        self.assertEqual(record["attempt0_gpio_before"], 7)
+        self.assertEqual(record["old_fault_reason"], 6)
+        self.assertEqual(record["new_detail_reason"], 4)
+        # Unobserved extension fields are null, never zero.
+        self.assertIsNone(record["adc_overrun"])
+        self.assertIsNone(record["attempt1_t0_delta"])
+        self.assertIsNone(record["retry_reason1"])
+        obj = scan_rate_diag.mux_fault_json_obj(result)
+        self.assertEqual(obj["schema"], "libhmk-mux-fault-v1")
+        self.assertEqual(obj["extension"]["status"], "ok")
+        self.assertEqual(
+            obj["extension"]["record"]["fields"]
+            ["entry_to_first_gpio_cycles"], 321)
+        self.assertEqual(
+            obj["extension"]["record"]["retry_reason_names"][0],
+            "PHASE_MISMATCH")
+        self.assertEqual(
+            obj["extension"]["record"]["reconfig_source_name"],
+            "INITIAL")
+        self.assertIsNone(
+            obj["extension"]["record"]["fields"]["adc_overrun"])
+        # v1 JSON meaning is unchanged alongside the extension.
+        self.assertEqual(obj["record"]["fields"]["fault_reason"], 6)
+
+    def test_extension_unsupported_keeps_v1(self):
+        # New CLI + old firmware: op 6 answers 255.  Distinct from
+        # corruption; v1 record kept and the run succeeds.
+        device = FakeMuxFaultDevice(state=2, ext_mode="unsupported")
+        result = scan_rate_diag.fetch_mux_fault(device)
+        self.assertEqual(device.ops, [4] + [5] * 9 + [6])
+        self.assertEqual(result["record"]["fault_reason"], 6)
+        self.assertEqual(result["extension"]["status"], "unsupported")
+        self.assertEqual(result["extension"]["error_reason"],
+                         "mux_fault_ext_unsupported")
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_fault_mode(
+                FakeMuxFaultDevice(state=2, ext_mode="unsupported"),
+                self.fault_args())
+        self.assertEqual(exit_code, 0)
+        self.assertIn("extension=unsupported", stdout.getvalue())
+        self.assertIn("v1 record kept", stdout.getvalue())
+
+    def test_extension_corrupt_and_mismatch_keep_v1(self):
+        cases = []
+        device = FakeMuxFaultDevice(state=2)
+        device.ext_corrupt_page = 2
+        cases.append((device, "fault_ext_record_id_mismatch"))
+        cases.append((
+            FakeMuxFaultDevice(
+                state=2,
+                ext_record=mux_fault_ext_record_bytes(
+                    match_detect_cycle=999)),
+            "fault_ext_mismatch"))
+        cases.append((
+            FakeMuxFaultDevice(
+                state=2,
+                ext_record=mux_fault_ext_record_bytes(
+                    match_start_serial=9)),
+            "fault_ext_mismatch"))
+        cases.append((
+            FakeMuxFaultDevice(
+                state=2,
+                ext_record=mux_fault_ext_record_bytes(version=2)),
+            "unsupported_fault_ext_version"))
+        cases.append((
+            FakeMuxFaultDevice(state=2, ext_mode="missing"),
+            "corrupt_fault_ext_info"))
+        for device, reason in cases:
+            result = scan_rate_diag.fetch_mux_fault(device)
+            self.assertEqual(result["record"]["fault_reason"], 6)
+            self.assertEqual(result["extension"]["status"], "corrupt")
+            self.assertEqual(result["extension"]["error_reason"], reason)
+            obj = scan_rate_diag.mux_fault_json_obj(result)
+            self.assertEqual(obj["extension"]["status"], "corrupt")
+            self.assertEqual(obj["record"]["fields"]["detail_reason"], 4)
+
+    def test_old_cli_v1_compat(self):
+        # Old CLI + new firmware: ops 4/5 responses are byte-identical
+        # in meaning; an old CLI never sends ops 6/7 and still parses
+        # the v1 record.  Simulate by parsing only the v1 pages.
+        device = FakeMuxFaultDevice(state=2)
+        result = scan_rate_diag.fetch_mux_fault(device)
+        v1_only = {"info": result["info"], "record": result["record"]}
+        obj = scan_rate_diag.mux_fault_json_obj(v1_only)
+        self.assertEqual(obj["record"]["fields"]["gpio_remaining_raw"], 7)
+        self.assertIsNone(obj["extension"])
+
+    def test_field_tables_match_firmware_header(self):
+        # The Python field tables must mirror the C enums name for name.
+        import os
+        import re
+        header = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "include",
+            "mux_dma.h")
+        with open(header, encoding="utf-8") as f:
+            text = f.read()
+        for prefix, fields in (
+            ("MUX_DMA_FF_", scan_rate_diag.MUX_FAULT_FIELDS),
+            ("MUX_DMA_FE_", scan_rate_diag.MUX_FAULT_EXT_FIELDS),
+        ):
+            names = re.findall(rf"^\s+{prefix}([A-Z0-9_]+)(?: = \d+)?,",
+                               text, re.MULTILINE)
+            self.assertEqual([n.lower() for n in names], list(fields))
 
     def test_fault_cli_combination_rejected(self):
         # --mux-fault with --mux-dma or --reset is refused by argparse
