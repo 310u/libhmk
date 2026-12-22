@@ -229,6 +229,8 @@ const analog_scan_diagnostics_t *analog_get_scan_diagnostics(void);
 // Fill the runtime half of a command-172 snapshot (audit values and
 // counters live in mux_dma_state).
 void analog_mux_dma_snapshot_source(mux_dma_snapshot_source_t *source);
+// Current acquisition start_serial (unit B phase aggregate context).
+uint32_t analog_mux_get_start_serial(void);
 #if HMK_ADC_MUX_TIMER_DMA
 bool analog_mux_input_stopped(void);
 #endif

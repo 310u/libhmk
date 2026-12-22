@@ -42,7 +42,19 @@ extension and a corrupt extension are reported distinctly and never
 discard the v1 record.  --fault-json PATH also writes it as JSON.
 It cannot be combined with --mux-dma or --reset.  EMPTY (no fault
 since boot) is reported explicitly and sends no extension traffic;
-unsupported firmware or a corrupt v1 record exits nonzero.
+unsupported firmware or a corrupt v1 record exits nonzero.  A corrupt
+extension (extension.status=corrupt) also exits nonzero after the v1
+record and JSON are saved; unsupported extension and EMPTY exit zero.
+
+--mux-phase reads the Phase 3-C1.2 unit B1 phase-judgement aggregate
+(command 172 ops 8/9): old/new cross counts, one-step candidates,
+continuity results, adopted count (B2 experiment build), ISR/entry
+timing maxima and the first judgement mismatch.  Counters are since
+boot and survive diagnostic RESET.  Firmware without ops 8/9 answers
+255 and --mux-phase exits nonzero as unsupported; counters are never
+shown as zero for unsupported firmware, and unmeasured values are
+reported as not measured.  It is single-shot and cannot be combined
+with --mux-fault/--mux-dma/--profile/--lite/--reset.
 """
 
 import argparse
@@ -327,6 +339,14 @@ MUX_FAULT_DETAIL_NAMES = {
     17: "STARTUP",
     18: "FAULT_PENDING",
     19: "UNKNOWN",
+    20: "PHASE_CONTINUITY_UNKNOWN",
+    21: "PHASE_CONTINUITY_MISMATCH",
+    22: "PHASE_CONSECUTIVE_ONE_STEP",
+    23: "PHASE_NO_PREV_GOOD",
+    24: "PHASE_CONFIG",
+    25: "PHASE_TIME_LIMIT",
+    26: "PHASE_GLOBAL",
+    27: "PHASE_CANDIDATE_REJECTED",
 }
 MUX_FAULT_FAIL_BIT_NAMES = (
     "ADC_RANGE",
@@ -348,6 +368,13 @@ MUX_FAULT_FAIL_BIT_NAMES = (
     "PIN_CONFIG",
     "STARTUP",
     "FAULT_PENDING",
+    "PHASE_ONE_STEP_CANDIDATE",
+    "PHASE_CONTINUITY",
+    "PHASE_CONSECUTIVE_ONE_STEP",
+    "PHASE_NO_PREV_GOOD",
+    "PHASE_CONFIG",
+    "PHASE_TIME_LIMIT",
+    "PHASE_NEW_COMPLETION",
 )
 MUX_FAULT_SOURCE_NAMES = {
     0: "UNKNOWN",
@@ -600,6 +627,143 @@ MUX_FAULT_INITIAL_HT_STATE_NAMES = {
     1: "INITIAL_HT_PENDING",
     2: "INITIAL_HT_HELD_WAIT_TC",
 }
+
+# Phase 3-C1.2 unit B1 aggregate (command 172 ops 8/9).  Op 8
+# snapshots the since-boot counters; op 9 pages the fixed u32LE field
+# table.  Firmware without these ops answers 255 to op 8
+# (unsupported, distinct from corruption and from zero counters).
+MUX_OP_PHASE_SNAPSHOT = 8
+MUX_OP_PHASE_PAGE = 9
+MUX_PHASE_AGG_VERSION = 1
+MUX_PHASE_INFO_BYTES = 24
+MUX_PHASE_BLOCK_FIELDS = (
+    "old_fault_reason",
+    "old_detail_reason",
+    "old_fail_mask",
+    "new_classification",
+    "new_reject_reason",
+    "selected_attempt",
+    "attempt_count",
+    "boundary",
+    "half_flag",
+    "start_serial",
+    "entry_cycle",
+    "prev_t0_cycle",
+    "prev_t1_cycle",
+    "prev_cnt_after",
+    "prev_position",
+    "curr_t0_cycle",
+    "curr_t1_cycle",
+    "curr_cnt_after",
+    "curr_position",
+    "expected_elapsed_ticks",
+    "allowed_lo_ticks",
+    "allowed_hi_ticks",
+    "flags_before",
+    "flags_after",
+)
+MUX_PHASE_REJECT_REASON_NAMES = {
+    0: "NONE",
+    1: "ADC_UNSTABLE",
+    2: "GPIO_UNSTABLE",
+    3: "CNT_INVALID",
+    4: "TIME_LIMIT",
+    5: "ADC_RANGE",
+    6: "GPIO_RANGE",
+    7: "ODT_MISMATCH",
+    8: "TIMER_PHASE",
+    9: "CONFIG",
+    10: "NO_HDT",
+    11: "HT_TC_BOTH",
+    12: "HT_TC_MISSING",
+    13: "HT_TC_ORDER",
+    14: "DMA1_ERROR",
+    15: "DMA2_ERROR",
+    16: "FAULT_PENDING",
+    17: "NO_PREV_GOOD",
+    18: "PREV_NOT_NORMAL",
+    19: "START_SERIAL",
+    20: "NOT_INITIALIZED",
+    21: "CONTINUITY_UNKNOWN",
+    22: "CONTINUITY_MISMATCH",
+    23: "CONSECUTIVE_ONE_STEP",
+    24: "NEW_COMPLETION",
+    25: "ROUTE_STOPPED",
+    26: "ADDITIONAL_OBSERVATION",
+    27: "NOT_ALTERNATING",
+}
+MUX_PHASE_CLASS_NAMES = {
+    0: "INVALID",
+    1: "NORMAL_PRE",
+    2: "NORMAL_POST",
+    3: "ONE_STEP",
+}
+MUX_PHASE_RETRY_CATEGORY_NAMES = (
+    "gpio_unstable",
+    "adc_unstable",
+    "cnt_invalid",
+    "time_limit",
+    "phase_mismatch",
+    "global",
+    "additional_observation",
+    "one_step_extra",
+)
+# Aggregate field order (mirrors the MUX_DMA_FP_* enum in
+# include/mux_dma.h; block fields are prefixed per block).
+MUX_PHASE_FIELDS = (
+    "version",
+    "byte_length",
+    "snapshot_id",
+    "valid_mask_0",
+    "valid_mask_1",
+    "valid_mask_2",
+    "valid_mask_3",
+    "valid_mask_4",
+    "allow_one_step",
+    "legacy_comparison_active",
+    "mode",
+    "total_comparisons",
+    "both_accept",
+    "both_reject",
+    "old_only_accept",
+    "new_only_accept",
+    "additional_observation_needed",
+    "normal_selected",
+    "one_step_phase_candidates",
+    "one_step_selected",
+    "one_step_adopted",
+    "continuity_confirmed",
+    "continuity_unknown",
+    "continuity_mismatch",
+    "consecutive_one_step_rejects",
+    "max_isr_cycles",
+    "max_entry_to_first_gpio_cycles",
+    "irq_entry_interval_min_cycles",
+    "irq_entry_interval_max_cycles",
+    "irq_entry_interval_last_cycles",
+    "irq_entry_interval_bucket0",
+    "irq_entry_interval_bucket1",
+    "irq_entry_interval_bucket2",
+    "irq_entry_interval_bucket3",
+    "irq_disable_max_cycles",
+    "published_since_restart",
+    "current_start_serial",
+    "current_adc_start_path",
+    "first_mismatch_valid",
+) + tuple(
+    f"first_mismatch_{name}" for name in MUX_PHASE_BLOCK_FIELDS
+) + ("first_phase_fault_valid",) + tuple(
+    f"first_phase_fault_{name}" for name in MUX_PHASE_BLOCK_FIELDS
+) + ("last_reject_valid",) + tuple(
+    f"last_reject_{name}" for name in MUX_PHASE_BLOCK_FIELDS
+) + tuple(
+    f"retry_count_{name}" for name in MUX_PHASE_RETRY_CATEGORY_NAMES
+) + tuple(
+    f"reject_count_{MUX_PHASE_REJECT_REASON_NAMES[i].lower()}"
+    for i in range(len(MUX_PHASE_REJECT_REASON_NAMES))
+)
+MUX_PHASE_AGG_BYTES = len(MUX_PHASE_FIELDS) * 4
+MUX_PHASE_AGG_PAGE_COUNT = -(-MUX_PHASE_AGG_BYTES // MUX_PAGE_DATA_SIZE)
 
 HISTOGRAM_NAMES = (
     "fast_duration",
@@ -1536,6 +1700,15 @@ def _mux_read_response(device, timeout_ms: int = 1000,
                 f"{MUX_OP_FAULT_EXT_INFO} answered {COMMAND_UNKNOWN}); "
                 "the v1 fault record was kept.",
             )
+        if op == MUX_OP_PHASE_SNAPSHOT:
+            raise ProfileError(
+                "mux_phase_unsupported",
+                "firmware does not support the mux DMA phase aggregate "
+                f"(command {COMMAND_GET_MUX_DMA} op "
+                f"{MUX_OP_PHASE_SNAPSHOT} answered {COMMAND_UNKNOWN}); "
+                "flash a Phase 3-C1.2 unit B build. No phase counters "
+                "were treated as zero.",
+            )
         if op == MUX_OP_FAULT_INFO:
             raise ProfileError(
                 "mux_fault_unsupported",
@@ -1550,6 +1723,7 @@ def _mux_read_response(device, timeout_ms: int = 1000,
             MUX_OP_PAGE: "page_read_failed",
             MUX_OP_FAULT_PAGE: "fault_page_read_failed",
             MUX_OP_FAULT_EXT_PAGE: "fault_ext_page_read_failed",
+            MUX_OP_PHASE_PAGE: "phase_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -2553,6 +2727,320 @@ def print_mux_fault(result: dict):
                 f"{extension.get('error')} "
                 "[v1 record kept]"
             )
+
+
+def _mux_phase_signed(value):
+    return value - 0x100000000 if value >= 0x80000000 else value
+
+
+def parse_mux_phase_info(response: bytes) -> dict:
+    """Parse a PHASE_SNAPSHOT response (op 8)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_PHASE_SNAPSHOT:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_PHASE_SNAPSHOT})",
+        )
+    if header["data_bytes"] != MUX_PHASE_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_phase_layout",
+            f"Mux DMA phase info data is {header['data_bytes']} bytes "
+            f"(expected {MUX_PHASE_INFO_BYTES})",
+        )
+    version, byte_length, page_count, snapshot_id, allow, mode = \
+        struct.unpack_from("<IIIIII", header["data"], 0)
+    if version != MUX_PHASE_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_version",
+            f"Unsupported mux DMA phase aggregate version: {version} "
+            f"(expected {MUX_PHASE_AGG_VERSION})",
+        )
+    if byte_length != MUX_PHASE_AGG_BYTES or \
+            page_count != MUX_PHASE_AGG_PAGE_COUNT or \
+            header["page_count"] != MUX_PHASE_AGG_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_phase_layout",
+            f"Unsupported mux DMA phase aggregate layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_PHASE_AGG_BYTES} bytes, "
+            f"{MUX_PHASE_AGG_PAGE_COUNT} pages)",
+        )
+    if snapshot_id != header["snapshot_id"] or snapshot_id == 0:
+        raise ProfileError(
+            "corrupt_phase_info",
+            "Mux DMA phase info snapshot_id disagrees with its header",
+        )
+    if allow not in (0, 1) or mode not in MUX_MODE_LABELS:
+        raise ProfileError(
+            "corrupt_phase_info",
+            f"Mux DMA phase info allow_one_step={allow} mode={mode} "
+            "is unknown",
+        )
+    return {
+        "version": version,
+        "byte_length": byte_length,
+        "page_count": page_count,
+        "snapshot_id": snapshot_id,
+        "allow_one_step": allow,
+        "mode": mode,
+        "reset_id": header["reset_id"],
+    }
+
+
+def parse_mux_phase_record(data: bytes, info: dict) -> dict:
+    """Parse and cross-check the reassembled phase aggregate table."""
+    if len(data) != MUX_PHASE_AGG_BYTES:
+        raise ProfileError(
+            "corrupt_phase_record",
+            f"Mux DMA phase aggregate is {len(data)} bytes "
+            f"(expected {MUX_PHASE_AGG_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_PHASE_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_PHASE_FIELDS, values))
+    if raw["version"] != MUX_PHASE_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_version",
+            f"Unsupported mux DMA phase aggregate version: "
+            f"{raw['version']} (expected {MUX_PHASE_AGG_VERSION})",
+        )
+    if raw["byte_length"] != MUX_PHASE_AGG_BYTES or \
+            raw["snapshot_id"] != info["snapshot_id"] or \
+            raw["allow_one_step"] != info["allow_one_step"] or \
+            raw["mode"] != info["mode"]:
+        raise ProfileError(
+            "corrupt_phase_record",
+            "Mux DMA phase aggregate body disagrees with its info",
+        )
+    masks = [raw[f"valid_mask_{i}"] for i in range(5)]
+    fields = {}
+    for index, name in enumerate(MUX_PHASE_FIELDS):
+        observed = masks[index // 32] & (1 << (index % 32))
+        fields[name] = raw[name] if observed else None
+    # Signed block values and the selected-attempt sentinel.
+    for prefix in ("first_mismatch", "first_phase_fault", "last_reject"):
+        for name in ("prev_position", "curr_position",
+                     "expected_elapsed_ticks", "allowed_lo_ticks",
+                     "allowed_hi_ticks"):
+            key = f"{prefix}_{name}"
+            if fields[key] is not None:
+                fields[key] = _mux_phase_signed(fields[key])
+        key = f"{prefix}_selected_attempt"
+        if fields[key] == 0xFFFFFFFF:
+            fields[key] = None
+
+    def corrupt(message):
+        raise ProfileError("corrupt_phase_record", message)
+
+    if fields["allow_one_step"] not in (0, 1) or \
+            fields["legacy_comparison_active"] not in (0, 1) or \
+            fields["allow_one_step"] + \
+            fields["legacy_comparison_active"] != 1:
+        corrupt("Mux DMA phase allow/legacy flags are inconsistent")
+    if fields["legacy_comparison_active"]:
+        cross = (fields["both_accept"] + fields["both_reject"] +
+                 fields["old_only_accept"] + fields["new_only_accept"])
+        if cross != fields["total_comparisons"]:
+            corrupt(
+                f"Mux DMA phase cross counts sum to {cross}, not "
+                f"total_comparisons={fields['total_comparisons']}")
+        if fields["additional_observation_needed"] > \
+                fields["old_only_accept"]:
+            corrupt("Mux DMA phase additional-observation count "
+                    "exceeds old-only accepts")
+    if fields["one_step_selected"] > \
+            fields["one_step_phase_candidates"] or \
+            fields["one_step_adopted"] > fields["one_step_selected"] or \
+            fields["continuity_confirmed"] > \
+            fields["one_step_phase_candidates"]:
+        corrupt("Mux DMA phase one-step counts are inconsistent")
+    for prefix in ("first_mismatch", "first_phase_fault", "last_reject"):
+        valid = fields[f"{prefix}_valid"]
+        if valid not in (0, 1):
+            corrupt(f"Mux DMA phase {prefix}_valid={valid} is unknown")
+        if not valid:
+            continue
+        if fields[f"{prefix}_new_classification"] not in \
+                MUX_PHASE_CLASS_NAMES or \
+                fields[f"{prefix}_new_reject_reason"] not in \
+                MUX_PHASE_REJECT_REASON_NAMES or \
+                fields[f"{prefix}_boundary"] not in (56, 112) or \
+                fields[f"{prefix}_half_flag"] not in (0, 1) or \
+                fields[f"{prefix}_selected_attempt"] not in \
+                (None, 0, 1, 2):
+            corrupt(f"Mux DMA phase {prefix} block is inconsistent")
+    return fields
+
+
+def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
+    """Snapshot and fetch the phase aggregate (ops 8/9, no RESET)."""
+    send_command(device, COMMAND_GET_MUX_DMA,
+                 bytes([MUX_OP_PHASE_SNAPSHOT]))
+    info = parse_mux_phase_info(
+        _mux_read_response(device, timeout_ms, MUX_OP_PHASE_SNAPSHOT)
+    )
+    pages = []
+    for page_index in range(MUX_PHASE_AGG_PAGE_COUNT):
+        payload = struct.pack(
+            "<BHI", MUX_OP_PHASE_PAGE, page_index, info["snapshot_id"]
+        )
+        send_command(device, COMMAND_GET_MUX_DMA, payload)
+        header = parse_mux_header(
+            _mux_read_response(device, timeout_ms, MUX_OP_PHASE_PAGE)
+        )
+        if header["op"] != MUX_OP_PHASE_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Mux DMA op mismatch: got {header['op']} "
+                f"(expected {MUX_OP_PHASE_PAGE})",
+            )
+        if header["snapshot_id"] != info["snapshot_id"]:
+            raise ProfileError(
+                "phase_snapshot_id_mismatch",
+                f"Mux DMA phase page {page_index} belongs to snapshot "
+                f"{header['snapshot_id']} (expected "
+                f"{info['snapshot_id']}); pages from different "
+                "snapshots must not be mixed",
+            )
+        if header["page_count"] != MUX_PHASE_AGG_PAGE_COUNT or \
+                header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Mux DMA phase page missing/out of order: requested "
+                f"{page_index}, got {header['page_index']} of "
+                f"{header['page_count']}",
+            )
+        expected_bytes = min(
+            MUX_PAGE_DATA_SIZE,
+            MUX_PHASE_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Mux DMA phase page {page_index} has "
+                f"{header['data_bytes']} data bytes (expected "
+                f"{expected_bytes})",
+            )
+        pages.append(header["data"])
+    record = parse_mux_phase_record(b"".join(pages), info)
+    return {"info": info, "record": record}
+
+
+def _mux_phase_block_text(fields: dict, prefix: str) -> str:
+    if not fields[f"{prefix}_valid"]:
+        return "none"
+    get = lambda name: fields[f"{prefix}_{name}"]
+    return (
+        f"old={get('old_fault_reason')}/{get('old_detail_reason')} "
+        f"mask=0x{get('old_fail_mask'):02X} "
+        f"new_class={MUX_PHASE_CLASS_NAMES.get(
+            get('new_classification'), get('new_classification'))} "
+        f"new_reject={MUX_PHASE_REJECT_REASON_NAMES.get(
+            get('new_reject_reason'), get('new_reject_reason'))} "
+        f"selected_attempt={get('selected_attempt')} "
+        f"attempts={get('attempt_count')} boundary={get('boundary')} "
+        f"half={get('half_flag')} start_serial={get('start_serial')} "
+        f"entry_cycle={get('entry_cycle')} "
+        f"prev=[{get('prev_t0_cycle')},{get('prev_t1_cycle')}] "
+        f"prev_cnt={get('prev_cnt_after')} "
+        f"prev_pos={get('prev_position')} "
+        f"curr=[{get('curr_t0_cycle')},{get('curr_t1_cycle')}] "
+        f"curr_cnt={get('curr_cnt_after')} "
+        f"curr_pos={get('curr_position')} "
+        f"expected_ticks={get('expected_elapsed_ticks')} "
+        f"allowed_ticks=[{get('allowed_lo_ticks')},"
+        f"{get('allowed_hi_ticks')}] "
+        f"flags=0x{get('flags_before'):02X}->0x{get('flags_after'):02X}"
+    )
+
+
+def print_mux_phase(result: dict):
+    info = result["info"]
+    f = result["record"]
+    build = ("B2 experiment (one-step publication enabled)"
+             if f["allow_one_step"] else
+             "B1 comparison (old judgement publishes)")
+    print(
+        f"[mux-phase] {build} mode={mux_mode_label(f['mode'])} "
+        f"snapshot_id={info['snapshot_id']} "
+        f"current_start_serial={f['current_start_serial']} "
+        f"current_path={f['current_adc_start_path']} "
+        f"({MUX_ADC_PATH_NAMES.get(f['current_adc_start_path'], 'unknown')}) "
+        "counters=since boot (survive diagnostic RESET)"
+    )
+    print(f"  total_comparisons={f['total_comparisons']}")
+    if f["legacy_comparison_active"]:
+        print(
+            f"  both_accept={f['both_accept']} "
+            f"both_reject={f['both_reject']} "
+            f"old_only_accept={f['old_only_accept']} "
+            f"new_only_accept={f['new_only_accept']} "
+            f"additional_observation_needed="
+            f"{f['additional_observation_needed']}"
+        )
+    else:
+        print("  old/new cross counts: not measured in B2 build "
+              "(no double judgement on the success path)")
+    print(
+        f"  normal_selected={f['normal_selected']} "
+        f"one_step_phase_candidates={f['one_step_phase_candidates']} "
+        f"one_step_selected={f['one_step_selected']} "
+        f"one_step_adopted={f['one_step_adopted']} "
+        f"continuity_confirmed={f['continuity_confirmed']} "
+        f"continuity_unknown={f['continuity_unknown']} "
+        f"continuity_mismatch={f['continuity_mismatch']} "
+        f"consecutive_one_step_rejects="
+        f"{f['consecutive_one_step_rejects']}"
+    )
+    published = f["published_since_restart"]
+    print(
+        f"  published_since_restart="
+        f"{published if published is not None else 'not measured'} "
+        f"max_isr_cycles={f['max_isr_cycles']} "
+        f"max_entry_to_first_gpio_cycles="
+        f"{f['max_entry_to_first_gpio_cycles']}"
+    )
+    if f["irq_entry_interval_last_cycles"] is None:
+        print("  irq_entry_interval: not measured yet "
+              "(fewer than two mux interrupts)")
+    else:
+        print(
+            f"  irq_entry_interval_cycles min="
+            f"{f['irq_entry_interval_min_cycles']} "
+            f"max={f['irq_entry_interval_max_cycles']} "
+            f"last={f['irq_entry_interval_last_cycles']} "
+            f"buckets[<8,[8,9),[9,10),>=10 steps]="
+            f"{f['irq_entry_interval_bucket0']},"
+            f"{f['irq_entry_interval_bucket1']},"
+            f"{f['irq_entry_interval_bucket2']},"
+            f"{f['irq_entry_interval_bucket3']}"
+        )
+    irq_disable = f["irq_disable_max_cycles"]
+    print(
+        "  irq_disable_max_cycles="
+        + (str(irq_disable) if irq_disable is not None
+           else "not measured")
+    )
+    retry = [
+        f"{name}={f[f'retry_count_{name}']}"
+        for name in MUX_PHASE_RETRY_CATEGORY_NAMES
+        if f[f"retry_count_{name}"]
+    ]
+    print(f"  retry_counts: {', '.join(retry) if retry else 'none'}")
+    rejects = [
+        f"{MUX_PHASE_REJECT_REASON_NAMES[i]}="
+        f"{f[f'reject_count_{MUX_PHASE_REJECT_REASON_NAMES[i].lower()}']}"
+        for i in range(1, len(MUX_PHASE_REJECT_REASON_NAMES))
+        if f[f"reject_count_{MUX_PHASE_REJECT_REASON_NAMES[i].lower()}"]
+    ]
+    print(f"  reject_counts: {', '.join(rejects) if rejects else 'none'}")
+    print(f"  first_mismatch: "
+          f"{_mux_phase_block_text(f, 'first_mismatch')}")
+    print(f"  first_phase_fault: "
+          f"{_mux_phase_block_text(f, 'first_phase_fault')}")
+    print(f"  last_reject: {_mux_phase_block_text(f, 'last_reject')}")
 
 
 def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
@@ -5459,6 +5947,35 @@ def run_mux_fault_mode(device, args) -> int:
             json.dump(mux_fault_json_obj(result), f, indent=2)
             f.write("\n")
         print(f"[mux-fault] JSON written to {args.fault_json}")
+    extension = result.get("extension") or {}
+    if extension.get("status") == "corrupt":
+        # The v1 record and JSON are saved above; a corrupt extension
+        # is not a pass.  Unsupported extension and EMPTY exit zero.
+        print(
+            "Error: mux fault extension is corrupt "
+            f"({extension.get('error_reason')}): "
+            f"{extension.get('error')}; v1 record kept",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def run_mux_phase_mode(device, args) -> int:
+    """--mux-phase single-shot readout; returns the process exit code."""
+    try:
+        result = fetch_mux_phase(device)
+    except ProfileError as exc:
+        print(f"Error: mux phase readout failed ({exc.reason}): {exc}",
+              file=sys.stderr)
+        return 1
+    print_mux_phase(result)
+    phase_json = getattr(args, "phase_json", None)
+    if phase_json:
+        with open(phase_json, "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(f"Wrote {phase_json}")
     return 0
 
 
@@ -5558,11 +6075,25 @@ def main():
         "--mux-dma/--profile/--lite/--reset",
     )
     parser.add_argument(
+        "--mux-phase",
+        action="store_true",
+        help="Read the Phase 3-C1.2 unit B1 phase-judgement aggregate "
+        "(command 172 ops 8/9) and exit; counters are since boot. "
+        "Cannot be combined with --mux-fault/--mux-dma/--profile/"
+        "--lite/--reset",
+    )
+    parser.add_argument(
         "--fault-json",
         metavar="PATH",
         help="With --mux-fault, also write the fault record as JSON "
         "(raw integers, units, reason names, state; unobserved fields "
         "are null)",
+    )
+    parser.add_argument(
+        "--phase-json",
+        metavar="PATH",
+        help="With --mux-phase, also write the phase aggregate as JSON "
+        "(unobserved fields are null)",
     )
     parser.add_argument(
         "--task-csv",
@@ -5587,6 +6118,35 @@ def main():
         args, "mux_fault", False
     ):
         parser.error("--fault-json requires --mux-fault")
+    if getattr(args, "phase_json", None) and not getattr(
+        args, "mux_phase", False
+    ):
+        parser.error("--phase-json requires --mux-phase")
+    if getattr(args, "mux_phase", False):
+        if (
+            getattr(args, "mux_fault", False)
+            or getattr(args, "mux_dma", False)
+            or getattr(args, "profile", False)
+            or getattr(args, "lite", False)
+        ):
+            parser.error(
+                "--mux-phase cannot be combined with "
+                "--mux-fault/--mux-dma/--profile/--lite"
+            )
+        if args.reset:
+            parser.error("--mux-phase cannot be combined with --reset")
+        if args.bootloader or args.diagnostic_mode:
+            parser.error(
+                "--mux-phase cannot be combined with "
+                "--bootloader/--diagnostic-mode"
+            )
+        if args.csv or getattr(args, "task_csv", None) or args.histograms:
+            parser.error(
+                "--mux-phase cannot be combined with "
+                "--csv/--task-csv/--histograms"
+            )
+        if args.duration > 0:
+            parser.error("--mux-phase is single-shot; --duration must be 0")
     if getattr(args, "mux_fault", False):
         if (
             getattr(args, "mux_dma", False)
@@ -5664,6 +6224,12 @@ def main():
             "Diagnostic mode is "
             + ("active." if response[1] else "inactive.")
         )
+        return
+
+    if getattr(args, "mux_phase", False):
+        exit_code = run_mux_phase_mode(device, args)
+        if exit_code:
+            raise SystemExit(exit_code)
         return
 
     if getattr(args, "mux_fault", False):

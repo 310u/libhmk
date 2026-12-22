@@ -550,6 +550,19 @@ if __name__ == "__main__":
                     "-DHMK_ADC_MUX_TIMER_DMA=1",
                 ],
             ),
+            # Phase 3-C1.2 unit B2 experiment: C1 plus conditional
+            # one-step publication.  HMK_MUX_DMA_ALLOW_ONE_STEP is 0
+            # in every other build; this env is archived separately
+            # and excluded from the release ZIP.
+            (
+                "_hw_dma_mux_onestep",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_ADC_MUX_TIMER_DMA=1",
+                    "-DHMK_MUX_DMA_ALLOW_ONE_STEP=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -634,6 +647,7 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma_lite",
                     f"env:{keyboard}_matrix_16k_hw_dma_audit",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux",
+                    f"env:{keyboard}_matrix_16k_hw_dma_mux_onestep",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -916,6 +930,17 @@ if __name__ == "__main__":
         [
             "-DHMK_ADC_MUX_TIMER_DMA=1",
             "-DHMK_16K_EXPERIMENT_BOARD=1",
+        ],
+    )
+    # Same suite with the B2 experiment flag on, so the conditional-
+    # publication code paths are native-tested in both configurations.
+    pio_config["env:native_test_mux_dma_onestep"] = native_test_env(
+        "test_mux_dma",
+        "+<mux_dma.c>",
+        [
+            "-DHMK_ADC_MUX_TIMER_DMA=1",
+            "-DHMK_16K_EXPERIMENT_BOARD=1",
+            "-DHMK_MUX_DMA_ALLOW_ONE_STEP=1",
         ],
     )
     pio_config["env:native_test_adc_timing"] = native_test_env(

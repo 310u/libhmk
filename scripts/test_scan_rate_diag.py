@@ -2838,7 +2838,10 @@ class ScanMuxFaultTest(unittest.TestCase):
             isr_entry_cycle=100, prev_good_entry_cycle=0xFFFFFF00,
             entry_delta_cycles=(100 - 0xFFFFFF00) & 0xFFFFFFFF,
         )
-        device = FakeMuxFaultDevice(state=2, record=record)
+        device = FakeMuxFaultDevice(
+            state=2, record=record,
+            ext_record=mux_fault_ext_record_bytes(
+                match_isr_entry_cycle=100))
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "fault.json")
             stdout = io.StringIO()
@@ -2985,6 +2988,316 @@ class ScanMuxFaultTest(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         scan_rate_diag.main()
             self.assertNotEqual(ctx.exception.code, 0)
+
+
+
+def mux_phase_record_bytes(**overrides):
+    """Synthetic B1 aggregate: measured candidate as first mismatch."""
+    fields = {name: 0 for name in scan_rate_diag.MUX_PHASE_FIELDS}
+    fields.update(
+        version=1,
+        byte_length=scan_rate_diag.MUX_PHASE_AGG_BYTES,
+        snapshot_id=5,
+        allow_one_step=0,
+        legacy_comparison_active=1,
+        mode=1,
+        total_comparisons=479079,
+        both_accept=479078,
+        both_reject=1,
+        old_only_accept=0,
+        new_only_accept=0,
+        additional_observation_needed=0,
+        normal_selected=479078,
+        one_step_phase_candidates=1,
+        one_step_selected=0,
+        one_step_adopted=0,
+        continuity_confirmed=0,
+        continuity_unknown=1,
+        continuity_mismatch=0,
+        max_isr_cycles=900,
+        max_entry_to_first_gpio_cycles=281,
+        irq_entry_interval_min_cycles=15000,
+        irq_entry_interval_max_cycles=17449,
+        irq_entry_interval_last_cycles=17449,
+        irq_entry_interval_bucket1=479078,
+        published_since_restart=479078,
+        current_start_serial=2,
+        current_adc_start_path=1,
+        first_mismatch_valid=1,
+        first_mismatch_old_fault_reason=6,
+        first_mismatch_old_detail_reason=4,
+        first_mismatch_old_fail_mask=0x09,
+        first_mismatch_new_classification=0,
+        first_mismatch_new_reject_reason=21,  # CONTINUITY_UNKNOWN
+        first_mismatch_selected_attempt=0,
+        first_mismatch_attempt_count=3,
+        first_mismatch_boundary=56,
+        first_mismatch_half_flag=1,
+        first_mismatch_start_serial=2,
+        first_mismatch_entry_cycle=1000000,
+        first_mismatch_prev_cnt_after=167,
+        first_mismatch_prev_position=0,
+        first_mismatch_curr_t0_cycle=1000222,
+        first_mismatch_curr_t1_cycle=1000364,
+        first_mismatch_curr_cnt_after=147,
+        first_mismatch_curr_position=1,
+        first_mismatch_flags_before=0x31,
+        first_mismatch_flags_after=0x20,
+        first_phase_fault_valid=1,
+        last_reject_valid=1,
+        reject_count_continuity_unknown=1,
+    )
+    # First phase fault / last reject mirror the mismatch block here.
+    for prefix in ("first_phase_fault", "last_reject"):
+        for name in scan_rate_diag.MUX_PHASE_BLOCK_FIELDS:
+            fields[f"{prefix}_{name}"] = fields[f"first_mismatch_{name}"]
+    fields.update(overrides)
+    unobserved = {"irq_disable_max_cycles"}
+    masks = [0] * 5
+    for index, name in enumerate(scan_rate_diag.MUX_PHASE_FIELDS):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    for i in range(5):
+        fields[f"valid_mask_{i}"] = masks[i]
+    return struct.pack(
+        "<" + "I" * len(scan_rate_diag.MUX_PHASE_FIELDS),
+        *[fields[name] & 0xFFFFFFFF
+          for name in scan_rate_diag.MUX_PHASE_FIELDS],
+    )
+
+
+class FakeMuxPhaseDevice:
+    """Scripted phase-aggregate device (ops 8/9)."""
+
+    def __init__(self, record=None, unsupported=False, allow=0,
+                 corrupt_page=None):
+        self.record = (record if record is not None
+                       else mux_phase_record_bytes())
+        self.unsupported = unsupported
+        self.allow = allow
+        self.corrupt_page = corrupt_page
+        self.ops = []
+        self.queue = []
+
+    def write(self, report):
+        if self.unsupported:
+            self.queue.append(bytes([255]) + bytes(63))
+            return len(report)
+        payload = report[2:]
+        op = payload[0]
+        self.ops.append(op)
+        if op == 8:
+            data = struct.pack(
+                "<IIIIII", 1, scan_rate_diag.MUX_PHASE_AGG_BYTES,
+                scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT, 5, self.allow, 1,
+            )
+            self.queue.append(mux_response(
+                op, data, page_index=0,
+                page_count=scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT,
+                snapshot_id=5, reset_id=2))
+        elif op == 9:
+            page_index, expected_id = struct.unpack_from(
+                "<HI", payload, 1)
+            assert expected_id == 5
+            header_id = expected_id
+            if self.corrupt_page == page_index:
+                header_id = expected_id + 9
+            start = page_index * 47
+            data = self.record[start:start + 47]
+            self.queue.append(mux_response(
+                op, data, page_index=page_index,
+                page_count=scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT,
+                snapshot_id=header_id, reset_id=2,
+                data_bytes=len(data)))
+        else:
+            raise AssertionError(f"unexpected op {op}")
+        return len(report)
+
+    def read(self, size, timeout_ms):
+        return self.queue.pop(0)
+
+
+class ScanMuxPhaseTest(unittest.TestCase):
+    def phase_args(self, **overrides):
+        args = SimpleNamespace(mux_phase=True)
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        return args
+
+    def test_phase_fetch_and_print_b1(self):
+        device = FakeMuxPhaseDevice()
+        result = scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(
+            device.ops,
+            [8] + [9] * scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT)
+        record = result["record"]
+        self.assertEqual(record["total_comparisons"], 479079)
+        self.assertEqual(record["one_step_phase_candidates"], 1)
+        self.assertEqual(record["continuity_unknown"], 1)
+        self.assertEqual(record["one_step_adopted"], 0)
+        # Unmeasured values are null, never zero.
+        self.assertIsNone(record["irq_disable_max_cycles"])
+        self.assertEqual(record["first_mismatch_selected_attempt"], 0)
+        self.assertEqual(record["first_mismatch_curr_position"], 1)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_phase_mode(
+                FakeMuxPhaseDevice(), self.phase_args())
+        self.assertEqual(exit_code, 0)
+        output = stdout.getvalue()
+        self.assertIn("B1 comparison", output)
+        self.assertIn("one_step_phase_candidates=1", output)
+        self.assertIn("continuity_unknown=1", output)
+        self.assertIn("irq_disable_max_cycles=not measured", output)
+        self.assertIn("first_mismatch:", output)
+        self.assertIn("CONTINUITY_UNKNOWN", output)
+
+    def test_phase_b2_adopted_and_cross_not_measured(self):
+        record = mux_phase_record_bytes(
+            allow_one_step=1,
+            legacy_comparison_active=0,
+            both_accept=0,
+            both_reject=0,
+            one_step_selected=1,
+            one_step_adopted=1,
+            continuity_confirmed=1,
+            continuity_unknown=0,
+            reject_count_continuity_unknown=0,
+        )
+        device = FakeMuxPhaseDevice(record=record, allow=1)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            exit_code = scan_rate_diag.run_mux_phase_mode(
+                device, self.phase_args())
+        self.assertEqual(exit_code, 0)
+        output = stdout.getvalue()
+        self.assertIn("B2 experiment", output)
+        self.assertIn("one_step_adopted=1", output)
+        self.assertIn("cross counts: not measured", output)
+
+    def test_phase_json_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "phase.json")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = scan_rate_diag.run_mux_phase_mode(
+                    FakeMuxPhaseDevice(),
+                    self.phase_args(phase_json=path))
+            self.assertEqual(exit_code, 0)
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(obj["record"]["total_comparisons"], 479079)
+        self.assertIsNone(obj["record"]["irq_disable_max_cycles"])
+
+    def test_phase_unsupported_is_nonzero_not_zero(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            exit_code = scan_rate_diag.run_mux_phase_mode(
+                FakeMuxPhaseDevice(unsupported=True), self.phase_args())
+        self.assertEqual(exit_code, 1)
+        self.assertIn("mux_phase_unsupported", stderr.getvalue())
+        self.assertNotIn("total_comparisons=0", stdout.getvalue())
+
+    def test_phase_corrupt_is_nonzero(self):
+        for device, reason in (
+            (FakeMuxPhaseDevice(corrupt_page=2),
+             "phase_snapshot_id_mismatch"),
+            (FakeMuxPhaseDevice(
+                record=mux_phase_record_bytes(both_accept=1)),
+             "corrupt_phase_record"),
+            (FakeMuxPhaseDevice(
+                record=mux_phase_record_bytes(version=2)),
+             "unsupported_phase_version"),
+            (FakeMuxPhaseDevice(
+                record=mux_phase_record_bytes(one_step_adopted=9)),
+             "corrupt_phase_record"),
+        ):
+            with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.fetch_mux_phase(device)
+            self.assertEqual(ctx.exception.reason, reason)
+
+    def test_phase_field_table_matches_firmware_header(self):
+        import re
+        header = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "include",
+            "mux_dma.h")
+        with open(header, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        names = []
+        previous = ""
+        for line in lines:
+            match = re.match(r"\s+MUX_DMA_FP_([A-Z0-9_]+)", line)
+            # Skip assignment right-hand sides on continuation lines.
+            if match and not previous.rstrip().endswith("="):
+                names.append(match.group(1).lower())
+            previous = line
+        self.assertEqual(names[-1], "fields")
+        expanded = []
+        for name in names[:-1]:
+            if name.endswith("_block"):
+                prefix = name[:-len("_block")]
+                expanded.extend(
+                    f"{prefix}_{field}"
+                    for field in scan_rate_diag.MUX_PHASE_BLOCK_FIELDS)
+            elif name == "retry_counts":
+                expanded.extend(
+                    f"retry_count_{category}"
+                    for category in
+                    scan_rate_diag.MUX_PHASE_RETRY_CATEGORY_NAMES)
+            elif name == "reject_reason_counts":
+                expanded.extend(
+                    "reject_count_"
+                    + scan_rate_diag.MUX_PHASE_REJECT_REASON_NAMES[i]
+                    .lower()
+                    for i in range(
+                        len(scan_rate_diag.MUX_PHASE_REJECT_REASON_NAMES)))
+            else:
+                expanded.append(name)
+        self.assertEqual(expanded, list(scan_rate_diag.MUX_PHASE_FIELDS))
+
+    def test_phase_cli_combination_rejected(self):
+        for argv in (
+            ["scan_rate_diag.py", "--mux-phase", "--mux-fault"],
+            ["scan_rate_diag.py", "--mux-phase", "--mux-dma"],
+            ["scan_rate_diag.py", "--mux-phase", "--reset"],
+            ["scan_rate_diag.py", "--mux-phase", "--duration", "10"],
+        ):
+            with patch.object(scan_rate_diag.sys, "argv", argv):
+                with redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        scan_rate_diag.main()
+            self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_extension_corrupt_exits_nonzero_after_json(self):
+        # v1 + extension.status=corrupt is saved to JSON, then the CLI
+        # exits nonzero; unsupported extension and EMPTY exit zero.
+        device = FakeMuxFaultDevice(state=2)
+        device.ext_corrupt_page = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "fault.json")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            args = SimpleNamespace(mux_fault=True, fault_json=path)
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_mux_fault_mode(device, args)
+            self.assertEqual(exit_code, 1)
+            self.assertIn("extension is corrupt", stderr.getvalue())
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(obj["extension"]["status"], "corrupt")
+        self.assertEqual(obj["record"]["fields"]["fault_reason"], 6)
+        self.assertEqual(obj["state"], "VALID")
+
+        for device in (
+            FakeMuxFaultDevice(state=2, ext_mode="unsupported"),
+            FakeMuxFaultDevice(state=0),
+        ):
+            stdout = io.StringIO()
+            args = SimpleNamespace(mux_fault=True, fault_json=None)
+            with redirect_stdout(stdout):
+                self.assertEqual(
+                    scan_rate_diag.run_mux_fault_mode(device, args), 0)
 
 
 if __name__ == "__main__":
