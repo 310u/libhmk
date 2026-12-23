@@ -634,6 +634,13 @@ MUX_FAULT_INITIAL_HT_STATE_NAMES = {
 # (unsupported, distinct from corruption and from zero counters).
 MUX_OP_PHASE_SNAPSHOT = 8
 MUX_OP_PHASE_PAGE = 9
+# Phase 3-C1.2 unit B1.1 extension (ops 10/11).  Ops 0-9, the v1
+# fault record and the 596-byte aggregate above are unchanged;
+# firmware without the extension answers 255 to op 10, which is
+# reported as unsupported, never as zero counters.
+MUX_OP_PHASE_EXT_SNAPSHOT = 10
+MUX_OP_PHASE_EXT_PAGE = 11
+MUX_PHASE_EXT_AGG_VERSION = 1
 MUX_PHASE_AGG_VERSION = 1
 MUX_PHASE_INFO_BYTES = 24
 MUX_PHASE_BLOCK_FIELDS = (
@@ -697,6 +704,7 @@ MUX_PHASE_CLASS_NAMES = {
     1: "NORMAL_PRE",
     2: "NORMAL_POST",
     3: "ONE_STEP",
+    4: "STEP0_COMPLETE",
 }
 MUX_PHASE_RETRY_CATEGORY_NAMES = (
     "gpio_unstable",
@@ -764,6 +772,59 @@ MUX_PHASE_FIELDS = (
 )
 MUX_PHASE_AGG_BYTES = len(MUX_PHASE_FIELDS) * 4
 MUX_PHASE_AGG_PAGE_COUNT = -(-MUX_PHASE_AGG_BYTES // MUX_PAGE_DATA_SIZE)
+# B1.1 extension field order (mirrors MUX_DMA_PX_* in mux_dma.h).
+MUX_PHASE_PATH_NAMES = (
+    "normal_publish",
+    "initial_ht_held",
+    "first_fault",
+    "secondary_fault",
+    "comparison_retry",
+)
+MUX_PHASE_ENTRY_GPIO_BUCKET_UPPERS = (200, 400, 600, 800, 1200, None)
+MUX_PHASE_EXT_FIELDS = (
+    "version",
+    "byte_length",
+    "snapshot_id",
+    "valid_mask_0",
+    "valid_mask_1",
+    "valid_mask_2",
+    "allow_step0_complete",
+    "comparison_retry_enabled",
+    "step0_candidates",
+    "step0_continuity_confirmed",
+    "step0_continuity_unknown",
+    "step0_continuity_mismatch",
+    "step0_selected",
+    "step0_adopted",
+    "step0_boundary_crossed",
+    "one_step_candidates",
+    "one_step_continuity_confirmed",
+    "one_step_continuity_unknown",
+    "one_step_continuity_mismatch",
+    "one_step_selected",
+    "one_step_adopted",
+    "additional_observation_executed",
+    "additional_observation_attempts",
+    "additional_observation_recovered",
+    "additional_observation_unconfirmed",
+    "additional_observation_max_cycles",
+    "entry_gpio_count",
+    "entry_gpio_max_cycles",
+) + tuple(
+    f"entry_gpio_bucket{i}"
+    for i in range(len(MUX_PHASE_ENTRY_GPIO_BUCKET_UPPERS))
+) + tuple(
+    f"path_{name}_count" for name in MUX_PHASE_PATH_NAMES
+) + tuple(
+    f"path_{name}_max_cycles" for name in MUX_PHASE_PATH_NAMES
+) + tuple(
+    f"path_{name}_over_period" for name in MUX_PHASE_PATH_NAMES
+) + ("first_step0_valid",) + tuple(
+    f"first_step0_{name}" for name in MUX_PHASE_BLOCK_FIELDS
+)
+MUX_PHASE_EXT_AGG_BYTES = len(MUX_PHASE_EXT_FIELDS) * 4
+MUX_PHASE_EXT_AGG_PAGE_COUNT = -(
+    -MUX_PHASE_EXT_AGG_BYTES // MUX_PAGE_DATA_SIZE)
 
 HISTOGRAM_NAMES = (
     "fast_duration",
@@ -1700,6 +1761,15 @@ def _mux_read_response(device, timeout_ms: int = 1000,
                 f"{MUX_OP_FAULT_EXT_INFO} answered {COMMAND_UNKNOWN}); "
                 "the v1 fault record was kept.",
             )
+        if op == MUX_OP_PHASE_EXT_SNAPSHOT:
+            raise ProfileError(
+                "mux_phase_ext_unsupported",
+                "firmware does not support the B1.1 phase extension "
+                f"aggregate (command {COMMAND_GET_MUX_DMA} op "
+                f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered "
+                f"{COMMAND_UNKNOWN}); no extension counters were "
+                "treated as zero.",
+            )
         if op == MUX_OP_PHASE_SNAPSHOT:
             raise ProfileError(
                 "mux_phase_unsupported",
@@ -1724,6 +1794,7 @@ def _mux_read_response(device, timeout_ms: int = 1000,
             MUX_OP_FAULT_PAGE: "fault_page_read_failed",
             MUX_OP_FAULT_EXT_PAGE: "fault_ext_page_read_failed",
             MUX_OP_PHASE_PAGE: "phase_page_read_failed",
+            MUX_OP_PHASE_EXT_PAGE: "phase_ext_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -2925,7 +2996,224 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
             )
         pages.append(header["data"])
     record = parse_mux_phase_record(b"".join(pages), info)
-    return {"info": info, "record": record}
+    result = {"info": info, "record": record}
+    try:
+        result["ext"] = fetch_mux_phase_ext(device, info, timeout_ms)
+    except ProfileError as exc:
+        # Corruption: keep what was obtained for the JSON save and
+        # still fail (nonzero exit), per the B1.1 instruction.
+        result["ext"] = {"status": "corrupt", "reason": exc.reason,
+                         "error": str(exc)}
+        exc.partial = result
+        raise
+    return result
+
+def _mux_phase_entry_gpio_quantile(fields, fraction):
+    """Bucket upper bound at a quantile, or None if unmeasured/open."""
+    count = fields.get("entry_gpio_count") or 0
+    if not count:
+        return None
+    target = max(1, int(count * fraction + 0.999999))
+    seen = 0
+    for i, upper in enumerate(MUX_PHASE_ENTRY_GPIO_BUCKET_UPPERS):
+        seen += fields.get(f"entry_gpio_bucket{i}") or 0
+        if seen >= target:
+            return upper
+    return None
+
+
+def parse_mux_phase_ext_info(response: bytes, phase_info: dict) -> dict:
+    """Parse a PHASE_EXT_SNAPSHOT response (op 10)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_PHASE_EXT_SNAPSHOT:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_PHASE_EXT_SNAPSHOT})",
+        )
+    if header["data_bytes"] != MUX_PHASE_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_phase_ext_layout",
+            f"Mux DMA phase ext info data is {header['data_bytes']} "
+            f"bytes (expected {MUX_PHASE_INFO_BYTES})",
+        )
+    version, byte_length, page_count, snapshot_id, allow, mode = \
+        struct.unpack_from("<IIIIII", header["data"], 0)
+    if version != MUX_PHASE_EXT_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_ext_version",
+            f"Unsupported mux DMA phase ext version: {version} "
+            f"(expected {MUX_PHASE_EXT_AGG_VERSION})",
+        )
+    if byte_length != MUX_PHASE_EXT_AGG_BYTES or \
+            page_count != MUX_PHASE_EXT_AGG_PAGE_COUNT or \
+            header["page_count"] != MUX_PHASE_EXT_AGG_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_phase_ext_layout",
+            f"Unsupported mux DMA phase ext layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_PHASE_EXT_AGG_BYTES} bytes, "
+            f"{MUX_PHASE_EXT_AGG_PAGE_COUNT} pages)",
+        )
+    if snapshot_id != header["snapshot_id"] or snapshot_id == 0 or \
+            snapshot_id != phase_info["snapshot_id"]:
+        raise ProfileError(
+            "corrupt_phase_ext_info",
+            "Mux DMA phase ext snapshot_id disagrees with the phase "
+            f"snapshot ({snapshot_id} != {phase_info['snapshot_id']}); "
+            "snapshots must not be mixed",
+        )
+    if allow not in (0, 1) or mode != phase_info["mode"]:
+        raise ProfileError(
+            "corrupt_phase_ext_info",
+            f"Mux DMA phase ext allow_step0_complete={allow} "
+            f"mode={mode} is inconsistent",
+        )
+    return {
+        "version": version,
+        "byte_length": byte_length,
+        "page_count": page_count,
+        "snapshot_id": snapshot_id,
+        "allow_step0_complete": allow,
+        "mode": mode,
+        "reset_id": header["reset_id"],
+    }
+
+
+def parse_mux_phase_ext_record(data: bytes, info: dict) -> dict:
+    """Parse and cross-check the reassembled B1.1 extension table."""
+    if len(data) != MUX_PHASE_EXT_AGG_BYTES:
+        raise ProfileError(
+            "corrupt_phase_ext_record",
+            f"Mux DMA phase ext aggregate is {len(data)} bytes "
+            f"(expected {MUX_PHASE_EXT_AGG_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_PHASE_EXT_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_PHASE_EXT_FIELDS, values))
+    if raw["version"] != MUX_PHASE_EXT_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_ext_version",
+            f"Unsupported mux DMA phase ext version: {raw['version']} "
+            f"(expected {MUX_PHASE_EXT_AGG_VERSION})",
+        )
+    if raw["byte_length"] != MUX_PHASE_EXT_AGG_BYTES or \
+            raw["snapshot_id"] != info["snapshot_id"] or \
+            raw["allow_step0_complete"] != info["allow_step0_complete"]:
+        raise ProfileError(
+            "corrupt_phase_ext_record",
+            "Mux DMA phase ext body disagrees with its info",
+        )
+    masks = [raw[f"valid_mask_{i}"] for i in range(3)]
+    fields = {}
+    for index, name in enumerate(MUX_PHASE_EXT_FIELDS):
+        observed = masks[index // 32] & (1 << (index % 32))
+        fields[name] = raw[name] if observed else None
+    for name in ("prev_position", "curr_position",
+                 "expected_elapsed_ticks", "allowed_lo_ticks",
+                 "allowed_hi_ticks"):
+        key = f"first_step0_{name}"
+        if fields[key] is not None:
+            fields[key] = _mux_phase_signed(fields[key])
+    if fields["first_step0_selected_attempt"] == 0xFFFFFFFF:
+        fields["first_step0_selected_attempt"] = None
+
+    def corrupt(message):
+        raise ProfileError("corrupt_phase_ext_record", message)
+
+    for prefix in ("step0", "one_step"):
+        if fields[f"{prefix}_selected"] > \
+                fields[f"{prefix}_candidates"] or \
+                fields[f"{prefix}_adopted"] > \
+                fields[f"{prefix}_selected"]:
+            corrupt(f"Mux DMA phase ext {prefix} counts are "
+                    "inconsistent")
+    if fields["additional_observation_recovered"] + \
+            fields["additional_observation_unconfirmed"] > \
+            fields["additional_observation_executed"]:
+        corrupt("Mux DMA phase ext additional-observation counts "
+                "are inconsistent")
+    buckets = sum(fields[f"entry_gpio_bucket{i}"]
+                  for i in range(len(MUX_PHASE_ENTRY_GPIO_BUCKET_UPPERS)))
+    if buckets != fields["entry_gpio_count"]:
+        corrupt("Mux DMA phase ext entry-GPIO buckets do not sum "
+                "to the count")
+    if fields["first_step0_valid"] not in (0, 1):
+        corrupt("Mux DMA phase ext first_step0_valid is unknown")
+    fields["entry_gpio_median_bucket_upper_cycles"] = \
+        _mux_phase_entry_gpio_quantile(fields, 0.5)
+    fields["entry_gpio_p99_bucket_upper_cycles"] = \
+        _mux_phase_entry_gpio_quantile(fields, 0.99)
+    return fields
+
+
+def fetch_mux_phase_ext(device, phase_info: dict,
+                        timeout_ms: int = 1000) -> dict:
+    """Fetch the B1.1 extension (ops 10/11) for a phase snapshot.
+
+    Old firmware answering 255 to op 10 is reported as unsupported
+    (distinct from corruption); any other failure raises, with the
+    already-obtained phase result attached by the caller.
+    """
+    send_command(device, COMMAND_GET_MUX_DMA,
+                 bytes([MUX_OP_PHASE_EXT_SNAPSHOT]))
+    try:
+        response = _mux_read_response(
+            device, timeout_ms, MUX_OP_PHASE_EXT_SNAPSHOT)
+    except ProfileError as exc:
+        if exc.reason == "mux_phase_ext_unsupported":
+            return {"status": "unsupported"}
+        raise
+    info = parse_mux_phase_ext_info(response, phase_info)
+    pages = []
+    for page_index in range(MUX_PHASE_EXT_AGG_PAGE_COUNT):
+        payload = struct.pack(
+            "<BHI", MUX_OP_PHASE_EXT_PAGE, page_index,
+            info["snapshot_id"],
+        )
+        send_command(device, COMMAND_GET_MUX_DMA, payload)
+        header = parse_mux_header(
+            _mux_read_response(device, timeout_ms,
+                               MUX_OP_PHASE_EXT_PAGE)
+        )
+        if header["op"] != MUX_OP_PHASE_EXT_PAGE:
+            raise ProfileError(
+                "op_mismatch",
+                f"Mux DMA op mismatch: got {header['op']} "
+                f"(expected {MUX_OP_PHASE_EXT_PAGE})",
+            )
+        if header["snapshot_id"] != info["snapshot_id"]:
+            raise ProfileError(
+                "phase_ext_snapshot_id_mismatch",
+                f"Mux DMA phase ext page {page_index} belongs to "
+                f"snapshot {header['snapshot_id']} (expected "
+                f"{info['snapshot_id']}); pages from different "
+                "snapshots must not be mixed",
+            )
+        if header["page_count"] != MUX_PHASE_EXT_AGG_PAGE_COUNT or \
+                header["page_index"] != page_index:
+            raise ProfileError(
+                "page_missing",
+                f"Mux DMA phase ext page missing/out of order: "
+                f"requested {page_index}, got {header['page_index']} "
+                f"of {header['page_count']}",
+            )
+        expected_bytes = min(
+            MUX_PAGE_DATA_SIZE,
+            MUX_PHASE_EXT_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
+        )
+        if header["data_bytes"] != expected_bytes:
+            raise ProfileError(
+                "page_short",
+                f"Mux DMA phase ext page {page_index} has "
+                f"{header['data_bytes']} data bytes (expected "
+                f"{expected_bytes})",
+            )
+        pages.append(header["data"])
+    record = parse_mux_phase_ext_record(b"".join(pages), info)
+    return {"status": "ok", "info": info, "record": record}
+
 
 
 def _mux_phase_block_text(fields: dict, prefix: str) -> str:
@@ -3041,6 +3329,48 @@ def print_mux_phase(result: dict):
     print(f"  first_phase_fault: "
           f"{_mux_phase_block_text(f, 'first_phase_fault')}")
     print(f"  last_reject: {_mux_phase_block_text(f, 'last_reject')}")
+    ext = result.get("ext") or {"status": "unsupported"}
+    if ext["status"] != "ok":
+        print(f"  phase_ext: {ext['status']} "
+              "(B1.1 extension counters not measured)")
+        return
+    e = ext["record"]
+    print(
+        f"  phase_ext allow_step0_complete={e['allow_step0_complete']} "
+        f"comparison_retry_enabled={e['comparison_retry_enabled']} "
+        f"step0_candidates={e['step0_candidates']} "
+        f"step0_confirmed={e['step0_continuity_confirmed']} "
+        f"step0_unknown={e['step0_continuity_unknown']} "
+        f"step0_mismatch={e['step0_continuity_mismatch']} "
+        f"step0_selected={e['step0_selected']} "
+        f"step0_adopted={e['step0_adopted']} "
+        f"step0_boundary_crossed={e['step0_boundary_crossed']}"
+    )
+    print(
+        f"  one_step confirmed={e['one_step_continuity_confirmed']} "
+        f"unknown={e['one_step_continuity_unknown']} "
+        f"mismatch={e['one_step_continuity_mismatch']} "
+        f"additional_observation executed="
+        f"{e['additional_observation_executed']} attempts="
+        f"{e['additional_observation_attempts']} recovered="
+        f"{e['additional_observation_recovered']} unconfirmed="
+        f"{e['additional_observation_unconfirmed']} max_cycles="
+        f"{e['additional_observation_max_cycles']}"
+    )
+    print(
+        f"  entry_to_first_gpio count={e['entry_gpio_count']} "
+        f"median_bucket<={e['entry_gpio_median_bucket_upper_cycles']} "
+        f"p99_bucket<={e['entry_gpio_p99_bucket_upper_cycles']} "
+        f"max={e['entry_gpio_max_cycles']} buckets="
+        + ",".join(str(e[f"entry_gpio_bucket{i}"]) for i in range(6))
+    )
+    for name in MUX_PHASE_PATH_NAMES:
+        print(
+            f"  path {name}: count={e[f'path_{name}_count']} "
+            f"max_cycles={e[f'path_{name}_max_cycles']} "
+            f"over_period={e[f'path_{name}_over_period']}"
+        )
+    print(f"  first_step0: {_mux_phase_block_text(e, 'first_step0')}")
 
 
 def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
@@ -5968,6 +6298,13 @@ def run_mux_phase_mode(device, args) -> int:
     except ProfileError as exc:
         print(f"Error: mux phase readout failed ({exc.reason}): {exc}",
               file=sys.stderr)
+        partial = getattr(exc, "partial", None)
+        phase_json = getattr(args, "phase_json", None)
+        if partial is not None and phase_json:
+            with open(phase_json, "w", encoding="utf-8") as f:
+                json.dump(partial, f, indent=2, sort_keys=True)
+                f.write("\n")
+            print(f"Wrote {phase_json} (partial, corrupt extension)")
         return 1
     print_mux_phase(result)
     phase_json = getattr(args, "phase_json", None)

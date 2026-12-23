@@ -1015,7 +1015,7 @@ static mux_dma_phase_attempt_t test_phase_attempts[3];
 static void test_phase_setup(bool half) {
   TEST_ASSERT_TRUE(mux_dma_phase_config_init(
       &test_phase_config, 1944u, 540u, 27000000u, 216000000u,
-      216000000u, MUX_DMA_LANES, MUX_DMA_STEPS));
+      216000000u, 1u, MUX_DMA_LANES, MUX_DMA_STEPS));
   TEST_ASSERT_TRUE(test_phase_config.valid);
   TEST_ASSERT_TRUE(test_phase_config.proven_config);
   memset(&test_phase_context, 0, sizeof(test_phase_context));
@@ -1206,7 +1206,8 @@ static void test_phase_boundary_matrix(void) {
       {true, 50, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_NONE, 2},
       {true, 56, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_NONE, 2},
       {false, 106, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_NONE, 2},
-      {true, 49, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_ADC_RANGE, 0},
+      // B-7/G=8/ODT=0 before the STEP0 earliest bound: too early.
+      {true, 49, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_TIMER_PHASE, 0},
       {true, 57, 8, 0, 10, 20, MUX_DMA_PHASE_REJECT_ADC_RANGE, 0},
       {true, 56, 8, 7, 10, 20, MUX_DMA_PHASE_REJECT_ODT_MISMATCH, 0},
       {true, 56, 6, 2, 10, 20, MUX_DMA_PHASE_REJECT_GPIO_RANGE, 0},
@@ -1418,7 +1419,7 @@ static void test_phase_one_step_extra_conditions(void) {
   test_phase_setup(true);
   TEST_ASSERT_TRUE(mux_dma_phase_config_init(
       &test_phase_config, 2000u, 540u, 27000000u, 216000000u,
-      216000000u, MUX_DMA_LANES, MUX_DMA_STEPS));
+      216000000u, 1u, MUX_DMA_LANES, MUX_DMA_STEPS));
   TEST_ASSERT_FALSE(test_phase_config.proven_config);
   test_phase_set_candidate(0u, true);
   selection = test_phase_select();
@@ -1449,7 +1450,7 @@ static void test_phase_clock_conversion_and_wrap(void) {
   test_phase_setup(true);
   TEST_ASSERT_TRUE(mux_dma_phase_config_init(
       &test_phase_config, 1944u, 540u, 27000000u, 216000000u,
-      108000000u, MUX_DMA_LANES, MUX_DMA_STEPS));
+      108000000u, 1u, MUX_DMA_LANES, MUX_DMA_STEPS));
   TEST_ASSERT_EQUAL_UINT32(3887u, test_phase_config.one_step_max_cycles);
   test_phase_context.prev_t0_cycle = 0u;
   test_phase_context.prev_t1_cycle = 200u;
@@ -1475,11 +1476,11 @@ static void test_phase_clock_conversion_and_wrap(void) {
   // Invalid configurations are refused at init.
   mux_dma_phase_config_t config;
   TEST_ASSERT_FALSE(mux_dma_phase_config_init(
-      &config, 1944u, 540u, 27000000u, 0u, 216000000u, 7u, 8u));
+      &config, 1944u, 540u, 27000000u, 0u, 216000000u, 1u, 7u, 8u));
   TEST_ASSERT_FALSE(mux_dma_phase_config_init(
-      &config, 540u, 540u, 27000000u, 216000000u, 216000000u, 7u, 8u));
+      &config, 540u, 540u, 27000000u, 216000000u, 216000000u, 1u, 7u, 8u));
   TEST_ASSERT_FALSE(mux_dma_phase_config_init(
-      &config, 1944u, 540u, 27000000u, 216000000u, 1000000u, 7u, 8u));
+      &config, 1944u, 540u, 27000000u, 216000000u, 1000000u, 1u, 7u, 8u));
 }
 
 static void test_evaluate_ext_invalid_attempt_discarded(void) {
@@ -1591,8 +1592,8 @@ static void test_phase_aggregate_and_snapshot(void) {
   test_phase_set_attempt(0u, 100u, 200u, 56u, 7u, 1u, 77u, 147u);
   test_phase_note(false, true, 4000u);
 
-  mux_dma_phase_note_isr_time(900u, 281u);
-  mux_dma_phase_note_isr_time(700u, 100u);
+  mux_dma_phase_note_isr_time(900u, 281u, MUX_DMA_PHASE_PATH_NORMAL_PUBLISH);
+  mux_dma_phase_note_isr_time(700u, 100u, MUX_DMA_PHASE_PATH_FIRST_FAULT);
   mux_dma_phase_note_entry_interval(15552u, 1u);
   mux_dma_phase_note_entry_interval(17449u, 1u);
   mux_dma_phase_note_entry_interval(10000u, 0u);
@@ -1730,7 +1731,7 @@ static void test_staging_transaction(void) {
   mux_dma_stage_completed_half(buffer);
   TEST_ASSERT_TRUE(mux_dma_staging_valid());
   TEST_ASSERT_TRUE(
-      mux_dma_commit_staged(false, test_publish_store, &reader));
+      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_NORMAL_POST, test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(1u, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(1u, reader.store_count);
   TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.published_generations);
@@ -1750,7 +1751,7 @@ static void test_staging_transaction(void) {
   }
   mux_dma_stage_completed_half(buffer + MUX_DMA_HALF_HALFWORDS);
   TEST_ASSERT_TRUE(
-      mux_dma_commit_staged(true, test_publish_store, &reader));
+      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_ONE_STEP, test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(2u, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_state.published_generations);
   TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_published_since_restart());
@@ -1774,13 +1775,302 @@ static void test_staging_transaction(void) {
   mux_dma_discard_staged(); // guard failure path
   TEST_ASSERT_FALSE(mux_dma_staging_valid());
   TEST_ASSERT_FALSE(
-      mux_dma_commit_staged(true, test_publish_store, &reader));
+      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_ONE_STEP, test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(generation_before, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(published_before,
                            mux_dma_state.published_generations);
   TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_one_step_adopted);
   TEST_ASSERT_EQUAL_UINT16_ARRAY(&reader_before[0][0], &reader.frame[0][0],
                                  MUX_DMA_HALF_HALFWORDS);
+}
+
+
+// --- Phase 3-C1.2 unit B1.1 -------------------------------------------------
+
+static void test_b11_A01_tc_end_of_step(void) {
+  // Instruction section 5 reproduction: TC, B=112, ADC 105 stable,
+  // GPIO 8, ODT 0, CNT 1873->1939, previous interval unconfirmed.
+  // Legacy judgement keeps rejecting; the comparison side now sees
+  // a STEP0_COMPLETE candidate with continuity unknown, no adoption.
+  test_phase_setup(false); // TC, B=112
+  test_phase_context.prev_valid = true;
+  test_phase_context.prev_published_normal = false;
+  test_phase_context.prev_position_valid = false;
+  test_phase_context.prev_time_valid = false;
+  test_phase_context.prev_t0_cycle = 0u;
+  test_phase_context.prev_t1_cycle = 0u;
+  test_phase_set_attempt(0u, 58299129u, 58299275u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  mux_dma_observation_t obs;
+  memset(&obs, 0, sizeof(obs));
+  obs.full_flag = true;
+  obs.expected_half = false;
+  obs.progressed = true;
+  obs.adc_remaining = 105u;
+  obs.compare_k = 540u;
+  obs.attempt_count = 1u;
+  obs.attempts[0] = (mux_dma_attempt_t){
+      .before = 8u, .after = 8u, .odt = 0u, .cnt = 1939u};
+  mux_dma_verdict_t legacy;
+  mux_dma_evaluate(&obs, &legacy);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_REMAINING, legacy.fault_reason);
+
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_FALSE(selection.accepted);
+  TEST_ASSERT_TRUE(selection.phase_candidate);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_STEP0_COMPLETE,
+                           selection.candidate_classification);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_STEP0_COMPLETE,
+                           selection.classification);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CONTINUITY_UNKNOWN,
+                           selection.continuity_status);
+  TEST_ASSERT_TRUE(selection.observed_valid);
+  TEST_ASSERT_EQUAL_UINT32(0u, selection.observed_attempt);
+  TEST_ASSERT_FALSE(selection.selected_valid);
+}
+
+static void test_b11_step0_continuity(void) {
+  // Synthetic TC=105 and HT=49, G=8, ODT=0, CNT 1873->1939 with a
+  // confirmed previous interval: confirmed candidate, position 0.
+  // B1.1 adoption stays a comparison result (allow flag off).
+  for (uint32_t i = 0u; i < 2u; i++) {
+    const bool half = i == 0u;
+    test_phase_setup(half);
+    test_phase_context.prev_cnt_after = 801u;
+    test_phase_context.prev_t0_cycle = 1000u;
+    test_phase_context.prev_t1_cycle = 1100u;
+    test_phase_set_attempt(0u, 17700u, 17846u, half ? 49u : 105u, 8u,
+                           0u, 1873u, 1939u);
+    mux_dma_phase_selection_t selection = test_phase_select();
+    TEST_ASSERT_TRUE(selection.accepted);
+    TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_STEP0_COMPLETE,
+                             selection.classification);
+    TEST_ASSERT_EQUAL_INT32(0, selection.position);
+    TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CONTINUITY_CONFIRMED,
+                             selection.continuity_status);
+    // (8 + 0 - 0) * 1944 + 1939 - 801 = 16690, inside [16600, 16846].
+    TEST_ASSERT_EQUAL_INT32(16690, selection.expected_elapsed_ticks);
+    TEST_ASSERT_EQUAL_INT32(16600, selection.allowed_lo_ticks);
+    TEST_ASSERT_EQUAL_INT32(16846, selection.allowed_hi_ticks);
+    TEST_ASSERT_FALSE(test_phase_context.allow_step0_complete);
+  }
+  // Shifting the current interval by one step breaks continuity.
+  test_phase_setup(false);
+  test_phase_context.prev_cnt_after = 801u;
+  test_phase_context.prev_t0_cycle = 1000u;
+  test_phase_context.prev_t1_cycle = 1100u;
+  test_phase_set_attempt(0u, 17700u + 1944u, 17846u + 1944u, 105u, 8u,
+                         0u, 1873u, 1939u);
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_FALSE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CONTINUITY_MISMATCH,
+                           selection.continuity_status);
+  // Tail confirmation showing a crossed boundary: candidate kept,
+  // continuity unknown, never confirmed.
+  test_phase_setup(false);
+  test_phase_context.prev_cnt_after = 801u;
+  test_phase_context.prev_t0_cycle = 1000u;
+  test_phase_context.prev_t1_cycle = 1100u;
+  test_phase_set_attempt(0u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  test_phase_attempts[0].tail_valid = true;
+  test_phase_attempts[0].tail_cnt = 12u;
+  test_phase_attempts[0].tail_gpio = 7u;
+  selection = test_phase_select();
+  TEST_ASSERT_FALSE(selection.accepted);
+  TEST_ASSERT_TRUE(selection.boundary_crossed);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CONTINUITY_UNKNOWN,
+                           selection.continuity_status);
+}
+
+static void test_b11_step0_negatives_and_normals(void) {
+  // Each condition varied alone: no STEP0 rescue.
+  const struct {
+    uint32_t adc, gpio, odt, cnt_before, cnt_after, reject;
+  } cases[] = {
+      {105, 8, 0, 1659, 1700, MUX_DMA_PHASE_REJECT_TIMER_PHASE},
+      {105, 8, 1, 1873, 1939, MUX_DMA_PHASE_REJECT_ODT_MISMATCH},
+      {104, 8, 0, 1873, 1939, MUX_DMA_PHASE_REJECT_ADC_RANGE}, // B-8
+      {112, 7, 1, 77, 147, MUX_DMA_PHASE_REJECT_ADC_RANGE},    // A01
+  };
+  for (uint32_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    test_phase_setup(false);
+    test_phase_set_attempt(0u, 17700u, 17846u, cases[i].adc,
+                           cases[i].gpio, cases[i].odt,
+                           cases[i].cnt_before, cases[i].cnt_after);
+    mux_dma_phase_selection_t selection = test_phase_select();
+    TEST_ASSERT_FALSE(selection.accepted);
+    TEST_ASSERT_FALSE(selection.phase_candidate);
+    TEST_ASSERT_EQUAL_UINT32(cases[i].reject, selection.reject_reason);
+  }
+  // Clock / sample-time mismatch excludes the new candidate.
+  test_phase_setup(false);
+  TEST_ASSERT_TRUE(mux_dma_phase_config_init(
+      &test_phase_config, 1944u, 540u, 27000000u, 216000000u,
+      108000000u, 1u, MUX_DMA_LANES, MUX_DMA_STEPS));
+  TEST_ASSERT_FALSE(test_phase_config.step0_proven_config);
+  test_phase_set_attempt(0u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_REJECT_CONFIG,
+                           test_phase_select().reject_reason);
+  test_phase_setup(false);
+  TEST_ASSERT_TRUE(mux_dma_phase_config_init(
+      &test_phase_config, 1944u, 540u, 27000000u, 216000000u,
+      216000000u, 2u, MUX_DMA_LANES, MUX_DMA_STEPS));
+  TEST_ASSERT_FALSE(test_phase_config.step0_proven_config);
+  test_phase_set_attempt(0u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_REJECT_CONFIG,
+                           test_phase_select().reject_reason);
+  // Normal paths unchanged: B-6 post and B pre.
+  test_phase_setup(false);
+  test_phase_set_attempt(0u, 17700u, 17846u, 106u, 8u, 0u, 100u, 200u);
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_NORMAL_POST,
+                           selection.classification);
+  test_phase_setup(false);
+  test_phase_set_attempt(0u, 17700u, 17846u, 112u, 1u, 7u, 540u, 600u);
+  selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_NORMAL_PRE,
+                           selection.classification);
+  TEST_ASSERT_EQUAL_INT32(-1, selection.position);
+}
+
+static void test_b11_additional_observation(void) {
+  // ADC 56->55 (monotonic) then 55 stable: first attempt invalid
+  // and retryable, second evaluated and accepted.
+  test_phase_setup(true);
+  test_phase_set_attempt(0u, 1000u, 1100u, 56u, 8u, 0u, 100u, 200u);
+  test_phase_attempts[0].adc_after = 55u;
+  test_phase_set_attempt(1u, 1200u, 1300u, 55u, 8u, 0u, 300u, 400u);
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(1u, selection.selected_attempt);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_REJECT_ADC_UNSTABLE,
+                           selection.attempt_reject_reasons[0]);
+  mux_dma_phase_attempt_result_t result;
+  mux_dma_phase_classify_attempt(&test_phase_config, 56u, 1000u,
+                                 &test_phase_attempts[0], &result);
+  TEST_ASSERT_TRUE(result.retryable);
+  // ADC increase is an order anomaly: not retryable.
+  test_phase_attempts[0].adc_before = 55u;
+  test_phase_attempts[0].adc_after = 56u;
+  mux_dma_phase_classify_attempt(&test_phase_config, 56u, 1000u,
+                                 &test_phase_attempts[0], &result);
+  TEST_ASSERT_FALSE(result.retryable);
+  // CNT wrap is retryable; total width 1943 allowed, 1944 rejected.
+  test_phase_setup(true);
+  test_phase_set_attempt(0u, 1000u, 1100u, 56u, 8u, 0u, 1900u, 20u);
+  mux_dma_phase_classify_attempt(&test_phase_config, 56u, 1000u,
+                                 &test_phase_attempts[0], &result);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_REJECT_CNT_INVALID,
+                           result.reject_reason);
+  TEST_ASSERT_TRUE(result.retryable);
+  TEST_ASSERT_TRUE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, 1000u, 1000u + 1943u));
+  TEST_ASSERT_FALSE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, 1000u, 1000u + 1944u));
+  test_phase_set_attempt(0u, 1000u, 1000u + 1944u, 56u, 8u, 0u, 100u,
+                         200u);
+  selection = test_phase_select();
+  TEST_ASSERT_FALSE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_REJECT_TIME_LIMIT,
+                           selection.reject_reason);
+  // A new completion in a later attempt discards an earlier
+  // candidate (global reject wins over candidate acceptance).
+  test_phase_setup(false);
+  test_phase_context.prev_cnt_after = 801u;
+  test_phase_context.prev_t0_cycle = 1000u;
+  test_phase_context.prev_t1_cycle = 1100u;
+  test_phase_set_attempt(0u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  test_phase_set_attempt(1u, 17900u, 18000u, 105u, 8u, 0u, 100u, 200u);
+  test_phase_attempts[1].flags_after = 0x21u; // DMA1 HT + FDT residue
+  selection = test_phase_select();
+  TEST_ASSERT_FALSE(selection.accepted);
+  TEST_ASSERT_TRUE(selection.global_reject);
+}
+
+static void test_b11_ext_aggregate_snapshot(void) {
+  const uint32_t step0_before = mux_dma_state.phase_step0_candidates;
+  const uint32_t buckets_before =
+      mux_dma_state.phase_entry_gpio_buckets[1];
+  const uint32_t path_before =
+      mux_dma_state.phase_path_counts[MUX_DMA_PHASE_PATH_COMPARISON_RETRY];
+  // Step0 candidate, continuity unknown, with additional observation.
+  test_phase_setup(false);
+  test_phase_context.prev_time_valid = false;
+  test_phase_set_attempt(0u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  mux_dma_phase_selection_t selection = test_phase_select();
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  legacy.fault_reason = MUX_DMA_FAULT_REMAINING;
+  const mux_dma_phase_note_t note = {
+      .legacy_known = true,
+      .legacy_accepted = false,
+      .outcome_fault = true,
+      .legacy_verdict = &legacy,
+      .context = &test_phase_context,
+      .attempts = test_phase_attempts,
+      .selection = &selection,
+      .entry_cycle = 5000u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 300u,
+      .additional_observation_recovered = false,
+      .comparison_retry_enabled = true,
+  };
+  mux_dma_phase_note_comparison(&note);
+  mux_dma_phase_note_isr_time(16000u, 350u,
+                              MUX_DMA_PHASE_PATH_COMPARISON_RETRY);
+  TEST_ASSERT_EQUAL_UINT32(step0_before + 1u,
+                           mux_dma_state.phase_step0_candidates);
+  TEST_ASSERT_EQUAL_UINT32(buckets_before + 1u,
+                           mux_dma_state.phase_entry_gpio_buckets[1]);
+  TEST_ASSERT_EQUAL_UINT32(
+      path_before + 1u,
+      mux_dma_state.phase_path_counts[MUX_DMA_PHASE_PATH_COMPARISON_RETRY]);
+
+  uint32_t fields[MUX_DMA_FP_FIELDS];
+  const uint32_t snapshot_id = test_phase_snapshot_fields(fields);
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  TEST_ASSERT_TRUE(mux_dma_command_phase_ext_snapshot(payload));
+  TEST_ASSERT_EQUAL_UINT8(MUX_DMA_OP_PHASE_EXT_SNAPSHOT, payload[1]);
+  TEST_ASSERT_EQUAL_UINT32(snapshot_id, test_get_u32(payload, 8u));
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_EXT_AGG_BYTES,
+                           test_get_u32(payload, 16u + 4u));
+  uint8_t assembled[MUX_DMA_PHASE_EXT_AGG_BYTES];
+  uint32_t offset = 0u;
+  for (uint16_t page = 0u; page < MUX_DMA_PHASE_EXT_AGG_PAGES; page++) {
+    TEST_ASSERT_TRUE(
+        mux_dma_command_phase_ext_page(page, snapshot_id, payload));
+    const uint16_t data_bytes =
+        (uint16_t)(payload[6] | (payload[7] << 8u));
+    memcpy(assembled + offset, payload + MUX_DMA_PAGE_HEADER_BYTES,
+           data_bytes);
+    offset += data_bytes;
+  }
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_EXT_AGG_BYTES, offset);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, test_get_u32(assembled, MUX_DMA_PX_VERSION * 4u));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, test_get_u32(assembled, MUX_DMA_PX_ALLOW_STEP0_COMPLETE * 4u));
+  TEST_ASSERT_EQUAL_UINT32(
+      step0_before + 1u,
+      test_get_u32(assembled, MUX_DMA_PX_STEP0_CANDIDATES * 4u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, test_get_u32(assembled, MUX_DMA_PX_FIRST_STEP0_VALID * 4u));
+  TEST_ASSERT_FALSE(
+      mux_dma_command_phase_ext_page(0u, snapshot_id + 1u, payload));
+  // Odd update sequence (update in flight forever): snapshot fails
+  // explicitly after the bounded retries, never partial success.
+  mux_dma_state.phase_agg_seq = 1u;
+  TEST_ASSERT_FALSE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  mux_dma_state.phase_agg_seq = 0u;
+  TEST_ASSERT_TRUE(mux_dma_command_phase_snapshot(2u, 3u, payload));
 }
 
 
@@ -1821,5 +2111,10 @@ int main(void) {
   RUN_TEST(test_phase_aggregate_and_snapshot);
   RUN_TEST(test_published_since_restart_reset_immune);
   RUN_TEST(test_staging_transaction);
+  RUN_TEST(test_b11_A01_tc_end_of_step);
+  RUN_TEST(test_b11_step0_continuity);
+  RUN_TEST(test_b11_step0_negatives_and_normals);
+  RUN_TEST(test_b11_additional_observation);
+  RUN_TEST(test_b11_ext_aggregate_snapshot);
   return UNITY_END();
 }

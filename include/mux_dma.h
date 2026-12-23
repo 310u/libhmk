@@ -29,6 +29,16 @@
 #if HMK_MUX_DMA_ALLOW_ONE_STEP && !HMK_ADC_MUX_TIMER_DMA
 #error "HMK_MUX_DMA_ALLOW_ONE_STEP requires the C1 mux timer DMA build"
 #endif
+// Phase 3-C1.2 unit B1.1: STEP0_COMPLETE is comparison-only.  This
+// independent experiment flag (default OFF, no env sets it in B1.1)
+// is the only route by which that candidate could ever publish; the
+// existing B2 one-step env must not implicitly adopt the new shape.
+#ifndef HMK_MUX_DMA_ALLOW_STEP0_COMPLETE
+#define HMK_MUX_DMA_ALLOW_STEP0_COMPLETE 0
+#endif
+#if HMK_MUX_DMA_ALLOW_STEP0_COMPLETE && !HMK_ADC_MUX_TIMER_DMA
+#error "HMK_MUX_DMA_ALLOW_STEP0_COMPLETE requires the C1 mux timer DMA build"
+#endif
 
 #define HMK_MUX_DMA_ENABLED (HMK_ADC_CLOCK_AUDIT || HMK_ADC_MUX_TIMER_DMA)
 
@@ -105,6 +115,12 @@
 // which the CLI reports as unsupported (never as zero counters).
 #define MUX_DMA_OP_PHASE_SNAPSHOT 8u
 #define MUX_DMA_OP_PHASE_PAGE 9u
+// Phase 3-C1.2 unit B1.1: versioned phase-aggregate extension.
+// Ops 10/11 were unused; ops 0-9, the v1 fault record and the
+// 596-byte phase aggregate are unchanged.  A firmware without these
+// ops answers COMMAND_UNKNOWN (255) to op 10.
+#define MUX_DMA_OP_PHASE_EXT_SNAPSHOT 10u
+#define MUX_DMA_OP_PHASE_EXT_PAGE 11u
 #define MUX_DMA_FEATURE_SUPPORTED (1u << 0)
 #define MUX_DMA_FEATURE_SNAPSHOT (1u << 1)
 #define MUX_DMA_FEATURE_RESET (1u << 2)
@@ -741,6 +757,7 @@ void mux_dma_evaluate_ext(const mux_dma_observation_t *base_observation,
 #define MUX_DMA_PHASE_CLASS_NORMAL_PRE 1u
 #define MUX_DMA_PHASE_CLASS_NORMAL_POST 2u
 #define MUX_DMA_PHASE_CLASS_ONE_STEP 3u
+#define MUX_DMA_PHASE_CLASS_STEP0_COMPLETE 4u
 
 #define MUX_DMA_PHASE_REJECT_NONE 0u
 #define MUX_DMA_PHASE_REJECT_ADC_UNSTABLE 1u
@@ -782,6 +799,13 @@ void mux_dma_evaluate_ext(const mux_dma_observation_t *base_observation,
 #define MUX_DMA_PHASE_PROVEN_PERIOD_N 1944u
 #define MUX_DMA_PHASE_PROVEN_COMPARE_K 540u
 #define MUX_DMA_PHASE_PROVEN_ADC_HZ 27000000u
+#define MUX_DMA_PHASE_PROVEN_HCLK_HZ 216000000u
+#define MUX_DMA_PHASE_PROVEN_TMR2_HZ 216000000u
+#define MUX_DMA_PHASE_PROVEN_SAMPLE_TIME_CODE 1u
+// K + 7 lanes * (7.5 sample + 12.5 conversion) ADC cycles converted
+// to TMR2 ticks at 216/27 MHz: 540 + 1120 = 1660.  A lower bound
+// excluding physically-too-early values only; never sufficient alone.
+#define MUX_DMA_PHASE_STEP0_EARLIEST_CNT 1660u
 
 typedef struct {
   uint32_t period_n;
@@ -789,6 +813,8 @@ typedef struct {
   uint32_t adc_hz;
   uint32_t hclk_hz;
   uint32_t tmr2_hz;
+  uint32_t sample_time_code;
+  uint32_t step0_earliest_cnt; // UINT32_MAX when not proven config
   // Precomputed at start (outside the ISR) so the ISR only compares
   // against safe integer bounds: a total observation delta is within
   // one step iff delta <= one_step_max_cycles (unsigned, wrap-safe).
@@ -797,13 +823,14 @@ typedef struct {
   uint32_t max_interval_cycles; // continuity interval bound (32 steps)
   bool valid;
   bool proven_config;
+  bool step0_proven_config; // proven + HCLK/TMR2/sample-time pinned
 } mux_dma_phase_config_t;
 
 bool mux_dma_phase_config_init(mux_dma_phase_config_t *config,
                                uint32_t period_n, uint32_t compare_k,
                                uint32_t adc_hz, uint32_t hclk_hz,
-                               uint32_t tmr2_hz, uint32_t lanes,
-                               uint32_t steps);
+                               uint32_t tmr2_hz, uint32_t sample_time_code,
+                               uint32_t lanes, uint32_t steps);
 
 // One synchronised attempt with absolute cycle stamps (wrap-safe
 // unsigned differences are taken against the first attempt's t0 and
@@ -820,6 +847,12 @@ typedef struct {
   uint32_t odt;
   uint32_t flags_before; // MUX_DMA_EXT_FLAG_* packing
   uint32_t flags_after;
+  // B1.1 tail confirmation, read after t1/flags only when CNT_after
+  // is near the period boundary, so it never delays the first
+  // observation.  tail_valid false = not read (never fabricated).
+  uint32_t tail_cnt;
+  uint32_t tail_gpio;
+  bool tail_valid;
 } mux_dma_phase_attempt_t;
 
 typedef struct {
@@ -827,8 +860,10 @@ typedef struct {
   int32_t position;        // -1 / 0 / +1 when classified
   uint32_t reject_reason;  // MUX_DMA_PHASE_REJECT_* when not classified
   bool coherent;           // stable values, CNT and time in range
-  bool phase_candidate;    // one-step phase shape (extra checks pending)
+  bool phase_candidate;    // candidate phase shape (extra checks pending)
   bool global_reject;      // new completion / DMA error in flags_after
+  bool retryable;          // incoherent attempt a re-observation may resolve
+  bool boundary_crossed;   // tail read shows the update was crossed
 } mux_dma_phase_attempt_result_t;
 
 // Classify one attempt.  first_t0_cycle is the first attempt's t0 of
@@ -853,6 +888,7 @@ typedef struct {
   // B1 only: the legacy loop stopped before 3 attempts, so a new-
   // judgement rejection may be observation-limited.
   bool additional_observation_possible;
+  bool allow_step0_complete; // independent B1.1 experiment flag, default off
   uint32_t start_serial;
   uint32_t attempt_count; // 0..3
   // Previous published frame (same-run context for one-step checks).
@@ -887,6 +923,12 @@ typedef struct {
   int32_t allowed_lo_ticks;
   int32_t allowed_hi_ticks;
   bool additional_observation_needed;
+  // The attempt actually evaluated (first coherent / candidate),
+  // kept distinct from selected_attempt on rejection.
+  bool observed_valid;
+  uint32_t observed_attempt;
+  uint32_t candidate_classification;
+  bool boundary_crossed;
   uint32_t attempt_classifications[3];
   uint32_t attempt_reject_reasons[3];
 } mux_dma_phase_selection_t;
@@ -993,6 +1035,70 @@ enum {
    MUX_DMA_PAGE_DATA_BYTES)
 #define MUX_DMA_PHASE_INFO_BYTES 24u
 
+// ISR path categories for per-path timing (B1.1).  Normal publish
+// includes the prev-good update and comparison aggregation; the
+// measurement range is entry -> note_isr_time call on each path.
+enum {
+  MUX_DMA_PHASE_PATH_NORMAL_PUBLISH = 0,
+  MUX_DMA_PHASE_PATH_INITIAL_HT_HELD,
+  MUX_DMA_PHASE_PATH_FIRST_FAULT,
+  MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
+  MUX_DMA_PHASE_PATH_COMPARISON_RETRY,
+  MUX_DMA_PHASE_PATH_COUNT,
+};
+
+// B1.1 extension aggregate (ops 10/11), versioned separately from
+// the frozen 596-byte table.  Valid masks mark measured fields;
+// unmeasured values (IRQ-disabled time) stay invalid -> null.
+#define MUX_DMA_PHASE_EXT_AGG_VERSION 1u
+#define MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS 6u
+enum {
+  MUX_DMA_PX_VERSION = 0,
+  MUX_DMA_PX_BYTE_LENGTH,
+  MUX_DMA_PX_SNAPSHOT_ID,
+  MUX_DMA_PX_VALID_MASK_0,
+  MUX_DMA_PX_VALID_MASK_1,
+  MUX_DMA_PX_VALID_MASK_2,
+  MUX_DMA_PX_ALLOW_STEP0_COMPLETE,
+  MUX_DMA_PX_COMPARISON_RETRY_ENABLED,
+  MUX_DMA_PX_STEP0_CANDIDATES,
+  MUX_DMA_PX_STEP0_CONTINUITY_CONFIRMED,
+  MUX_DMA_PX_STEP0_CONTINUITY_UNKNOWN,
+  MUX_DMA_PX_STEP0_CONTINUITY_MISMATCH,
+  MUX_DMA_PX_STEP0_SELECTED,
+  MUX_DMA_PX_STEP0_ADOPTED,
+  MUX_DMA_PX_STEP0_BOUNDARY_CROSSED,
+  MUX_DMA_PX_ONE_STEP_CANDIDATES,
+  MUX_DMA_PX_ONE_STEP_CONTINUITY_CONFIRMED,
+  MUX_DMA_PX_ONE_STEP_CONTINUITY_UNKNOWN,
+  MUX_DMA_PX_ONE_STEP_CONTINUITY_MISMATCH,
+  MUX_DMA_PX_ONE_STEP_SELECTED,
+  MUX_DMA_PX_ONE_STEP_ADOPTED,
+  MUX_DMA_PX_ADDITIONAL_OBSERVATION_EXECUTED,
+  MUX_DMA_PX_ADDITIONAL_OBSERVATION_ATTEMPTS,
+  MUX_DMA_PX_ADDITIONAL_OBSERVATION_RECOVERED,
+  MUX_DMA_PX_ADDITIONAL_OBSERVATION_UNCONFIRMED,
+  MUX_DMA_PX_ADDITIONAL_OBSERVATION_MAX_CYCLES,
+  MUX_DMA_PX_ENTRY_GPIO_COUNT,
+  MUX_DMA_PX_ENTRY_GPIO_MAX_CYCLES,
+  MUX_DMA_PX_ENTRY_GPIO_BUCKETS, // 6 buckets: <=200/400/600/800/1200/>1200
+  MUX_DMA_PX_PATH_COUNTS =
+      MUX_DMA_PX_ENTRY_GPIO_BUCKETS + MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS,
+  MUX_DMA_PX_PATH_MAX_CYCLES =
+      MUX_DMA_PX_PATH_COUNTS + MUX_DMA_PHASE_PATH_COUNT,
+  MUX_DMA_PX_PATH_OVER_PERIOD =
+      MUX_DMA_PX_PATH_MAX_CYCLES + MUX_DMA_PHASE_PATH_COUNT,
+  MUX_DMA_PX_FIRST_STEP0_VALID =
+      MUX_DMA_PX_PATH_OVER_PERIOD + MUX_DMA_PHASE_PATH_COUNT,
+  MUX_DMA_PX_FIRST_STEP0_BLOCK,
+  MUX_DMA_PX_FIELDS =
+      MUX_DMA_PX_FIRST_STEP0_BLOCK + MUX_DMA_PHASE_BLOCK_FIELDS,
+};
+#define MUX_DMA_PHASE_EXT_AGG_BYTES (MUX_DMA_PX_FIELDS * 4u)
+#define MUX_DMA_PHASE_EXT_AGG_PAGES                                            \
+  ((MUX_DMA_PHASE_EXT_AGG_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /              \
+   MUX_DMA_PAGE_DATA_BYTES)
+
 typedef struct {
   bool legacy_known;    // false on the B2 success path (no double judge)
   bool legacy_accepted; // final legacy outcome (incl. post-copy guard)
@@ -1002,6 +1108,12 @@ typedef struct {
   const mux_dma_phase_attempt_t *attempts;
   const mux_dma_phase_selection_t *selection;
   uint32_t entry_cycle;
+  // B1.1 comparison-side additional observation actually executed
+  // (attempts beyond the frozen legacy attempt list).
+  uint32_t additional_observation_attempts;
+  uint32_t additional_observation_cycles;
+  bool additional_observation_recovered;
+  bool comparison_retry_enabled;
 } mux_dma_phase_note_t;
 
 // Record one interrupt's comparison.  Called exactly once per mux DMA
@@ -1011,7 +1123,15 @@ void mux_dma_phase_note_comparison(const mux_dma_phase_note_t *note);
 // entry-interval distribution (interval from the previous mux ISR
 // entry; bucket from mux_dma_phase_interval_bucket()).
 void mux_dma_phase_note_isr_time(uint32_t elapsed_cycles,
-                                 uint32_t entry_to_first_gpio_cycles);
+                                 uint32_t entry_to_first_gpio_cycles,
+                                 uint32_t path);
+// Entry -> first GPIO fixed bucket: <=200/400/600/800/1200/>1200.
+uint32_t mux_dma_phase_entry_gpio_bucket(uint32_t cycles);
+// True when a comparison-side re-observation may still start: total
+// time from the first t0 stays strictly below one step.
+bool mux_dma_phase_additional_observation_allowed(
+    const mux_dma_phase_config_t *config, uint32_t first_t0_cycle,
+    uint32_t now_cycle);
 void mux_dma_phase_note_entry_interval(uint32_t interval_cycles,
                                        uint32_t bucket);
 // Op 8: snapshot the aggregate into the paging buffer and answer the
@@ -1022,6 +1142,14 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
 bool mux_dma_command_phase_page(uint16_t page_index,
                                 uint32_t expected_snapshot_id,
                                 uint8_t *payload);
+// Ops 10/11: B1.1 extension snapshot/page.  The snapshot is taken
+// under the aggregate update sequence (even sequence before/after,
+// at most 16 tries); on failure it returns false and no partial
+// aggregate is answered as success.  Pages are immutable per id.
+bool mux_dma_command_phase_ext_snapshot(uint8_t *payload);
+bool mux_dma_command_phase_ext_page(uint16_t page_index,
+                                    uint32_t expected_snapshot_id,
+                                    uint8_t *payload);
 
 // --- Publication transaction (B2) -------------------------------------------
 // Staging holds exactly the completed half (56 halfwords).  The caller
@@ -1038,7 +1166,8 @@ typedef void (*mux_dma_store_frame_fn)(void *ctx,
 void mux_dma_stage_completed_half(const volatile uint16_t *completed_half);
 bool mux_dma_staging_valid(void);
 void mux_dma_discard_staged(void);
-bool mux_dma_commit_staged(bool one_step, mux_dma_store_frame_fn store,
+bool mux_dma_commit_staged(uint32_t classification,
+                           mux_dma_store_frame_fn store,
                            void *ctx);
 
 // published_since_restart: per-start_serial counter immune to the
@@ -1269,6 +1398,35 @@ typedef struct {
   bool phase_irq_interval_valid;
   uint32_t phase_retry_counts[MUX_DMA_PHASE_RETRY_CATEGORIES];
   uint32_t phase_reject_reason_counts[MUX_DMA_PHASE_REJECT_COUNT];
+  // B1.1 extension counters + aggregate update sequence.  The
+  // sequence is odd while any note function mutates the aggregate
+  // and even when stable; snapshots require the same even value
+  // before and after assembly.
+  volatile uint32_t phase_agg_seq;
+  uint32_t phase_ext_snapshot_id;
+  uint32_t phase_ext_agg_fields[MUX_DMA_PX_FIELDS];
+  uint32_t phase_step0_candidates;
+  uint32_t phase_step0_continuity_confirmed;
+  uint32_t phase_step0_continuity_unknown;
+  uint32_t phase_step0_continuity_mismatch;
+  uint32_t phase_step0_selected;
+  uint32_t phase_step0_adopted;
+  uint32_t phase_step0_boundary_crossed;
+  uint32_t phase_one_step_continuity_confirmed;
+  uint32_t phase_one_step_continuity_unknown;
+  uint32_t phase_one_step_continuity_mismatch;
+  uint32_t phase_additional_observation_executed;
+  uint32_t phase_additional_observation_attempts;
+  uint32_t phase_additional_observation_recovered;
+  uint32_t phase_additional_observation_unconfirmed;
+  uint32_t phase_additional_observation_max_cycles;
+  uint32_t phase_entry_gpio_count;
+  uint32_t phase_entry_gpio_buckets[MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS];
+  uint32_t phase_path_counts[MUX_DMA_PHASE_PATH_COUNT];
+  uint32_t phase_path_max_cycles[MUX_DMA_PHASE_PATH_COUNT];
+  uint32_t phase_path_over_period[MUX_DMA_PHASE_PATH_COUNT];
+  bool phase_first_step0_valid;
+  uint32_t phase_first_step0_block[MUX_DMA_PHASE_BLOCK_FIELDS];
   bool phase_first_mismatch_valid;
   uint32_t phase_first_mismatch_block[MUX_DMA_PHASE_BLOCK_FIELDS];
   bool phase_first_fault_valid;

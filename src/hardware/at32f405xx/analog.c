@@ -1151,7 +1151,8 @@ static bool analog_init_common(bool use_hw) {
       (void)mux_dma_phase_config_init(
           &analog_mux_phase_config, period_n, compare_k,
           mux_dma_state.audit.adc_hz, mux_dma_state.audit.hclk_hz,
-          analog_hw_timer_hz, MUX_DMA_LANES, MUX_DMA_STEPS);
+          analog_hw_timer_hz, mux_dma_state.audit.sample_time_code,
+          MUX_DMA_LANES, MUX_DMA_STEPS);
       mux_dma_state.audit.tmr_period_n = period_n;
       mux_dma_state.audit.tmr_compare_k = compare_k;
       mux_dma_state.audit.computed_wait_cycles = compare_k;
@@ -2144,6 +2145,7 @@ static void analog_mux_phase_context_build(
   context->dma2_error = dma2_error;
   context->fault_pending = fault_pending_entry;
   context->initialized = adc_initialized;
+  context->allow_step0_complete = HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0;
   context->start_serial = start_serial_entry;
   context->prev_valid = analog_prev_phase_valid;
   context->prev_published_normal = analog_prev_phase_published_normal;
@@ -2172,9 +2174,12 @@ static void analog_mux_prev_phase_update(bool half_flag) {
     const mux_dma_phase_attempt_t *attempt =
         &analog_mux_phase_scratch[selection->selected_attempt];
     analog_prev_phase_published_normal =
-        selection->classification != MUX_DMA_PHASE_CLASS_ONE_STEP;
+        selection->classification == MUX_DMA_PHASE_CLASS_NORMAL_PRE ||
+        selection->classification == MUX_DMA_PHASE_CLASS_NORMAL_POST;
+    // Either candidate kind blocks a consecutive candidate.
     analog_prev_phase_was_one_step =
-        selection->classification == MUX_DMA_PHASE_CLASS_ONE_STEP;
+        selection->classification == MUX_DMA_PHASE_CLASS_ONE_STEP ||
+        selection->classification == MUX_DMA_PHASE_CLASS_STEP0_COMPLETE;
     analog_prev_phase_position_valid = true;
     analog_prev_phase_position = selection->position;
     analog_prev_phase_time_valid = true;
@@ -2282,21 +2287,19 @@ static void analog_mux_dma_isr(void) {
   if (progressed) {
     DMA2->clr = ANALOG_DMA2_STS_BIT(DMA2_HDT1_FLAG);
   }
-  if (analog_mux_prev_entry_valid) {
-    const uint32_t interval = entry_cycle - analog_mux_prev_entry_cycle;
-    mux_dma_phase_note_entry_interval(
-        interval,
-        mux_dma_phase_interval_bucket(&analog_mux_phase_config, interval));
-  }
-  analog_mux_prev_entry_cycle = entry_cycle;
-  analog_mux_prev_entry_valid = true;
-  analog_mux_phase_context_build(half_flag, full_flag, expected_half_entry,
-                                 progressed, error_flag,
-                                 gpio_error_at_judgement,
-                                 fault_pending_entry, start_serial_entry);
-
-  uint32_t flags_before =
-      analog_mux_ext_flags(dma1_sts_entry, dma2_sts_entry);
+  // B1.1 P0-1: first register observation has priority.  Entry
+  // interval aggregation, phase-context construction (struct init +
+  // prev-state copy), flag packing and phase-attempt filling all run
+  // after the attempts; only the vanishing entry values above are
+  // saved first.  Attempt order: t0 -> ADC -> CNT -> GPIO-pre cycle
+  // (first attempt only) -> GPIO -> ODT -> GPIO -> CNT -> ADC -> t1
+  // -> both DMA status.  A tail CNT/GPIO confirmation is read after
+  // the status reads only when CNT_after is near the boundary.
+  static uint32_t attempt_dma1_sts_after[3];
+  static uint32_t attempt_dma2_sts_after[3];
+  static uint32_t attempt_tail_cnt[3];
+  static uint32_t attempt_tail_gpio[3];
+  static bool attempt_tail_valid[3];
   uint32_t first_gpio_pre_cycle = entry_cycle;
   uint32_t attempt_count = 0u;
   uint32_t pins = 0u;
@@ -2315,53 +2318,52 @@ static void analog_mux_dma_isr(void) {
     attempt->cnt_after = TMR2->cval;
     attempt->adc_after = dma_data_number_get(DMA1_CHANNEL1);
     attempt->t1_delta = board_cycle_count() - entry_cycle;
-    const uint32_t dma1_sts_after = DMA1->sts;
-    const uint32_t dma2_sts_after = DMA2->sts;
-    attempt->flags_before = flags_before;
-    attempt->flags_after =
-        analog_mux_ext_flags(dma1_sts_after, dma2_sts_after);
-    flags_before = attempt->flags_after;
+    attempt_dma1_sts_after[retry] = DMA1->sts;
+    attempt_dma2_sts_after[retry] = DMA2->sts;
+    attempt_tail_valid[retry] = false;
+    if (analog_mux_period_n > 128u &&
+        attempt->cnt_after >= analog_mux_period_n - 128u) {
+      attempt_tail_cnt[retry] = TMR2->cval;
+      attempt_tail_gpio[retry] = dma_data_number_get(DMA2_CHANNEL1);
+      attempt_tail_valid[retry] = true;
+    }
     attempt_count = retry + 1u;
     pins = attempt->odt;
     timer_count = attempt->cnt_after;
-    mux_dma_phase_attempt_t *phase_attempt =
-        &analog_mux_phase_scratch[retry];
-    phase_attempt->t0_cycle = entry_cycle + attempt->t0_delta;
-    phase_attempt->t1_cycle = entry_cycle + attempt->t1_delta;
-    phase_attempt->adc_before = attempt->adc_before;
-    phase_attempt->adc_after = attempt->adc_after;
-    phase_attempt->cnt_before = attempt->cnt_before;
-    phase_attempt->cnt_after = attempt->cnt_after;
-    phase_attempt->gpio_before = attempt->gpio_before;
-    phase_attempt->gpio_after = attempt->gpio_after;
-    phase_attempt->odt = attempt->odt;
-    phase_attempt->flags_before = attempt->flags_before;
-    phase_attempt->flags_after = attempt->flags_after;
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
-    // B2: adopt the first valid attempt; discard only an incoherent
-    // attempt and re-observe.  A coherent disallowed position or a
-    // rejected one-step candidate is never waited out.
-    analog_mux_phase_context.attempt_count = attempt_count;
-    mux_dma_phase_select(&analog_mux_phase_context,
-                         analog_mux_phase_scratch,
-                         &analog_mux_phase_selection);
-    if (analog_mux_phase_selection.accepted ||
-        analog_mux_phase_selection.global_reject ||
-        analog_mux_phase_selection.candidate_valid) {
-      break;
-    }
-    mux_dma_phase_attempt_result_t attempt_result;
-    mux_dma_phase_classify_attempt(
-        &analog_mux_phase_config,
-        half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS,
-        analog_mux_phase_scratch[0].t0_cycle, phase_attempt,
-        &attempt_result);
-    if (attempt_result.coherent) {
-      break;
+    // B2 break decision from classification only (no context build
+    // or selection between attempts): a coherent attempt, a
+    // candidate, or a global error decides; only an incoherent
+    // retryable attempt is re-observed.
+    {
+      mux_dma_phase_attempt_t probe;
+      memset(&probe, 0, sizeof(probe));
+      probe.t0_cycle = entry_cycle + analog_mux_ext_scratch[0].t0_delta;
+      probe.t1_cycle = entry_cycle + attempt->t1_delta;
+      probe.adc_before = attempt->adc_before;
+      probe.adc_after = attempt->adc_after;
+      probe.cnt_before = attempt->cnt_before;
+      probe.cnt_after = attempt->cnt_after;
+      probe.gpio_before = attempt->gpio_before;
+      probe.gpio_after = attempt->gpio_after;
+      probe.odt = attempt->odt;
+      probe.flags_after = analog_mux_ext_flags(
+          attempt_dma1_sts_after[retry], attempt_dma2_sts_after[retry]);
+      mux_dma_phase_attempt_result_t attempt_result;
+      mux_dma_phase_classify_attempt(
+          &analog_mux_phase_config,
+          half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS,
+          probe.t0_cycle, &probe, &attempt_result);
+      if (attempt_result.coherent || attempt_result.global_reject ||
+          !attempt_result.retryable) {
+        break;
+      }
     }
 #else
     // B1: the legacy break condition is unchanged so the comparison
-    // observes exactly what the legacy judgement observed.
+    // observes exactly what the legacy judgement observed.  The
+    // legacy attempt list is frozen here; B1.1 additional
+    // observation (below) only appends comparison attempts.
     if (attempt->gpio_before == attempt->gpio_after &&
         mux_dma_phase_ok(progressed, attempt->gpio_after, pins,
                          timer_count, analog_mux_compare_k)) {
@@ -2369,11 +2371,56 @@ static void analog_mux_dma_isr(void) {
     }
 #endif
   }
+  // Observation done: now aggregation, context and packing.
+  if (analog_mux_prev_entry_valid) {
+    const uint32_t interval = entry_cycle - analog_mux_prev_entry_cycle;
+    mux_dma_phase_note_entry_interval(
+        interval,
+        mux_dma_phase_interval_bucket(&analog_mux_phase_config, interval));
+  }
+  analog_mux_prev_entry_cycle = entry_cycle;
+  analog_mux_prev_entry_valid = true;
+  analog_mux_phase_context_build(half_flag, full_flag, expected_half_entry,
+                                 progressed, error_flag,
+                                 gpio_error_at_judgement,
+                                 fault_pending_entry, start_serial_entry);
+  {
+    uint32_t flags_before =
+        analog_mux_ext_flags(dma1_sts_entry, dma2_sts_entry);
+    for (uint32_t i = 0u; i < attempt_count; i++) {
+      mux_dma_ext_attempt_t *attempt = &analog_mux_ext_scratch[i];
+      attempt->flags_before = flags_before;
+      attempt->flags_after = analog_mux_ext_flags(
+          attempt_dma1_sts_after[i], attempt_dma2_sts_after[i]);
+      flags_before = attempt->flags_after;
+      mux_dma_phase_attempt_t *phase_attempt =
+          &analog_mux_phase_scratch[i];
+      memset(phase_attempt, 0, sizeof(*phase_attempt));
+      phase_attempt->t0_cycle = entry_cycle + attempt->t0_delta;
+      phase_attempt->t1_cycle = entry_cycle + attempt->t1_delta;
+      phase_attempt->adc_before = attempt->adc_before;
+      phase_attempt->adc_after = attempt->adc_after;
+      phase_attempt->cnt_before = attempt->cnt_before;
+      phase_attempt->cnt_after = attempt->cnt_after;
+      phase_attempt->gpio_before = attempt->gpio_before;
+      phase_attempt->gpio_after = attempt->gpio_after;
+      phase_attempt->odt = attempt->odt;
+      phase_attempt->flags_before = attempt->flags_before;
+      phase_attempt->flags_after = attempt->flags_after;
+      phase_attempt->tail_cnt = attempt_tail_cnt[i];
+      phase_attempt->tail_gpio = attempt_tail_gpio[i];
+      phase_attempt->tail_valid = attempt_tail_valid[i];
+    }
+  }
   mux_dma_state.irq_entries++;
   const uint32_t entry_to_first_gpio_cycles =
       first_gpio_pre_cycle - entry_cycle;
+  uint32_t analog_mux_additional_observation_attempts = 0u;
+  uint32_t analog_mux_additional_observation_cycles = 0u;
+  bool analog_mux_additional_observation_recovered = false;
 
-  mux_dma_observation_t observation;
+  // Static ISR scratch (no re-entry): keeps the ISR frame small.
+  static mux_dma_observation_t observation;
   memset(&observation, 0, sizeof(observation));
   observation.error_flag = error_flag;
   observation.half_flag = half_flag;
@@ -2408,14 +2455,23 @@ static void analog_mux_dma_isr(void) {
       !analog_mux_active || analog_mux_stopped;
   analog_mux_phase_context.start_serial_changed =
       analog_mux_start_serial != start_serial_entry;
-  mux_dma_verdict_t verdict;
+  static mux_dma_verdict_t verdict;
   memset(&verdict, 0, sizeof(verdict));
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
   mux_dma_phase_select(&analog_mux_phase_context,
                        analog_mux_phase_scratch,
                        &analog_mux_phase_selection);
+  // B1.1: a STEP0_COMPLETE candidate accepted by the comparison
+  // judgement never publishes through the B2 one-step route; only
+  // the independent HMK_MUX_DMA_ALLOW_STEP0_COMPLETE flag (default
+  // OFF) could allow it.
+  const bool phase_publishable =
+      analog_mux_phase_selection.accepted &&
+      (analog_mux_phase_selection.classification !=
+           MUX_DMA_PHASE_CLASS_STEP0_COMPLETE ||
+       HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
   const bool judgement_fault =
-      !analog_mux_phase_selection.accepted || analog_fault_pending;
+      !phase_publishable || analog_fault_pending;
   if (judgement_fault) {
     // Legacy verdict on the fault path only (capture + comparison);
     // the B2 success path carries no double judgement.
@@ -2428,6 +2484,81 @@ static void analog_mux_dma_isr(void) {
   mux_dma_phase_select(&analog_mux_phase_context,
                        analog_mux_phase_scratch,
                        &analog_mux_phase_selection);
+  // B1.1 P0-4: comparison-side additional observation.  The legacy
+  // attempt list above is frozen; extra synchronised attempts are
+  // appended to the phase scratch only, with no flag re-clearing
+  // and no side effect on the measured state, while the total time
+  // from the first t0 stays strictly below one step (1944 cycles
+  // at HCLK=TMR2) and the total attempt count stays at most 3.
+  // Only a retryable incoherent attempt (ADC/GPIO monotonic change,
+  // CNT wrap) is re-observed; a stable disallowed position is not
+  // waited out.
+  while (!analog_mux_phase_selection.accepted &&
+         !analog_mux_phase_selection.global_reject &&
+         analog_mux_phase_context.attempt_count < 3u &&
+         (analog_mux_phase_selection.reject_reason ==
+              MUX_DMA_PHASE_REJECT_ADC_UNSTABLE ||
+          analog_mux_phase_selection.reject_reason ==
+              MUX_DMA_PHASE_REJECT_GPIO_UNSTABLE ||
+          analog_mux_phase_selection.reject_reason ==
+              MUX_DMA_PHASE_REJECT_CNT_INVALID) &&
+         mux_dma_phase_additional_observation_allowed(
+             &analog_mux_phase_config,
+             analog_mux_phase_scratch[0].t0_cycle, board_cycle_count())) {
+    // Only a retryable (monotonic / wrap) incoherence is
+    // re-observed; an order anomaly rejects at once.
+    static mux_dma_phase_attempt_result_t last_result;
+    mux_dma_phase_classify_attempt(
+        &analog_mux_phase_config,
+        analog_mux_phase_context.half_flag ? MUX_DMA_HALF_HALFWORDS
+                                          : MUX_DMA_FRAME_HALFWORDS,
+        analog_mux_phase_scratch[0].t0_cycle,
+        &analog_mux_phase_scratch
+             [analog_mux_phase_context.attempt_count - 1u],
+        &last_result);
+    if (!last_result.retryable) {
+      break;
+    }
+    const uint32_t index = analog_mux_phase_context.attempt_count;
+    mux_dma_phase_attempt_t *extra = &analog_mux_phase_scratch[index];
+    memset(extra, 0, sizeof(*extra));
+    extra->flags_before =
+        analog_mux_phase_scratch[index - 1u].flags_after;
+    extra->t0_cycle = board_cycle_count();
+    extra->adc_before = dma_data_number_get(DMA1_CHANNEL1);
+    extra->cnt_before = TMR2->cval;
+    extra->gpio_before = dma_data_number_get(DMA2_CHANNEL1);
+    extra->odt = (GPIOC->odt >> 1u) & 7u;
+    extra->gpio_after = dma_data_number_get(DMA2_CHANNEL1);
+    extra->cnt_after = TMR2->cval;
+    extra->adc_after = dma_data_number_get(DMA1_CHANNEL1);
+    extra->t1_cycle = board_cycle_count();
+    const uint32_t extra_dma1_sts = DMA1->sts;
+    const uint32_t extra_dma2_sts = DMA2->sts;
+    extra->flags_after =
+        analog_mux_ext_flags(extra_dma1_sts, extra_dma2_sts);
+    if (analog_mux_period_n > 128u &&
+        extra->cnt_after >= analog_mux_period_n - 128u) {
+      extra->tail_cnt = TMR2->cval;
+      extra->tail_gpio = dma_data_number_get(DMA2_CHANNEL1);
+      extra->tail_valid = true;
+    }
+    analog_mux_phase_context.attempt_count = index + 1u;
+    analog_mux_additional_observation_attempts++;
+    mux_dma_phase_select(&analog_mux_phase_context,
+                         analog_mux_phase_scratch,
+                         &analog_mux_phase_selection);
+    if (analog_mux_phase_selection.accepted) {
+      analog_mux_additional_observation_recovered = true;
+    }
+  }
+  if (analog_mux_additional_observation_attempts > 0u) {
+    analog_mux_additional_observation_cycles =
+        analog_mux_phase_scratch
+            [analog_mux_phase_context.attempt_count - 1u]
+                .t1_cycle -
+        analog_mux_phase_scratch[attempt_count].t0_cycle;
+  }
   const bool judgement_fault =
       verdict.fault_reason != MUX_DMA_FAULT_NONE || analog_fault_pending;
 #endif
@@ -2436,7 +2567,10 @@ static void analog_mux_dma_isr(void) {
     uint32_t detail;
     uint32_t fail_mask;
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
-    if (!analog_mux_phase_selection.accepted) {
+    if (!phase_publishable) {
+      // Includes a STEP0_COMPLETE candidate accepted by comparison
+      // but not publishable while its independent flag is off: it
+      // faults/falls back and is never counted as adopted.
       mux_dma_phase_fault_mapping(&analog_mux_phase_selection, &fault,
                                   &detail, &fail_mask);
     } else {
@@ -2456,7 +2590,8 @@ static void analog_mux_dma_isr(void) {
       fail_mask |= MUX_DMA_FAIL_FAULT_PENDING;
     }
 #endif
-    const mux_dma_phase_note_t note = {
+    static mux_dma_phase_note_t note;
+    note = (mux_dma_phase_note_t){
         .legacy_known = true,
         .legacy_accepted = verdict.fault_reason == MUX_DMA_FAULT_NONE &&
                            !analog_fault_pending,
@@ -2466,11 +2601,18 @@ static void analog_mux_dma_isr(void) {
         .attempts = analog_mux_phase_scratch,
         .selection = &analog_mux_phase_selection,
         .entry_cycle = entry_cycle,
+        .additional_observation_attempts =
+            analog_mux_additional_observation_attempts,
+        .additional_observation_cycles =
+            analog_mux_additional_observation_cycles,
+        .additional_observation_recovered =
+            analog_mux_additional_observation_recovered,
+        .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
     };
     mux_dma_phase_note_comparison(&note);
     const bool pending_only =
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
-        analog_mux_phase_selection.accepted;
+        phase_publishable;
 #else
         verdict.fault_reason == MUX_DMA_FAULT_NONE;
 #endif
@@ -2499,8 +2641,13 @@ static void analog_mux_dma_isr(void) {
 #endif
     analog_dma_error_count++;
     analog_fault_pending = true;
-    mux_dma_phase_note_isr_time(board_cycle_count() - entry_cycle,
-                                entry_to_first_gpio_cycles);
+    mux_dma_phase_note_isr_time(
+        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+        analog_mux_additional_observation_attempts > 0u
+            ? MUX_DMA_PHASE_PATH_COMPARISON_RETRY
+            : (fault_pending_entry
+                   ? MUX_DMA_PHASE_PATH_SECONDARY_FAULT
+                   : MUX_DMA_PHASE_PATH_FIRST_FAULT));
     return;
   }
 
@@ -2516,12 +2663,11 @@ static void analog_mux_dma_isr(void) {
   uint32_t guard_reason =
       analog_mux_publish_guard(start_serial_entry, &post_flags);
   const bool can_publish = mux_dma_can_publish(adc_initialized, half_flag);
-#if HMK_MUX_DMA_ALLOW_ONE_STEP
-  if (guard_reason == MUX_DMA_PHASE_REJECT_NONE && can_publish) {
-    // Second check immediately before publishing (B2).
-    guard_reason = analog_mux_publish_guard(start_serial_entry, &post_flags);
-  }
-#endif
+  // B1.1 P1: first guard right after the staging copy (above); the
+  // second guard runs at the commit point below, with no heavy
+  // aggregation between it and the commit.  Aggregation is recorded
+  // after the final outcome so counters match publish/fault.
+publish_guard_fault:
   if (guard_reason != MUX_DMA_PHASE_REJECT_NONE) {
     // Discard the staging; nothing the reader references was touched.
     mux_dma_discard_staged();
@@ -2532,12 +2678,13 @@ static void analog_mux_dma_isr(void) {
         (post_flags & MUX_DMA_FLAGBIT_DTERR) != 0u;
     observation.post_gpio_error =
         (post_flags & MUX_DMA_FLAGBIT_GPIO_DTERR) != 0u;
-    mux_dma_verdict_t post_verdict;
+    static mux_dma_verdict_t post_verdict;
     mux_dma_evaluate(&observation, &post_verdict);
     analog_mux_phase_selection.accepted = false;
     analog_mux_phase_selection.reject_reason = guard_reason;
     analog_mux_phase_selection.global_reject = true;
-    const mux_dma_phase_note_t note = {
+    static mux_dma_phase_note_t note;
+  note = (mux_dma_phase_note_t){
         .legacy_known = true,
         .legacy_accepted = false,
         .outcome_fault = true,
@@ -2546,6 +2693,13 @@ static void analog_mux_dma_isr(void) {
         .attempts = analog_mux_phase_scratch,
         .selection = &analog_mux_phase_selection,
         .entry_cycle = entry_cycle,
+        .additional_observation_attempts =
+            analog_mux_additional_observation_attempts,
+        .additional_observation_cycles =
+            analog_mux_additional_observation_cycles,
+        .additional_observation_recovered =
+            analog_mux_additional_observation_recovered,
+        .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
     };
     mux_dma_phase_note_comparison(&note);
     uint32_t fault;
@@ -2588,8 +2742,11 @@ static void analog_mux_dma_isr(void) {
     mux_dma_note_fault(fault);
     analog_dma_error_count++;
     analog_fault_pending = true;
-    mux_dma_phase_note_isr_time(board_cycle_count() - entry_cycle,
-                                entry_to_first_gpio_cycles);
+    mux_dma_phase_note_isr_time(
+        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+        analog_mux_additional_observation_attempts > 0u
+            ? MUX_DMA_PHASE_PATH_COMPARISON_RETRY
+            : MUX_DMA_PHASE_PATH_SECONDARY_FAULT);
     return;
   }
 
@@ -2617,8 +2774,20 @@ static void analog_mux_dma_isr(void) {
       .attempts = analog_mux_phase_scratch,
       .selection = &analog_mux_phase_selection,
       .entry_cycle = entry_cycle,
+      .additional_observation_attempts =
+          analog_mux_additional_observation_attempts,
+      .additional_observation_cycles =
+          analog_mux_additional_observation_cycles,
+      .additional_observation_recovered =
+          analog_mux_additional_observation_recovered,
+      .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
   };
-  mux_dma_phase_note_comparison(&note);
+  if (can_publish) {
+    guard_reason = analog_mux_publish_guard(start_serial_entry, &post_flags);
+    if (guard_reason != MUX_DMA_PHASE_REJECT_NONE) {
+      goto publish_guard_fault;
+    }
+  }
   mux_dma_state.expect_half = !half_flag;
   // On startup the first valid half only primes the order check.
   // The first full completion proves both halves have been checked.
@@ -2632,33 +2801,46 @@ static void analog_mux_dma_isr(void) {
                                 publish_adc_remaining,
                                 publish_gpio_normalized, pins, timer_count,
                                 attempt_count);
-    mux_dma_phase_note_isr_time(board_cycle_count() - entry_cycle,
-                                entry_to_first_gpio_cycles);
+    mux_dma_phase_note_comparison(&note);
+    mux_dma_phase_note_isr_time(
+        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+        analog_mux_additional_observation_attempts > 0u
+            ? MUX_DMA_PHASE_PATH_COMPARISON_RETRY
+            : MUX_DMA_PHASE_PATH_INITIAL_HT_HELD);
     return;
   }
-  const bool one_step =
-      analog_mux_phase_selection.accepted &&
-      analog_mux_phase_selection.classification ==
-          MUX_DMA_PHASE_CLASS_ONE_STEP;
-  if (!mux_dma_commit_staged(one_step, analog_mux_store_staged_frame,
-                             NULL)) {
+  if (!mux_dma_commit_staged(analog_mux_phase_selection.classification,
+                             analog_mux_store_staged_frame, NULL)) {
     // Staging was lost between guard and commit: fault, no partial
     // reader update, no generation or published increment.
     mux_dma_state.rejected_frames++;
     mux_dma_note_fault(MUX_DMA_FAULT_BOTH_FLAGS);
     analog_dma_error_count++;
     analog_fault_pending = true;
-    mux_dma_phase_note_isr_time(board_cycle_count() - entry_cycle,
-                                entry_to_first_gpio_cycles);
+    static mux_dma_phase_note_t fault_note;
+    fault_note = note;
+    fault_note.outcome_fault = true;
+    fault_note.legacy_accepted = false;
+    mux_dma_phase_note_comparison(&fault_note);
+    mux_dma_phase_note_isr_time(
+        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+        analog_mux_additional_observation_attempts > 0u
+            ? MUX_DMA_PHASE_PATH_COMPARISON_RETRY
+            : MUX_DMA_PHASE_PATH_SECONDARY_FAULT);
     return;
   }
+  mux_dma_phase_note_comparison(&note);
   adc_initialized = true;
   analog_mux_initial_ht_held = false;
   const uint32_t elapsed = board_cycle_count() - entry_cycle;
   if (elapsed > mux_dma_state.max_isr_cycles) {
     mux_dma_state.max_isr_cycles = elapsed;
   }
-  mux_dma_phase_note_isr_time(elapsed, entry_to_first_gpio_cycles);
+  mux_dma_phase_note_isr_time(
+      elapsed, entry_to_first_gpio_cycles,
+      analog_mux_additional_observation_attempts > 0u
+          ? MUX_DMA_PHASE_PATH_COMPARISON_RETRY
+          : MUX_DMA_PHASE_PATH_NORMAL_PUBLISH);
   analog_mux_prev_good_update(entry_cycle, elapsed, half_flag,
                               progressed, publish_adc_remaining,
                               publish_gpio_normalized, pins, timer_count,
