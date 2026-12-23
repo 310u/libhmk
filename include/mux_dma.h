@@ -1134,18 +1134,23 @@ bool mux_dma_phase_additional_observation_allowed(
     uint32_t now_cycle);
 void mux_dma_phase_note_entry_interval(uint32_t interval_cycles,
                                        uint32_t bucket);
-// Op 8: snapshot the aggregate into the paging buffer and answer the
-// info block.  Op 9: page it out by snapshot id.
+// Op 8: snapshot BOTH aggregates (normal 596 B and extension
+// 296 B) in one read section under the aggregate update sequence
+// (same even sequence before/after, at most 16 tries shared) and
+// answer the info block; only on success are the common snapshot
+// id and both valid states published.  Op 9: page the normal
+// record out by snapshot id.
 bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
                                     uint32_t current_adc_start_path,
                                     uint8_t *payload);
 bool mux_dma_command_phase_page(uint16_t page_index,
                                 uint32_t expected_snapshot_id,
                                 uint8_t *payload);
-// Ops 10/11: B1.1 extension snapshot/page.  The snapshot is taken
-// under the aggregate update sequence (even sequence before/after,
-// at most 16 tries); on failure it returns false and no partial
-// aggregate is answered as success.  Pages are immutable per id.
+// Ops 10/11: B1.1 extension header/page for the record committed
+// by op 8.  Op 10 never re-aggregates, re-numbers or substitutes
+// the current reset_id; before any successful op 8 (or after a
+// diagnostic RESET) it returns false and no partial data is
+// answered.  Pages are immutable per id.
 bool mux_dma_command_phase_ext_snapshot(uint8_t *payload);
 bool mux_dma_command_phase_ext_page(uint16_t page_index,
                                     uint32_t expected_snapshot_id,
@@ -1158,15 +1163,45 @@ bool mux_dma_command_phase_ext_page(uint16_t page_index,
 // publishing; on any failure it discards the staging and nothing the
 // reader references has been touched.  Commit stores the frame (the
 // callback records the full-scan generation), then increments the
-// published counters and, for a one-step adoption, the adopted
-// counter -- each exactly once, no dummy generation.
+// published counters and, only for an actually adopted candidate
+// route, the adopted counter -- each exactly once, no dummy
+// generation.
+//
+// The publish route is the ground the frame is actually published
+// on, kept distinct from the comparison classification: in B1.1
+// the legacy judgement publishes (LEGACY) even when the comparison
+// selected a STEP0_COMPLETE / ONE_STEP candidate, and such a
+// publication must never count as an adoption.
+typedef enum {
+  MUX_DMA_PUBLISH_ROUTE_INVALID = 0,
+  MUX_DMA_PUBLISH_ROUTE_LEGACY,        // legacy judgement (B1.1)
+  MUX_DMA_PUBLISH_ROUTE_NORMAL,        // new judgement, normal phase
+  MUX_DMA_PUBLISH_ROUTE_ONE_STEP,      // new judgement, adopted +1
+  MUX_DMA_PUBLISH_ROUTE_STEP0_COMPLETE // new judgement, adopted step 0
+} mux_dma_publish_route_t;
+
+// Decide the actual publish route.  legacy_publish (B1.1) always
+// yields LEGACY regardless of the comparison selection, which is
+// preserved untouched for the aggregate.  Otherwise the route
+// comes from the accepted selection, gated by the independent
+// allow flags: allowing ONE_STEP never allows STEP0_COMPLETE.
+// Anything else is INVALID and must be refused before publishing.
+mux_dma_publish_route_t mux_dma_publish_route_decide(
+    bool legacy_publish, const mux_dma_phase_selection_t *selection,
+    bool allow_one_step, bool allow_step0_complete);
+
 typedef void (*mux_dma_store_frame_fn)(void *ctx,
                                        const uint16_t frame[MUX_DMA_STEPS]
                                                            [MUX_DMA_LANES]);
 void mux_dma_stage_completed_half(const volatile uint16_t *completed_half);
 bool mux_dma_staging_valid(void);
 void mux_dma_discard_staged(void);
-bool mux_dma_commit_staged(uint32_t classification,
+// False (staging discarded, nothing stored or counted) when the
+// staging is invalid, the store callback is missing, or the route
+// is INVALID.  The adopted counter moves only after a valid
+// staging passed the caller's guards and store + generation
+// update completed here.
+bool mux_dma_commit_staged(mux_dma_publish_route_t route,
                            mux_dma_store_frame_fn store,
                            void *ctx);
 
@@ -1372,7 +1407,16 @@ typedef struct {
   bool published_since_restart_valid;
   uint16_t phase_staging[MUX_DMA_STEPS][MUX_DMA_LANES];
   bool phase_staging_valid;
+  // Committed phase snapshot (normal + extension, one op-8 read
+  // section): phase_snapshot_counter only numbers attempts, so a
+  // failed op 8 never reuses an old id; phase_snapshot_id and the
+  // valid flag are published only on success.  Id 0 is reserved
+  // and skipped on wrap.  phase_snapshot_reset_id is the reset_id
+  // captured at commit time, never substituted afterwards.
+  uint32_t phase_snapshot_counter;
   uint32_t phase_snapshot_id;
+  uint32_t phase_snapshot_reset_id;
+  bool phase_snapshot_valid;
   uint32_t phase_agg_fields[MUX_DMA_FP_FIELDS];
   // Aggregate counters (the field table above is the snapshot copy).
   uint32_t phase_total_comparisons;

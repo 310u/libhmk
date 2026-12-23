@@ -1074,6 +1074,22 @@ void mux_dma_stage_frame(uint16_t frame[MUX_DMA_STEPS][MUX_DMA_LANES],
 // State
 // ---------------------------------------------------------------------------
 
+// Aggregate update sequence helpers (B1.1): odd while a note
+// function mutates the aggregate, even when stable.  Release/acquire
+// atomics give the target MCU a correct memory order; the snapshot
+// reader requires the same even sequence before and after assembly.
+// Every live field the op-8 snapshot reads is mutated only inside
+// such a section (comparison / ISR-time / entry-interval notes,
+// commit's published + adopted counters, note_published, RESET).
+static void mux_dma_phase_agg_begin(void) {
+  (void)__atomic_fetch_add((uint32_t *)&mux_dma_state.phase_agg_seq, 1u,
+                           __ATOMIC_ACQ_REL);
+}
+static void mux_dma_phase_agg_end(void) {
+  (void)__atomic_fetch_add((uint32_t *)&mux_dma_state.phase_agg_seq, 1u,
+                           __ATOMIC_RELEASE);
+}
+
 void mux_dma_init(void) {
   memset(&mux_dma_state, 0, sizeof(mux_dma_state));
   mux_dma_state.expect_half = true;
@@ -1081,6 +1097,7 @@ void mux_dma_init(void) {
 
 void mux_dma_reset_diagnostics(void) {
   mux_dma_state_t *state = &mux_dma_state;
+  mux_dma_phase_agg_begin();
   state->half_count = 0u;
   state->full_count = 0u;
   state->irq_entries = 0u;
@@ -1089,6 +1106,14 @@ void mux_dma_reset_diagnostics(void) {
   state->max_isr_cycles = 0u;
   state->read_failed = false;
   state->reset_id++;
+  // A committed phase snapshot (normal + extension) does not
+  // survive RESET: ops 9-11 must not serve pre-RESET records
+  // under a post-RESET reset_id.  The numbering counter is kept,
+  // so the next op 8 never reuses the invalidated id.
+  state->phase_snapshot_valid = false;
+  state->phase_snapshot_id = 0u;
+  state->phase_ext_snapshot_id = 0u;
+  mux_dma_phase_agg_end();
   // error/fallback/recovery counts, the latched fault reason and the
   // C1.1 first-fault record (plus its secondary counter) are the
   // since-boot history and deliberately survive.  The unit B phase
@@ -1116,8 +1141,10 @@ void mux_dma_note_restart(void) {
 }
 
 void mux_dma_note_published(void) {
+  mux_dma_phase_agg_begin();
   mux_dma_state.published_generations++;
   mux_dma_state.published_since_restart_count++;
+  mux_dma_phase_agg_end();
 }
 
 uint32_t mux_dma_published_since_restart(void) {
@@ -1145,35 +1172,60 @@ void mux_dma_discard_staged(void) {
   mux_dma_state.phase_staging_valid = false;
 }
 
-bool mux_dma_commit_staged(uint32_t classification,
+mux_dma_publish_route_t mux_dma_publish_route_decide(
+    bool legacy_publish, const mux_dma_phase_selection_t *selection,
+    bool allow_one_step, bool allow_step0_complete) {
+  if (legacy_publish) {
+    // B1.1: the legacy judgement is the publishing ground.  The
+    // comparison selection (candidate / selected / continuity) is
+    // recorded as-is and never turns this into an adoption.
+    return MUX_DMA_PUBLISH_ROUTE_LEGACY;
+  }
+  if (selection == NULL || !selection->accepted ||
+      !selection->selected_valid) {
+    return MUX_DMA_PUBLISH_ROUTE_INVALID;
+  }
+  switch (selection->classification) {
+  case MUX_DMA_PHASE_CLASS_NORMAL_PRE:
+  case MUX_DMA_PHASE_CLASS_NORMAL_POST:
+    return MUX_DMA_PUBLISH_ROUTE_NORMAL;
+  case MUX_DMA_PHASE_CLASS_ONE_STEP:
+    return allow_one_step ? MUX_DMA_PUBLISH_ROUTE_ONE_STEP
+                          : MUX_DMA_PUBLISH_ROUTE_INVALID;
+  case MUX_DMA_PHASE_CLASS_STEP0_COMPLETE:
+    // Independent flag: allowing ONE_STEP never allows STEP0.
+    return allow_step0_complete
+               ? MUX_DMA_PUBLISH_ROUTE_STEP0_COMPLETE
+               : MUX_DMA_PUBLISH_ROUTE_INVALID;
+  default:
+    return MUX_DMA_PUBLISH_ROUTE_INVALID;
+  }
+}
+
+bool mux_dma_commit_staged(mux_dma_publish_route_t route,
                            mux_dma_store_frame_fn store, void *ctx) {
-  if (!mux_dma_state.phase_staging_valid || store == NULL) {
+  if (!mux_dma_state.phase_staging_valid || store == NULL ||
+      route == MUX_DMA_PUBLISH_ROUTE_INVALID) {
     mux_dma_discard_staged();
     return false;
   }
   store(ctx, mux_dma_state.phase_staging);
   mux_dma_state.phase_staging_valid = false;
-  mux_dma_note_published();
-  if (classification == MUX_DMA_PHASE_CLASS_ONE_STEP) {
+  // Published + adopted counters move in one aggregate section,
+  // only now that store and the generation update completed.
+  // LEGACY / NORMAL publications never count as adoptions.
+  mux_dma_phase_agg_begin();
+  mux_dma_state.published_generations++;
+  mux_dma_state.published_since_restart_count++;
+  if (route == MUX_DMA_PUBLISH_ROUTE_ONE_STEP) {
     mux_dma_state.phase_one_step_adopted++;
-  } else if (classification == MUX_DMA_PHASE_CLASS_STEP0_COMPLETE) {
+  } else if (route == MUX_DMA_PUBLISH_ROUTE_STEP0_COMPLETE) {
     mux_dma_state.phase_step0_adopted++;
   }
+  mux_dma_phase_agg_end();
   return true;
 }
 
-// Aggregate update sequence helpers (B1.1): odd while a note
-// function mutates the aggregate, even when stable.  Release/acquire
-// atomics give the target MCU a correct memory order; the snapshot
-// reader requires the same even sequence before and after assembly.
-static void mux_dma_phase_agg_begin(void) {
-  (void)__atomic_fetch_add((uint32_t *)&mux_dma_state.phase_agg_seq, 1u,
-                           __ATOMIC_ACQ_REL);
-}
-static void mux_dma_phase_agg_end(void) {
-  (void)__atomic_fetch_add((uint32_t *)&mux_dma_state.phase_agg_seq, 1u,
-                           __ATOMIC_RELEASE);
-}
 
 uint32_t mux_dma_phase_entry_gpio_bucket(uint32_t cycles) {
   static const uint32_t bounds[MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS - 1u] = {
@@ -2345,6 +2397,206 @@ bool mux_dma_command_fault_ext_page(uint16_t page_index,
   return true;
 }
 
+// Test-only injection point between the normal and extension
+// assembly inside one op-8 read section.  Weak and undefined in
+// firmware (NULL there); the native tests define it to prove an
+// update injected mid-assembly retries both records instead of
+// mixing generations.
+__attribute__((weak)) void mux_dma_phase_snapshot_test_hook(void);
+
+// Assemble the normal 596 B record.  Caller owns the read section
+// (sequence check) and the common snapshot id; this function never
+// commits a snapshot by itself.
+static void mux_dma_phase_assemble_normal(mux_dma_state_t *state,
+                                          uint32_t snapshot_id,
+                                          uint32_t current_start_serial,
+                                          uint32_t current_adc_start_path) {
+  uint32_t *fields = state->phase_agg_fields;
+  memset(fields, 0, sizeof(state->phase_agg_fields));
+  #define MUX_DMA_FP_SET(index, value)                                           \
+  do {                                                                       \
+    fields[(index)] = (value);                                               \
+    fields[MUX_DMA_FP_VALID_MASK_0 + (index) / 32u] |=                       \
+        1u << ((index) % 32u);                                               \
+  } while (0)
+  MUX_DMA_FP_SET(MUX_DMA_FP_VERSION, MUX_DMA_PHASE_AGG_VERSION);
+  MUX_DMA_FP_SET(MUX_DMA_FP_BYTE_LENGTH, MUX_DMA_PHASE_AGG_BYTES);
+  MUX_DMA_FP_SET(MUX_DMA_FP_SNAPSHOT_ID, snapshot_id);
+  MUX_DMA_FP_SET(MUX_DMA_FP_ALLOW_ONE_STEP,
+                 HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u);
+  MUX_DMA_FP_SET(MUX_DMA_FP_LEGACY_COMPARISON_ACTIVE,
+                 HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
+  MUX_DMA_FP_SET(MUX_DMA_FP_MODE, MUX_DMA_MODE);
+  MUX_DMA_FP_SET(MUX_DMA_FP_TOTAL_COMPARISONS,
+                 state->phase_total_comparisons);
+  MUX_DMA_FP_SET(MUX_DMA_FP_BOTH_ACCEPT, state->phase_both_accept);
+  MUX_DMA_FP_SET(MUX_DMA_FP_BOTH_REJECT, state->phase_both_reject);
+  MUX_DMA_FP_SET(MUX_DMA_FP_OLD_ONLY_ACCEPT, state->phase_old_only_accept);
+  MUX_DMA_FP_SET(MUX_DMA_FP_NEW_ONLY_ACCEPT, state->phase_new_only_accept);
+  MUX_DMA_FP_SET(MUX_DMA_FP_ADDITIONAL_OBSERVATION_NEEDED,
+                 state->phase_additional_observation_needed);
+  MUX_DMA_FP_SET(MUX_DMA_FP_NORMAL_SELECTED, state->phase_normal_selected);
+  MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES,
+                 state->phase_one_step_candidates);
+  MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_SELECTED,
+                 state->phase_one_step_selected);
+  MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_ADOPTED,
+                 state->phase_one_step_adopted);
+  MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_CONFIRMED,
+                 state->phase_continuity_confirmed);
+  MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_UNKNOWN,
+                 state->phase_continuity_unknown);
+  MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_MISMATCH,
+                 state->phase_continuity_mismatch);
+  MUX_DMA_FP_SET(MUX_DMA_FP_CONSECUTIVE_ONE_STEP_REJECTS,
+                 state->phase_consecutive_one_step_rejects);
+  MUX_DMA_FP_SET(MUX_DMA_FP_MAX_ISR_CYCLES, state->phase_max_isr_cycles);
+  MUX_DMA_FP_SET(MUX_DMA_FP_MAX_ENTRY_TO_FIRST_GPIO_CYCLES,
+                 state->phase_max_entry_to_first_gpio_cycles);
+  if (state->phase_irq_interval_valid) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_MIN_CYCLES,
+                   state->phase_irq_interval_min_cycles);
+    MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_MAX_CYCLES,
+                   state->phase_irq_interval_max_cycles);
+    MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_LAST_CYCLES,
+                   state->phase_irq_interval_last_cycles);
+  }
+  for (uint32_t i = 0u; i < 4u; i++) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_BUCKET0 + i,
+                   state->phase_irq_interval_buckets[i]);
+  }
+  // irq_disable_max_cycles is not measured by this build: its valid
+  // bit stays clear so the CLI reports "not measured", not zero.
+  if (state->published_since_restart_valid) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_PUBLISHED_SINCE_RESTART,
+                   state->published_since_restart_count);
+  }
+  MUX_DMA_FP_SET(MUX_DMA_FP_CURRENT_START_SERIAL, current_start_serial);
+  MUX_DMA_FP_SET(MUX_DMA_FP_CURRENT_ADC_START_PATH,
+                 current_adc_start_path);
+  MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_MISMATCH_VALID,
+                 state->phase_first_mismatch_valid ? 1u : 0u);
+  if (state->phase_first_mismatch_valid) {
+    for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
+      MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_MISMATCH_BLOCK + i,
+                     state->phase_first_mismatch_block[i]);
+    }
+  }
+  MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_PHASE_FAULT_VALID,
+                 state->phase_first_fault_valid ? 1u : 0u);
+  if (state->phase_first_fault_valid) {
+    for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
+      MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_PHASE_FAULT_BLOCK + i,
+                     state->phase_first_fault_block[i]);
+    }
+  }
+  MUX_DMA_FP_SET(MUX_DMA_FP_LAST_REJECT_VALID,
+                 state->phase_last_reject_valid ? 1u : 0u);
+  if (state->phase_last_reject_valid) {
+    for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
+      MUX_DMA_FP_SET(MUX_DMA_FP_LAST_REJECT_BLOCK + i,
+                     state->phase_last_reject_block[i]);
+    }
+  }
+  for (uint32_t i = 0u; i < MUX_DMA_PHASE_RETRY_CATEGORIES; i++) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_RETRY_COUNTS + i,
+                   state->phase_retry_counts[i]);
+  }
+  for (uint32_t i = 0u; i < MUX_DMA_PHASE_REJECT_COUNT; i++) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_REJECT_REASON_COUNTS + i,
+                   state->phase_reject_reason_counts[i]);
+  }
+    for (uint32_t i = 0u; i < 5u; i++) {
+    MUX_DMA_FP_SET(MUX_DMA_FP_VALID_MASK_0 + i,
+                   fields[MUX_DMA_FP_VALID_MASK_0 + i]);
+  }
+  #undef MUX_DMA_FP_SET
+  }
+
+  // Assemble the extension 296 B record in the same read section and
+  // under the same snapshot id as the normal record.
+static void mux_dma_phase_assemble_ext(mux_dma_state_t *state,
+                                       uint32_t snapshot_id) {
+  uint32_t *fields = state->phase_ext_agg_fields;
+  memset(fields, 0, sizeof(state->phase_ext_agg_fields));
+#define MUX_DMA_PX_SET(index, value)                                           \
+  do {                                                                       \
+    fields[(index)] = (value);                                               \
+    fields[MUX_DMA_PX_VALID_MASK_0 + (index) / 32u] |=                       \
+        1u << ((index) % 32u);                                               \
+  } while (0)
+  MUX_DMA_PX_SET(MUX_DMA_PX_VERSION, MUX_DMA_PHASE_EXT_AGG_VERSION);
+  MUX_DMA_PX_SET(MUX_DMA_PX_BYTE_LENGTH, MUX_DMA_PHASE_EXT_AGG_BYTES);
+  MUX_DMA_PX_SET(MUX_DMA_PX_SNAPSHOT_ID, snapshot_id);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ALLOW_STEP0_COMPLETE,
+                 HMK_MUX_DMA_ALLOW_STEP0_COMPLETE ? 1u : 0u);
+  MUX_DMA_PX_SET(MUX_DMA_PX_COMPARISON_RETRY_ENABLED,
+                 HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CANDIDATES,
+                 state->phase_step0_candidates);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_CONFIRMED,
+                 state->phase_step0_continuity_confirmed);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_UNKNOWN,
+                 state->phase_step0_continuity_unknown);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_MISMATCH,
+                 state->phase_step0_continuity_mismatch);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_SELECTED, state->phase_step0_selected);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_ADOPTED, state->phase_step0_adopted);
+  MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_BOUNDARY_CROSSED,
+                 state->phase_step0_boundary_crossed);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CANDIDATES,
+                 state->phase_one_step_candidates);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_CONFIRMED,
+                 state->phase_one_step_continuity_confirmed);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_UNKNOWN,
+                 state->phase_one_step_continuity_unknown);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_MISMATCH,
+                 state->phase_one_step_continuity_mismatch);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_SELECTED,
+                 state->phase_one_step_selected);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_ADOPTED,
+                 state->phase_one_step_adopted);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_EXECUTED,
+                 state->phase_additional_observation_executed);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_ATTEMPTS,
+                 state->phase_additional_observation_attempts);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_RECOVERED,
+                 state->phase_additional_observation_recovered);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_UNCONFIRMED,
+                 state->phase_additional_observation_unconfirmed);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_MAX_CYCLES,
+                 state->phase_additional_observation_max_cycles);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_COUNT,
+                 state->phase_entry_gpio_count);
+  MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_MAX_CYCLES,
+                 state->phase_max_entry_to_first_gpio_cycles);
+  for (uint32_t i = 0u; i < MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS; i++) {
+    MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_BUCKETS + i,
+                   state->phase_entry_gpio_buckets[i]);
+  }
+  for (uint32_t i = 0u; i < MUX_DMA_PHASE_PATH_COUNT; i++) {
+    MUX_DMA_PX_SET(MUX_DMA_PX_PATH_COUNTS + i,
+                   state->phase_path_counts[i]);
+    MUX_DMA_PX_SET(MUX_DMA_PX_PATH_MAX_CYCLES + i,
+                   state->phase_path_max_cycles[i]);
+    MUX_DMA_PX_SET(MUX_DMA_PX_PATH_OVER_PERIOD + i,
+                   state->phase_path_over_period[i]);
+  }
+  MUX_DMA_PX_SET(MUX_DMA_PX_FIRST_STEP0_VALID,
+                 state->phase_first_step0_valid ? 1u : 0u);
+  if (state->phase_first_step0_valid) {
+    for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
+      MUX_DMA_PX_SET(MUX_DMA_PX_FIRST_STEP0_BLOCK + i,
+                     state->phase_first_step0_block[i]);
+    }
+  }
+  for (uint32_t i = 0u; i < 3u; i++) {
+    MUX_DMA_PX_SET(MUX_DMA_PX_VALID_MASK_0 + i,
+                   fields[MUX_DMA_PX_VALID_MASK_0 + i]);
+  }
+#undef MUX_DMA_PX_SET
+}
+
 bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
                                     uint32_t current_adc_start_path,
                                     uint8_t *payload) {
@@ -2352,142 +2604,65 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
     return false;
   }
   mux_dma_state_t *state = &mux_dma_state;
-  state->phase_snapshot_id++;
-  uint32_t *fields = state->phase_agg_fields;
-  // B1.1: the aggregate update sequence covers every field the ISR
-  // mutates (comparison, ISR-time and entry-interval notes).  Only
-  // the same even sequence before and after assembly proves a
-  // consistent snapshot; at most 16 tries, then failure is explicit
-  // and no partial aggregate is answered as success.
-  uint32_t snapshot_retries = 0u;
-  // cppcheck-suppress variableScope // compared after assembly below
-  uint32_t seq_before;
-  bool snapshot_consistent = false;
-  do {
-    seq_before = __atomic_load_n((uint32_t *)&state->phase_agg_seq,
-                                 __ATOMIC_ACQUIRE);
+  // Invalidate both records first: a failed op 8 (and any op 9-11
+  // racing it) must never serve the previous generation.  The
+  // numbering counter is separate from the published id, so the
+  // failed attempt's id is consumed and never reused; id 0 is
+  // reserved and skipped on wrap.
+  state->phase_snapshot_valid = false;
+  state->phase_snapshot_id = 0u;
+  state->phase_ext_snapshot_id = 0u;
+  uint32_t snapshot_id = ++state->phase_snapshot_counter;
+  if (snapshot_id == 0u) {
+    snapshot_id = ++state->phase_snapshot_counter;
+  }
+  // One read section for both records: the same even aggregate
+  // sequence before and after assembling normal + extension, at
+  // most 16 tries shared across both.  Common snapshot_id,
+  // reset_id, mode and settings come from this section only.
+  uint32_t reset_id = 0u;
+  bool consistent = false;
+  for (uint32_t attempt = 0u; attempt < 16u && !consistent; attempt++) {
+    const uint32_t seq_before = __atomic_load_n(
+        (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
     if ((seq_before & 1u) != 0u) {
       continue;
     }
-    memset(fields, 0, sizeof(state->phase_agg_fields));
-#define MUX_DMA_FP_SET(index, value)                                           \
-    do {                                                                       \
-      fields[(index)] = (value);                                               \
-      fields[MUX_DMA_FP_VALID_MASK_0 + (index) / 32u] |=                       \
-          1u << ((index) % 32u);                                               \
-    } while (0)
-    MUX_DMA_FP_SET(MUX_DMA_FP_VERSION, MUX_DMA_PHASE_AGG_VERSION);
-    MUX_DMA_FP_SET(MUX_DMA_FP_BYTE_LENGTH, MUX_DMA_PHASE_AGG_BYTES);
-    MUX_DMA_FP_SET(MUX_DMA_FP_SNAPSHOT_ID, state->phase_snapshot_id);
-    MUX_DMA_FP_SET(MUX_DMA_FP_ALLOW_ONE_STEP,
-                   HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u);
-    MUX_DMA_FP_SET(MUX_DMA_FP_LEGACY_COMPARISON_ACTIVE,
-                   HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
-    MUX_DMA_FP_SET(MUX_DMA_FP_MODE, MUX_DMA_MODE);
-    MUX_DMA_FP_SET(MUX_DMA_FP_TOTAL_COMPARISONS,
-                   state->phase_total_comparisons);
-    MUX_DMA_FP_SET(MUX_DMA_FP_BOTH_ACCEPT, state->phase_both_accept);
-    MUX_DMA_FP_SET(MUX_DMA_FP_BOTH_REJECT, state->phase_both_reject);
-    MUX_DMA_FP_SET(MUX_DMA_FP_OLD_ONLY_ACCEPT, state->phase_old_only_accept);
-    MUX_DMA_FP_SET(MUX_DMA_FP_NEW_ONLY_ACCEPT, state->phase_new_only_accept);
-    MUX_DMA_FP_SET(MUX_DMA_FP_ADDITIONAL_OBSERVATION_NEEDED,
-                   state->phase_additional_observation_needed);
-    MUX_DMA_FP_SET(MUX_DMA_FP_NORMAL_SELECTED, state->phase_normal_selected);
-    MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES,
-                   state->phase_one_step_candidates);
-    MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_SELECTED,
-                   state->phase_one_step_selected);
-    MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_ADOPTED,
-                   state->phase_one_step_adopted);
-    MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_CONFIRMED,
-                   state->phase_continuity_confirmed);
-    MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_UNKNOWN,
-                   state->phase_continuity_unknown);
-    MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_MISMATCH,
-                   state->phase_continuity_mismatch);
-    MUX_DMA_FP_SET(MUX_DMA_FP_CONSECUTIVE_ONE_STEP_REJECTS,
-                   state->phase_consecutive_one_step_rejects);
-    MUX_DMA_FP_SET(MUX_DMA_FP_MAX_ISR_CYCLES, state->phase_max_isr_cycles);
-    MUX_DMA_FP_SET(MUX_DMA_FP_MAX_ENTRY_TO_FIRST_GPIO_CYCLES,
-                   state->phase_max_entry_to_first_gpio_cycles);
-    if (state->phase_irq_interval_valid) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_MIN_CYCLES,
-                     state->phase_irq_interval_min_cycles);
-      MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_MAX_CYCLES,
-                     state->phase_irq_interval_max_cycles);
-      MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_LAST_CYCLES,
-                     state->phase_irq_interval_last_cycles);
+    reset_id = state->reset_id;
+    mux_dma_phase_assemble_normal(state, snapshot_id,
+                                  current_start_serial,
+                                  current_adc_start_path);
+    if (mux_dma_phase_snapshot_test_hook != NULL) {
+      mux_dma_phase_snapshot_test_hook();
     }
-    for (uint32_t i = 0u; i < 4u; i++) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_IRQ_ENTRY_INTERVAL_BUCKET0 + i,
-                     state->phase_irq_interval_buckets[i]);
-    }
-    // irq_disable_max_cycles is not measured by this build: its valid
-    // bit stays clear so the CLI reports "not measured", not zero.
-    if (state->published_since_restart_valid) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_PUBLISHED_SINCE_RESTART,
-                     state->published_since_restart_count);
-    }
-    MUX_DMA_FP_SET(MUX_DMA_FP_CURRENT_START_SERIAL, current_start_serial);
-    MUX_DMA_FP_SET(MUX_DMA_FP_CURRENT_ADC_START_PATH,
-                   current_adc_start_path);
-    MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_MISMATCH_VALID,
-                   state->phase_first_mismatch_valid ? 1u : 0u);
-    if (state->phase_first_mismatch_valid) {
-      for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
-        MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_MISMATCH_BLOCK + i,
-                       state->phase_first_mismatch_block[i]);
-      }
-    }
-    MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_PHASE_FAULT_VALID,
-                   state->phase_first_fault_valid ? 1u : 0u);
-    if (state->phase_first_fault_valid) {
-      for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
-        MUX_DMA_FP_SET(MUX_DMA_FP_FIRST_PHASE_FAULT_BLOCK + i,
-                       state->phase_first_fault_block[i]);
-      }
-    }
-    MUX_DMA_FP_SET(MUX_DMA_FP_LAST_REJECT_VALID,
-                   state->phase_last_reject_valid ? 1u : 0u);
-    if (state->phase_last_reject_valid) {
-      for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
-        MUX_DMA_FP_SET(MUX_DMA_FP_LAST_REJECT_BLOCK + i,
-                       state->phase_last_reject_block[i]);
-      }
-    }
-    for (uint32_t i = 0u; i < MUX_DMA_PHASE_RETRY_CATEGORIES; i++) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_RETRY_COUNTS + i,
-                     state->phase_retry_counts[i]);
-    }
-    for (uint32_t i = 0u; i < MUX_DMA_PHASE_REJECT_COUNT; i++) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_REJECT_REASON_COUNTS + i,
-                     state->phase_reject_reason_counts[i]);
-    }
-      for (uint32_t i = 0u; i < 5u; i++) {
-      MUX_DMA_FP_SET(MUX_DMA_FP_VALID_MASK_0 + i,
-                     fields[MUX_DMA_FP_VALID_MASK_0 + i]);
-    }
+    mux_dma_phase_assemble_ext(state, snapshot_id);
     const uint32_t seq_after = __atomic_load_n(
         (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
-    snapshot_consistent = seq_after == seq_before;
-  } while (!snapshot_consistent && ++snapshot_retries < 16u);
-#undef MUX_DMA_FP_SET
-  if (!snapshot_consistent) {
+    consistent = seq_after == seq_before;
+  }
+  if (!consistent) {
+    // Explicit failure; both records stay invalid and ops 9-11
+    // return no partial data for this or any older id.
     return false;
   }
+  // Publish the common id and both valid states only on success.
+  state->phase_snapshot_id = snapshot_id;
+  state->phase_ext_snapshot_id = snapshot_id;
+  state->phase_snapshot_reset_id = reset_id;
+  state->phase_snapshot_valid = true;
   memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
   payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
   payload[1] = (uint8_t)MUX_DMA_OP_PHASE_SNAPSHOT;
   mux_dma_put_u16(payload + 2, 0u);
   mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_AGG_PAGES);
   mux_dma_put_u16(payload + 6, (uint16_t)MUX_DMA_PHASE_INFO_BYTES);
-  mux_dma_put_u32(payload + 8, state->phase_snapshot_id);
-  mux_dma_put_u32(payload + 12, state->reset_id);
+  mux_dma_put_u32(payload + 8, snapshot_id);
+  mux_dma_put_u32(payload + 12, reset_id);
   uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
   mux_dma_put_u32(data + 0, MUX_DMA_PHASE_AGG_VERSION);
   mux_dma_put_u32(data + 4, MUX_DMA_PHASE_AGG_BYTES);
   mux_dma_put_u32(data + 8, MUX_DMA_PHASE_AGG_PAGES);
-  mux_dma_put_u32(data + 12, state->phase_snapshot_id);
+  mux_dma_put_u32(data + 12, snapshot_id);
   mux_dma_put_u32(data + 16, HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u);
   mux_dma_put_u32(data + 20, MUX_DMA_MODE);
   return true;
@@ -2496,7 +2671,7 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
 bool mux_dma_command_phase_page(uint16_t page_index,
                                 uint32_t expected_snapshot_id,
                                 uint8_t *payload) {
-  if (payload == NULL ||
+  if (payload == NULL || !mux_dma_state.phase_snapshot_valid ||
       expected_snapshot_id != mux_dma_state.phase_snapshot_id ||
       mux_dma_state.phase_snapshot_id == 0u ||
       page_index >= MUX_DMA_PHASE_AGG_PAGES) {
@@ -2514,7 +2689,7 @@ bool mux_dma_command_phase_page(uint16_t page_index,
   mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_AGG_PAGES);
   mux_dma_put_u16(payload + 6, (uint16_t)data_bytes);
   mux_dma_put_u32(payload + 8, mux_dma_state.phase_snapshot_id);
-  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.phase_snapshot_reset_id);
   uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
   for (uint32_t i = 0u; i < data_bytes; i++) {
     const uint32_t byte_index = offset + i;
@@ -2526,117 +2701,28 @@ bool mux_dma_command_phase_page(uint16_t page_index,
 }
 
 bool mux_dma_command_phase_ext_snapshot(uint8_t *payload) {
-  if (payload == NULL) {
+  // Header of the extension record committed by op 8 only: no
+  // live re-aggregation, no re-numbering, no current reset_id
+  // substitution.  Without a committed snapshot this fails.
+  if (payload == NULL || !mux_dma_state.phase_snapshot_valid ||
+      mux_dma_state.phase_ext_snapshot_id == 0u ||
+      mux_dma_state.phase_ext_snapshot_id !=
+          mux_dma_state.phase_snapshot_id) {
     return false;
   }
-  mux_dma_state_t *state = &mux_dma_state;
-  uint32_t *fields = state->phase_ext_agg_fields;
-  uint32_t retries = 0u;
-  bool consistent = false;
-  do {
-    const uint32_t seq_before = __atomic_load_n(
-        (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
-    if ((seq_before & 1u) != 0u) {
-      continue;
-    }
-    memset(fields, 0, sizeof(state->phase_ext_agg_fields));
-#define MUX_DMA_PX_SET(index, value)                                           \
-    do {                                                                       \
-      fields[(index)] = (value);                                               \
-      fields[MUX_DMA_PX_VALID_MASK_0 + (index) / 32u] |=                       \
-          1u << ((index) % 32u);                                               \
-    } while (0)
-    MUX_DMA_PX_SET(MUX_DMA_PX_VERSION, MUX_DMA_PHASE_EXT_AGG_VERSION);
-    MUX_DMA_PX_SET(MUX_DMA_PX_BYTE_LENGTH, MUX_DMA_PHASE_EXT_AGG_BYTES);
-    MUX_DMA_PX_SET(MUX_DMA_PX_SNAPSHOT_ID, state->phase_snapshot_id);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ALLOW_STEP0_COMPLETE,
-                   HMK_MUX_DMA_ALLOW_STEP0_COMPLETE ? 1u : 0u);
-    MUX_DMA_PX_SET(MUX_DMA_PX_COMPARISON_RETRY_ENABLED,
-                   HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CANDIDATES,
-                   state->phase_step0_candidates);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_CONFIRMED,
-                   state->phase_step0_continuity_confirmed);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_UNKNOWN,
-                   state->phase_step0_continuity_unknown);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_CONTINUITY_MISMATCH,
-                   state->phase_step0_continuity_mismatch);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_SELECTED, state->phase_step0_selected);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_ADOPTED, state->phase_step0_adopted);
-    MUX_DMA_PX_SET(MUX_DMA_PX_STEP0_BOUNDARY_CROSSED,
-                   state->phase_step0_boundary_crossed);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CANDIDATES,
-                   state->phase_one_step_candidates);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_CONFIRMED,
-                   state->phase_one_step_continuity_confirmed);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_UNKNOWN,
-                   state->phase_one_step_continuity_unknown);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_CONTINUITY_MISMATCH,
-                   state->phase_one_step_continuity_mismatch);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_SELECTED,
-                   state->phase_one_step_selected);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ONE_STEP_ADOPTED,
-                   state->phase_one_step_adopted);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_EXECUTED,
-                   state->phase_additional_observation_executed);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_ATTEMPTS,
-                   state->phase_additional_observation_attempts);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_RECOVERED,
-                   state->phase_additional_observation_recovered);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_UNCONFIRMED,
-                   state->phase_additional_observation_unconfirmed);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ADDITIONAL_OBSERVATION_MAX_CYCLES,
-                   state->phase_additional_observation_max_cycles);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_COUNT,
-                   state->phase_entry_gpio_count);
-    MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_MAX_CYCLES,
-                   state->phase_max_entry_to_first_gpio_cycles);
-    for (uint32_t i = 0u; i < MUX_DMA_PHASE_ENTRY_GPIO_BUCKETS; i++) {
-      MUX_DMA_PX_SET(MUX_DMA_PX_ENTRY_GPIO_BUCKETS + i,
-                     state->phase_entry_gpio_buckets[i]);
-    }
-    for (uint32_t i = 0u; i < MUX_DMA_PHASE_PATH_COUNT; i++) {
-      MUX_DMA_PX_SET(MUX_DMA_PX_PATH_COUNTS + i,
-                     state->phase_path_counts[i]);
-      MUX_DMA_PX_SET(MUX_DMA_PX_PATH_MAX_CYCLES + i,
-                     state->phase_path_max_cycles[i]);
-      MUX_DMA_PX_SET(MUX_DMA_PX_PATH_OVER_PERIOD + i,
-                     state->phase_path_over_period[i]);
-    }
-    MUX_DMA_PX_SET(MUX_DMA_PX_FIRST_STEP0_VALID,
-                   state->phase_first_step0_valid ? 1u : 0u);
-    if (state->phase_first_step0_valid) {
-      for (uint32_t i = 0u; i < MUX_DMA_PHASE_BLOCK_FIELDS; i++) {
-        MUX_DMA_PX_SET(MUX_DMA_PX_FIRST_STEP0_BLOCK + i,
-                       state->phase_first_step0_block[i]);
-      }
-    }
-    for (uint32_t i = 0u; i < 3u; i++) {
-      MUX_DMA_PX_SET(MUX_DMA_PX_VALID_MASK_0 + i,
-                     fields[MUX_DMA_PX_VALID_MASK_0 + i]);
-    }
-#undef MUX_DMA_PX_SET
-    const uint32_t seq_after = __atomic_load_n(
-        (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
-    consistent = seq_after == seq_before;
-  } while (!consistent && ++retries < 16u);
-  if (!consistent) {
-    return false;
-  }
-  state->phase_ext_snapshot_id = state->phase_snapshot_id;
   memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
   payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
   payload[1] = (uint8_t)MUX_DMA_OP_PHASE_EXT_SNAPSHOT;
   mux_dma_put_u16(payload + 2, 0u);
   mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_EXT_AGG_PAGES);
   mux_dma_put_u16(payload + 6, (uint16_t)MUX_DMA_PHASE_INFO_BYTES);
-  mux_dma_put_u32(payload + 8, state->phase_ext_snapshot_id);
-  mux_dma_put_u32(payload + 12, state->reset_id);
+  mux_dma_put_u32(payload + 8, mux_dma_state.phase_ext_snapshot_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.phase_snapshot_reset_id);
   uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
   mux_dma_put_u32(data + 0, MUX_DMA_PHASE_EXT_AGG_VERSION);
   mux_dma_put_u32(data + 4, MUX_DMA_PHASE_EXT_AGG_BYTES);
   mux_dma_put_u32(data + 8, MUX_DMA_PHASE_EXT_AGG_PAGES);
-  mux_dma_put_u32(data + 12, state->phase_ext_snapshot_id);
+  mux_dma_put_u32(data + 12, mux_dma_state.phase_ext_snapshot_id);
   mux_dma_put_u32(data + 16, HMK_MUX_DMA_ALLOW_STEP0_COMPLETE ? 1u : 0u);
   mux_dma_put_u32(data + 20, MUX_DMA_MODE);
   return true;
@@ -2645,7 +2731,7 @@ bool mux_dma_command_phase_ext_snapshot(uint8_t *payload) {
 bool mux_dma_command_phase_ext_page(uint16_t page_index,
                                     uint32_t expected_snapshot_id,
                                     uint8_t *payload) {
-  if (payload == NULL ||
+  if (payload == NULL || !mux_dma_state.phase_snapshot_valid ||
       expected_snapshot_id != mux_dma_state.phase_ext_snapshot_id ||
       mux_dma_state.phase_ext_snapshot_id == 0u ||
       page_index >= MUX_DMA_PHASE_EXT_AGG_PAGES) {
@@ -2663,7 +2749,7 @@ bool mux_dma_command_phase_ext_page(uint16_t page_index,
   mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_EXT_AGG_PAGES);
   mux_dma_put_u16(payload + 6, (uint16_t)data_bytes);
   mux_dma_put_u32(payload + 8, mux_dma_state.phase_ext_snapshot_id);
-  mux_dma_put_u32(payload + 12, mux_dma_state.reset_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.phase_snapshot_reset_id);
   uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
   for (uint32_t i = 0u; i < data_bytes; i++) {
     const uint32_t byte_index = offset + i;
@@ -2673,5 +2759,6 @@ bool mux_dma_command_phase_ext_page(uint16_t page_index,
   }
   return true;
 }
+
 
 #endif // HMK_MUX_DMA_ENABLED

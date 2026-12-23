@@ -3445,6 +3445,132 @@ class ScanMuxPhaseTest(unittest.TestCase):
         self.assertEqual(expanded,
                          list(scan_rate_diag.MUX_PHASE_EXT_FIELDS))
 
+    def test_phase_ext_same_id_counter_mismatch_is_corrupt(self):
+        # Same snapshot_id, normal 0 candidates vs extension 1:
+        # different generations (old firmware re-aggregating at
+        # op 10) must be detected, JSON kept, exit nonzero.
+        device = FakeMuxPhaseDevice(
+            ext="ok",
+            record=mux_phase_record_bytes(
+                one_step_phase_candidates=0,
+                continuity_unknown=0,
+                reject_count_continuity_unknown=0,
+            ),
+        )
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(ctx.exception.reason, "phase_ext_inconsistent")
+        partial = ctx.exception.partial
+        self.assertEqual(
+            partial["record"]["one_step_phase_candidates"], 0)
+        self.assertEqual(
+            partial["ext"]["record"]["one_step_candidates"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "phase.json")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_mux_phase_mode(
+                    FakeMuxPhaseDevice(
+                        ext="ok",
+                        record=mux_phase_record_bytes(
+                            one_step_phase_candidates=0,
+                            continuity_unknown=0,
+                            reject_count_continuity_unknown=0,
+                        ),
+                    ),
+                    self.phase_args(phase_json=path))
+            self.assertEqual(exit_code, 1)
+            self.assertIn("phase_ext_inconsistent", stderr.getvalue())
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(obj["ext"]["record"]["one_step_candidates"], 1)
+
+    def test_phase_ext_actual_c_responses_decode_consistent(self):
+        # Decode real C op 8/9/10/11 responses: op 8 commits both
+        # records at 0 candidates, a live candidate is added, then
+        # op 10/11 must still serve the committed 0.
+        import shutil
+        import subprocess
+        gcc = shutil.which("gcc") or shutil.which("cc")
+        if gcc is None:
+            self.skipTest("no C compiler for the firmware harness")
+        root = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..")
+        harness = r"""
+#include <stdio.h>
+#include <string.h>
+#include "mux_dma.h"
+static uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+static void emit(void) { fwrite(payload, 1, sizeof(payload), stdout); }
+int main(void) {
+  mux_dma_init();
+  if (!mux_dma_command_phase_snapshot(2u, 3u, payload)) return 1;
+  emit();
+  uint32_t id = payload[8] | (payload[9] << 8) |
+                ((uint32_t)payload[10] << 16) |
+                ((uint32_t)payload[11] << 24);
+  for (uint16_t page = 0; page < MUX_DMA_PHASE_AGG_PAGES; page++) {
+    if (!mux_dma_command_phase_page(page, id, payload)) return 2;
+    emit();
+  }
+  mux_dma_state.phase_one_step_candidates++;
+  mux_dma_state.phase_agg_seq += 2u;
+  if (!mux_dma_command_phase_ext_snapshot(payload)) return 3;
+  emit();
+  for (uint16_t page = 0; page < MUX_DMA_PHASE_EXT_AGG_PAGES;
+       page++) {
+    if (!mux_dma_command_phase_ext_page(page, id, payload)) return 4;
+    emit();
+  }
+  return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "harness.c")
+            exe = os.path.join(tmp, "harness")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(harness)
+            subprocess.run(
+                [gcc, "-I", os.path.join(root, "include"),
+                 "-DHMK_ADC_MUX_TIMER_DMA=1",
+                 "-DHMK_16K_EXPERIMENT_BOARD=1",
+                 src, os.path.join(root, "src", "mux_dma.c"),
+                 "-o", exe],
+                check=True, capture_output=True)
+            frames = subprocess.run(
+                [exe], check=True, capture_output=True).stdout
+        payload_bytes = 63
+        self.assertEqual(len(frames) % payload_bytes, 0)
+        queue = [
+            bytes([172]) + frames[i:i + payload_bytes]
+            for i in range(0, len(frames), payload_bytes)
+        ]
+
+        class ReplayDevice:
+            def __init__(self, queue):
+                self.queue = list(queue)
+                self.ops = []
+
+            def write(self, report):
+                self.ops.append(report[2])
+                return len(report)
+
+            def read(self, size, timeout_ms):
+                return self.queue.pop(0)
+
+        device = ReplayDevice(queue)
+        result = scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(result["ext"]["status"], "ok")
+        self.assertEqual(
+            result["record"]["one_step_phase_candidates"], 0)
+        self.assertEqual(
+            result["ext"]["record"]["one_step_candidates"], 0)
+        self.assertEqual(result["info"]["snapshot_id"],
+                         result["ext"]["info"]["snapshot_id"])
+        self.assertEqual(result["info"]["reset_id"],
+                         result["ext"]["info"]["reset_id"])
+
     def test_phase_cli_combination_rejected(self):
         for argv in (
             ["scan_rate_diag.py", "--mux-phase", "--mux-fault"],

@@ -1730,8 +1730,8 @@ static void test_staging_transaction(void) {
   // HT: stage the first 56 words only, commit normal.
   mux_dma_stage_completed_half(buffer);
   TEST_ASSERT_TRUE(mux_dma_staging_valid());
-  TEST_ASSERT_TRUE(
-      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_NORMAL_POST, test_publish_store, &reader));
+  TEST_ASSERT_TRUE(mux_dma_commit_staged(MUX_DMA_PUBLISH_ROUTE_NORMAL,
+                                         test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(1u, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(1u, reader.store_count);
   TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.published_generations);
@@ -1750,12 +1750,18 @@ static void test_staging_transaction(void) {
     buffer[i] = 9999u;
   }
   mux_dma_stage_completed_half(buffer + MUX_DMA_HALF_HALFWORDS);
-  TEST_ASSERT_TRUE(
-      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_ONE_STEP, test_publish_store, &reader));
+  // Build-split route: B2 actually adopts the one-step candidate,
+  // B1.1 publishes the same frame on the legacy judgement and the
+  // adopted counter must stay 0 there.
+  TEST_ASSERT_TRUE(mux_dma_commit_staged(
+      HMK_MUX_DMA_ALLOW_ONE_STEP ? MUX_DMA_PUBLISH_ROUTE_ONE_STEP
+                                 : MUX_DMA_PUBLISH_ROUTE_LEGACY,
+      test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(2u, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_state.published_generations);
   TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_published_since_restart());
-  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_one_step_adopted);
+  TEST_ASSERT_EQUAL_UINT32(HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u,
+                           mux_dma_state.phase_one_step_adopted);
   for (uint32_t step = 0u; step < MUX_DMA_STEPS; step++) {
     for (uint32_t lane = 0u; lane < MUX_DMA_LANES; lane++) {
       TEST_ASSERT_EQUAL_UINT16(
@@ -1774,12 +1780,15 @@ static void test_staging_transaction(void) {
   mux_dma_stage_completed_half(buffer);
   mux_dma_discard_staged(); // guard failure path
   TEST_ASSERT_FALSE(mux_dma_staging_valid());
-  TEST_ASSERT_FALSE(
-      mux_dma_commit_staged(MUX_DMA_PHASE_CLASS_ONE_STEP, test_publish_store, &reader));
+  TEST_ASSERT_FALSE(mux_dma_commit_staged(
+      HMK_MUX_DMA_ALLOW_ONE_STEP ? MUX_DMA_PUBLISH_ROUTE_ONE_STEP
+                                 : MUX_DMA_PUBLISH_ROUTE_LEGACY,
+      test_publish_store, &reader));
   TEST_ASSERT_EQUAL_UINT32(generation_before, reader.generation);
   TEST_ASSERT_EQUAL_UINT32(published_before,
                            mux_dma_state.published_generations);
-  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_one_step_adopted);
+  TEST_ASSERT_EQUAL_UINT32(HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u,
+                           mux_dma_state.phase_one_step_adopted);
   TEST_ASSERT_EQUAL_UINT16_ARRAY(&reader_before[0][0], &reader.frame[0][0],
                                  MUX_DMA_HALF_HALFWORDS);
 }
@@ -2074,6 +2083,321 @@ static void test_b11_ext_aggregate_snapshot(void) {
 }
 
 
+// --- Phase 3-C1.2 unit B1.1 fix --------------------------------------------
+
+static void test_b11fix_legacy_publish_step0_not_adopted(void) {
+  // Mandatory synthetic reproduction: TC, boundary 112, N=1944,
+  // K=540, progressed, previous normal CNT_after=801, prev
+  // t0/t1=1000/1100.  Attempt 0 (also the legacy input) has ADC
+  // 106->105; the comparison-only additional observation is a
+  // stable STEP0_COMPLETE.  Legacy publishes; the comparison
+  // selects STEP0; adopted must stay 0 in B1.1 (was 1 pre-fix).
+  test_phase_setup(false);
+  test_phase_context.prev_cnt_after = 801u;
+  test_phase_context.prev_t0_cycle = 1000u;
+  test_phase_context.prev_t1_cycle = 1100u;
+  test_phase_set_attempt(0u, 17300u, 17446u, 105u, 8u, 0u, 1473u,
+                         1539u);
+  test_phase_attempts[0].adc_before = 106u;
+  test_phase_set_attempt(1u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  test_phase_attempts[1].flags_before = 0x20u;
+
+  // Legacy judgement sees only attempt 0's first observation.
+  mux_dma_observation_t obs;
+  memset(&obs, 0, sizeof(obs));
+  obs.full_flag = true;
+  obs.expected_half = false;
+  obs.progressed = true;
+  obs.adc_remaining = 106u;
+  obs.compare_k = 540u;
+  obs.attempt_count = 1u;
+  obs.attempts[0] = (mux_dma_attempt_t){
+      .before = 8u, .after = 8u, .odt = 0u, .cnt = 1539u};
+  mux_dma_verdict_t legacy;
+  mux_dma_evaluate(&obs, &legacy);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_FAULT_NONE, legacy.fault_reason);
+
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_STEP0_COMPLETE,
+                           selection.classification);
+  TEST_ASSERT_EQUAL_UINT32(1u, selection.selected_attempt);
+
+  const mux_dma_phase_note_t note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &test_phase_context,
+      .attempts = test_phase_attempts,
+      .selection = &selection,
+      .entry_cycle = 17000u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 400u,
+      .additional_observation_recovered = true,
+      .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
+  };
+  mux_dma_phase_note_comparison(&note);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_step0_selected);
+
+  // Same route decision the ISR makes.
+  const mux_dma_publish_route_t route = mux_dma_publish_route_decide(
+      !HMK_MUX_DMA_ALLOW_ONE_STEP, &selection,
+      HMK_MUX_DMA_ALLOW_ONE_STEP != 0,
+      HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
+  uint16_t buffer[MUX_DMA_HALF_HALFWORDS] = {0};
+  test_publish_reader_t reader;
+  memset(&reader, 0, sizeof(reader));
+  mux_dma_stage_completed_half(buffer);
+#if HMK_MUX_DMA_ALLOW_ONE_STEP
+  // B2: ONE_STEP permission never allows STEP0_COMPLETE; the
+  // frame is refused before publishing, adopted stays 0.
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PUBLISH_ROUTE_INVALID, route);
+  TEST_ASSERT_FALSE(
+      mux_dma_commit_staged(route, test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(0u, reader.generation);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.published_generations);
+#else
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PUBLISH_ROUTE_LEGACY, route);
+  TEST_ASSERT_TRUE(
+      mux_dma_commit_staged(route, test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(1u, reader.generation);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.published_generations);
+#endif
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_step0_adopted);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_one_step_adopted);
+  // Comparison record is preserved, not overwritten to balance.
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_step0_selected);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_step0_candidates);
+}
+
+static void test_b11fix_publish_route_adoption(void) {
+  uint16_t buffer[MUX_DMA_HALF_HALFWORDS] = {0};
+  test_publish_reader_t reader;
+  memset(&reader, 0, sizeof(reader));
+
+  // ONE_STEP selected by the comparison: B1.1 legacy publication
+  // adopts nothing; B2 publication adopts exactly once.
+  test_phase_setup(true);
+  test_phase_set_candidate(0u, true);
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_ONE_STEP,
+                           selection.classification);
+  mux_dma_publish_route_t route = mux_dma_publish_route_decide(
+      !HMK_MUX_DMA_ALLOW_ONE_STEP, &selection,
+      HMK_MUX_DMA_ALLOW_ONE_STEP != 0,
+      HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
+  mux_dma_stage_completed_half(buffer);
+  TEST_ASSERT_TRUE(
+      mux_dma_commit_staged(route, test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u,
+                           mux_dma_state.phase_one_step_adopted);
+  // Double commit: staging already consumed, nothing moves.
+  TEST_ASSERT_FALSE(
+      mux_dma_commit_staged(route, test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u,
+                           mux_dma_state.phase_one_step_adopted);
+  TEST_ASSERT_EQUAL_UINT32(1u, reader.generation);
+
+  // Independent allow flags, decided purely: ONE_STEP permission
+  // does not allow STEP0, STEP0 permission does not allow
+  // ONE_STEP, and a rejected / unselected candidate is invalid.
+  mux_dma_phase_selection_t step0 = selection;
+  step0.classification = MUX_DMA_PHASE_CLASS_STEP0_COMPLETE;
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_INVALID,
+      mux_dma_publish_route_decide(false, &step0, true, false));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_STEP0_COMPLETE,
+      mux_dma_publish_route_decide(false, &step0, false, true));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_INVALID,
+      mux_dma_publish_route_decide(false, &selection, false, true));
+  mux_dma_phase_selection_t rejected = selection;
+  rejected.accepted = false;
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_INVALID,
+      mux_dma_publish_route_decide(false, &rejected, true, true));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_LEGACY,
+      mux_dma_publish_route_decide(true, &rejected, false, false));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DMA_PUBLISH_ROUTE_INVALID,
+      mux_dma_publish_route_decide(false, NULL, true, true));
+
+  // Invalid route with valid staging: refused, no store, no count.
+  mux_dma_stage_completed_half(buffer);
+  TEST_ASSERT_FALSE(mux_dma_commit_staged(
+      MUX_DMA_PUBLISH_ROUTE_INVALID, test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(1u, reader.generation);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_step0_adopted);
+  // Normal route publishes without adoption.
+  mux_dma_stage_completed_half(buffer);
+  TEST_ASSERT_TRUE(mux_dma_commit_staged(MUX_DMA_PUBLISH_ROUTE_NORMAL,
+                                         test_publish_store, &reader));
+  TEST_ASSERT_EQUAL_UINT32(2u, reader.generation);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_step0_adopted);
+}
+
+// Injection hook for the op-8 mid-assembly update test.
+static uint32_t test_snapshot_hook_calls;
+static bool test_snapshot_hook_armed;
+static bool test_snapshot_hook_always;
+void mux_dma_phase_snapshot_test_hook(void) {
+  if (!test_snapshot_hook_armed) {
+    return;
+  }
+  test_snapshot_hook_calls++;
+  if (!test_snapshot_hook_always) {
+    test_snapshot_hook_armed = false;
+  }
+  // A completed aggregate update between the two assemblies.
+  mux_dma_state.phase_one_step_candidates++;
+  mux_dma_state.phase_agg_seq += 2u;
+}
+
+static bool test_phase_ext_fields(uint32_t *fields,
+                                  uint32_t expected_id) {
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  if (!mux_dma_command_phase_ext_snapshot(payload)) {
+    return false;
+  }
+  TEST_ASSERT_EQUAL_UINT8(MUX_DMA_OP_PHASE_EXT_SNAPSHOT, payload[1]);
+  TEST_ASSERT_EQUAL_UINT32(expected_id, test_get_u32(payload, 8u));
+  uint8_t assembled[MUX_DMA_PHASE_EXT_AGG_BYTES];
+  uint32_t offset = 0u;
+  for (uint16_t page = 0u; page < MUX_DMA_PHASE_EXT_AGG_PAGES;
+       page++) {
+    if (!mux_dma_command_phase_ext_page(page, expected_id, payload)) {
+      return false;
+    }
+    const uint16_t data_bytes =
+        (uint16_t)(payload[6] | (payload[7] << 8u));
+    memcpy(assembled + offset, payload + MUX_DMA_PAGE_HEADER_BYTES,
+           data_bytes);
+    offset += data_bytes;
+  }
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_EXT_AGG_BYTES, offset);
+  for (uint32_t i = 0u; i < MUX_DMA_PX_FIELDS; i++) {
+    fields[i] = test_get_u32(assembled, i * 4u);
+  }
+  return true;
+}
+
+static void test_b11fix_snapshot_atomic(void) {
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  uint32_t normal[MUX_DMA_FP_FIELDS];
+  uint32_t ext[MUX_DMA_PX_FIELDS];
+  test_snapshot_hook_armed = false;
+  test_snapshot_hook_always = false;
+  test_snapshot_hook_calls = 0u;
+
+  // No op 8 yet: ops 9-11 serve nothing.
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(0u, 1u, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(0u, 1u, payload));
+
+  // Op 8 commits both records at candidate count 0.  A live
+  // candidate added afterwards must not leak into op 10/11
+  // (pre-fix: same id, normal 0 vs extension 1).
+  const uint32_t id1 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES]);
+  mux_dma_state.phase_one_step_candidates++;
+  mux_dma_state.phase_agg_seq += 2u;
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id1));
+  TEST_ASSERT_EQUAL_UINT32(0u, ext[MUX_DMA_PX_ONE_STEP_CANDIDATES]);
+  // Repeating op 10 returns the same committed record.
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id1));
+  TEST_ASSERT_EQUAL_UINT32(0u, ext[MUX_DMA_PX_ONE_STEP_CANDIDATES]);
+  TEST_ASSERT_EQUAL_UINT32(id1, ext[MUX_DMA_PX_SNAPSHOT_ID]);
+  TEST_ASSERT_EQUAL_UINT32(id1, normal[MUX_DMA_FP_SNAPSHOT_ID]);
+
+  // Next op 8: both records show the candidate, under a new id;
+  // the old id is refused by ops 9 and 11.
+  const uint32_t id2 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(id2 > id1);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES]);
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id2));
+  TEST_ASSERT_EQUAL_UINT32(1u, ext[MUX_DMA_PX_ONE_STEP_CANDIDATES]);
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(0u, id1, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(0u, id1, payload));
+  // Out-of-range pages refused on both records.
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(
+      (uint16_t)MUX_DMA_PHASE_AGG_PAGES, id2, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(
+      (uint16_t)MUX_DMA_PHASE_EXT_AGG_PAGES, id2, payload));
+
+  // Update injected between the assemblies: both records are
+  // rebuilt, so they agree on the post-update generation.
+  test_snapshot_hook_armed = true;
+  const uint32_t id3 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(test_snapshot_hook_calls >= 1u);
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id3));
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES]);
+  TEST_ASSERT_EQUAL_UINT32(2u, ext[MUX_DMA_PX_ONE_STEP_CANDIDATES]);
+
+  // Update on every attempt: op 8 fails within the shared 16
+  // tries, old and partial data are both unavailable, and the
+  // failed id is consumed (next success skips it).
+  test_snapshot_hook_armed = true;
+  test_snapshot_hook_always = true;
+  test_snapshot_hook_calls = 0u;
+  TEST_ASSERT_FALSE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  TEST_ASSERT_EQUAL_UINT32(16u, test_snapshot_hook_calls);
+  test_snapshot_hook_armed = false;
+  test_snapshot_hook_always = false;
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(0u, id3, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(0u, id3, payload));
+  const uint32_t id4 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(id4 > id3 + 1u);
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id4));
+  TEST_ASSERT_EQUAL_UINT32(
+      normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES],
+      ext[MUX_DMA_PX_ONE_STEP_CANDIDATES]);
+
+  // Sequence stuck odd: op 8 fails, nothing is served.
+  mux_dma_state.phase_agg_seq = 1u;
+  TEST_ASSERT_FALSE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(0u, id4, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  mux_dma_state.phase_agg_seq = 2u;
+  const uint32_t id5 = test_phase_snapshot_fields(normal);
+
+  // Live sequence odd after a successful op 8: the committed
+  // extension is still served as-is.
+  mux_dma_state.phase_agg_seq = 3u;
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id5));
+  mux_dma_state.phase_agg_seq = 4u;
+
+  // RESET invalidates both records; the next op 8 gets a fresh
+  // id and the post-RESET reset_id.
+  const uint32_t reset_before = mux_dma_state.reset_id;
+  mux_dma_reset_diagnostics();
+  TEST_ASSERT_FALSE(mux_dma_command_phase_page(0u, id5, payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(0u, id5, payload));
+  TEST_ASSERT_TRUE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  const uint32_t id6 = test_get_u32(payload, 8u);
+  TEST_ASSERT_TRUE(id6 > id5);
+  TEST_ASSERT_EQUAL_UINT32(reset_before + 1u,
+                           test_get_u32(payload, 12u));
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id6));
+
+  // Id wrap skips the reserved 0.
+  mux_dma_state.phase_snapshot_counter = 0xFFFFFFFEu;
+  TEST_ASSERT_TRUE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  TEST_ASSERT_EQUAL_UINT32(0xFFFFFFFFu, test_get_u32(payload, 8u));
+  TEST_ASSERT_TRUE(mux_dma_command_phase_snapshot(2u, 3u, payload));
+  TEST_ASSERT_EQUAL_UINT32(1u, test_get_u32(payload, 8u));
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, 1u));
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_scr_masks);
@@ -2116,5 +2440,8 @@ int main(void) {
   RUN_TEST(test_b11_step0_negatives_and_normals);
   RUN_TEST(test_b11_additional_observation);
   RUN_TEST(test_b11_ext_aggregate_snapshot);
+  RUN_TEST(test_b11fix_legacy_publish_step0_not_adopted);
+  RUN_TEST(test_b11fix_publish_route_adoption);
+  RUN_TEST(test_b11fix_snapshot_atomic);
   return UNITY_END();
 }

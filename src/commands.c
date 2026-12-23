@@ -1080,8 +1080,8 @@ void command_process(const uint8_t *buf) {
       break;
     }
     case MUX_DMA_OP_PHASE_EXT_SNAPSHOT: {
-      // B1.1 extension aggregate (ops 10/11); snapshot id matches
-      // the preceding op-8 snapshot.
+      // B1.1 extension aggregate (ops 10/11); serves only the
+      // record committed by the preceding op 8, never re-aggregates.
       success = mux_dma_command_phase_ext_snapshot(out_buf + 1);
       break;
     }

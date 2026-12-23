@@ -2464,12 +2464,14 @@ static void analog_mux_dma_isr(void) {
   // B1.1: a STEP0_COMPLETE candidate accepted by the comparison
   // judgement never publishes through the B2 one-step route; only
   // the independent HMK_MUX_DMA_ALLOW_STEP0_COMPLETE flag (default
-  // OFF) could allow it.
+  // OFF) could allow it.  The route decision is the same function
+  // the native tests exercise.
   const bool phase_publishable =
-      analog_mux_phase_selection.accepted &&
-      (analog_mux_phase_selection.classification !=
-           MUX_DMA_PHASE_CLASS_STEP0_COMPLETE ||
-       HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
+      mux_dma_publish_route_decide(
+          false, &analog_mux_phase_selection,
+          HMK_MUX_DMA_ALLOW_ONE_STEP != 0,
+          HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0) !=
+      MUX_DMA_PUBLISH_ROUTE_INVALID;
   const bool judgement_fault =
       !phase_publishable || analog_fault_pending;
   if (judgement_fault) {
@@ -2809,7 +2811,18 @@ publish_guard_fault:
             : MUX_DMA_PHASE_PATH_INITIAL_HT_HELD);
     return;
   }
-  if (!mux_dma_commit_staged(analog_mux_phase_selection.classification,
+  // Actual publish ground, distinct from the comparison
+  // classification: B1.1 publishes on the legacy judgement
+  // (LEGACY) even when the comparison selected a candidate, so
+  // no adopted counter moves there.  B2 derives the route from
+  // the accepted selection under the independent allow flags; an
+  // invalid route is refused here into the existing fault path.
+  const mux_dma_publish_route_t publish_route =
+      mux_dma_publish_route_decide(
+          !HMK_MUX_DMA_ALLOW_ONE_STEP, &analog_mux_phase_selection,
+          HMK_MUX_DMA_ALLOW_ONE_STEP != 0,
+          HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
+  if (!mux_dma_commit_staged(publish_route,
                              analog_mux_store_staged_frame, NULL)) {
     // Staging was lost between guard and commit: fault, no partial
     // reader update, no generation or published increment.

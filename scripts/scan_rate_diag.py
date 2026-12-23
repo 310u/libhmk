@@ -2967,6 +2967,14 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
                 f"Mux DMA op mismatch: got {header['op']} "
                 f"(expected {MUX_OP_PHASE_PAGE})",
             )
+        if header["reset_id"] != info["reset_id"]:
+            raise ProfileError(
+                "phase_reset_id_mismatch",
+                f"Mux DMA phase page {page_index} belongs to "
+                f"reset_id {header['reset_id']} (expected "
+                f"{info['reset_id']}); pages from different "
+                "snapshots must not be mixed",
+            )
         if header["snapshot_id"] != info["snapshot_id"]:
             raise ProfileError(
                 "phase_snapshot_id_mismatch",
@@ -2999,14 +3007,57 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
     result = {"info": info, "record": record}
     try:
         result["ext"] = fetch_mux_phase_ext(device, info, timeout_ms)
+        if result["ext"].get("status") == "ok":
+            _mux_phase_cross_check(result)
     except ProfileError as exc:
         # Corruption: keep what was obtained for the JSON save and
         # still fail (nonzero exit), per the B1.1 instruction.
-        result["ext"] = {"status": "corrupt", "reason": exc.reason,
-                         "error": str(exc)}
+        if result.get("ext", {}).get("status") != "ok":
+            result["ext"] = {"status": "corrupt", "reason": exc.reason,
+                             "error": str(exc)}
         exc.partial = result
         raise
     return result
+
+
+def _mux_phase_cross_check(result: dict):
+    """Normal and extension records must be one generation.
+
+    Same snapshot_id/reset_id and, where both sides are valid, the
+    common one-step counters agree.  A same-id pair that disagrees
+    (e.g. old firmware re-aggregating the extension at op 10) is
+    corruption: the obtained JSON is kept and the caller exits
+    nonzero with the reason.
+    """
+    info, record = result["info"], result["record"]
+    ext_info = result["ext"]["info"]
+    ext_record = result["ext"]["record"]
+    if ext_info["snapshot_id"] != info["snapshot_id"] or \
+            ext_info["reset_id"] != info["reset_id"]:
+        raise ProfileError(
+            "phase_ext_inconsistent",
+            "Mux DMA phase ext snapshot/reset id disagrees with "
+            f"the normal record (ext {ext_info['snapshot_id']}/"
+            f"{ext_info['reset_id']}, normal "
+            f"{info['snapshot_id']}/{info['reset_id']})",
+        )
+    common = (
+        ("one_step_phase_candidates", "one_step_candidates"),
+        ("one_step_selected", "one_step_selected"),
+        ("one_step_adopted", "one_step_adopted"),
+    )
+    for normal_name, ext_name in common:
+        normal_value = record.get(normal_name)
+        ext_value = ext_record.get(ext_name)
+        if normal_value is not None and ext_value is not None and \
+                normal_value != ext_value:
+            raise ProfileError(
+                "phase_ext_inconsistent",
+                f"Mux DMA phase {normal_name}={normal_value} but "
+                f"ext {ext_name}={ext_value} under snapshot_id "
+                f"{info['snapshot_id']}; records from different "
+                "generations must not be mixed",
+            )
 
 def _mux_phase_entry_gpio_quantile(fields, fraction):
     """Bucket upper bound at a quantile, or None if unmeasured/open."""
@@ -3062,6 +3113,14 @@ def parse_mux_phase_ext_info(response: bytes, phase_info: dict) -> dict:
             "Mux DMA phase ext snapshot_id disagrees with the phase "
             f"snapshot ({snapshot_id} != {phase_info['snapshot_id']}); "
             "snapshots must not be mixed",
+        )
+    if header["reset_id"] != phase_info["reset_id"]:
+        raise ProfileError(
+            "phase_ext_inconsistent",
+            "Mux DMA phase ext reset_id disagrees with the phase "
+            f"snapshot ({header['reset_id']} != "
+            f"{phase_info['reset_id']}); snapshots must not be "
+            "mixed",
         )
     if allow not in (0, 1) or mode != phase_info["mode"]:
         raise ProfileError(
@@ -3182,6 +3241,14 @@ def fetch_mux_phase_ext(device, phase_info: dict,
                 "op_mismatch",
                 f"Mux DMA op mismatch: got {header['op']} "
                 f"(expected {MUX_OP_PHASE_EXT_PAGE})",
+            )
+        if header["reset_id"] != info["reset_id"]:
+            raise ProfileError(
+                "phase_ext_reset_id_mismatch",
+                f"Mux DMA phase ext page {page_index} belongs to "
+                f"reset_id {header['reset_id']} (expected "
+                f"{info['reset_id']}); pages from different "
+                "snapshots must not be mixed",
             )
         if header["snapshot_id"] != info["snapshot_id"]:
             raise ProfileError(
