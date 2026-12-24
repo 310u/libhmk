@@ -2576,12 +2576,13 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
                               route, comparison_retry);
 #if HMK_MUX_DMA_USB_DIAG
   if (diag1_pending) {
-    // a2: after correlation, evidence and existing stats.
-    // finish() stores/adds only; the caller's prev-good store
-    // and the exception return remain after a2.
+    // Fix2 F2-3: clear the pending flag before sampling a2
+    // (diag1_pending already captured it); after a2 only
+    // finish() stores/adds, the caller's prev-good store
+    // and the exception return remain.
+    analog_diag1_pending_valid = false;
     mux_diag1_adc_finish(&analog_diag1_pending, &diag1_result,
                          board_cycle_count(), diag1_finalize_cycles);
-    analog_diag1_pending_valid = false;
   }
 #endif
   return elapsed;

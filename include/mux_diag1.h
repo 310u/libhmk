@@ -50,11 +50,20 @@
 // added to the T0 cause, and the ring is not rescanned
 // after a1.  USB time is never subtracted from observation
 // deadlines or publish judgement; host residuals are
-// analysis-only.  Diag1 v2 is explicit in the OP16 info
-// record; the host CLI also reads v1 (no u2: occupied
-// residual null, never u1-substituted).
+// analysis-only.  Diag1 v3 (Fix2) is explicit in the OP16
+// info record; the host CLI also reads v1 (no u2: occupied
+// residual null, never u1-substituted) and v2.  Fix2: a
+// missing/invalid u2 never rejects the record -- the
+// occupied union of obtained intervals is kept raw, the
+// confirmed occupied overlap is masked out (null on the
+// host) and both residuals are null with LOG_INVALID kept.
+// Evidence counts are separated: usb_event_count (handler
+// overlap in [a0,a1)), usb_evidence_candidate_count
+// (handler / occupied-only / in-scope time anomaly, once
+// per serial), usb_stored_count (first-come, max 4) and
+// usb_evidence_omitted_count = candidate - stored.
 
-#define MUX_DIAG1_VERSION 2u
+#define MUX_DIAG1_VERSION 3u
 #define MUX_DIAG1_RING_ENTRIES 16u
 #define MUX_DIAG1_TRANSITION_ENTRIES 8u
 #define MUX_DIAG1_EVIDENCE_USB_MAX 4u
@@ -391,8 +400,22 @@ typedef struct {
   uint32_t contradiction_event_count; // T0 NVIC contradictions
   uint32_t t0_handler_event_count;
   uint32_t t0_occupied_event_count;
+  // Fix2: evidence candidate/stored/omitted counts and the
+  // occupied completeness split.  t0_occupied_overlap_cycles
+  // is the raw union of obtained occupied intervals;
+  // occupied_complete is false when a T0-affecting u2 is
+  // missing/invalid (or history is incomplete), in which
+  // case the confirmed occupied overlap is not issued.
+  uint32_t usb_evidence_candidate_count;
+  uint32_t usb_stored_count;
+  uint32_t usb_evidence_omitted_count;
+  bool occupied_complete;
   bool history_complete;
   bool segment_unknown;
+  // Fix2 F2-3: a2-independent route/retry decided in
+  // finalize (before a2), so finish() only stores/adds.
+  uint32_t route;
+  bool retry;
   uint32_t evidence_filled_mask; // kinds filled by this ISR
 } mux_diag1_adc_result_t;
 
@@ -601,6 +624,12 @@ bool mux_diag1_command_page(uint16_t page_index,
 //   c1_config_tmr2_hz, c1_config_adc_hz, c1_config_period_n,
 //   c1_config_compare_k, c1_config_requested_delay_us,
 //   c1_config_valid, valid_mask_2,
+//   usb_evidence_candidate_count, usb_stored_count,
+//   usb_evidence_omitted_count,
+//   t0_occupied_overlap_raw_cycles, t0_occupied_complete
+//   (Fix2 v3; t0_occupied_overlap_cycles above is the
+//   confirmed value and its header-mask bit is clear --
+//   null on the host -- whenever t0_occupied_complete=0),
 //   then 3 attempts x 17 fields (as v1), then
 //   MUX_DIAG1_EVIDENCE_USB_MAX usb events x 14 fields:
 //     seq, irq_id, entry_cycle, exit_cycle, gintsts, gintmsk,
@@ -611,41 +640,41 @@ bool mux_diag1_command_page(uint16_t page_index,
 //   attempt/USB slots past the stored counts are masked out
 //   of the record.  Overlaps are over ALL events of the ISR,
 //   not only the 4 stored.
-#define MUX_DIAG1_EVIDENCE_HEADER_FIELDS 70u
+#define MUX_DIAG1_EVIDENCE_HEADER_FIELDS 75u
 #define MUX_DIAG1_EVIDENCE_BLOCK_FIELDS                                         \
   (MUX_DIAG1_EVIDENCE_HEADER_FIELDS +                                          \
    3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS +                                     \
    MUX_DIAG1_EVIDENCE_USB_MAX * MUX_DIAG1_EVIDENCE_USB_FIELDS)
 
-#define MUX_DIAG1_VALID_MASKS 38u
+#define MUX_DIAG1_VALID_MASKS 39u
 enum {
   MUX_DIAG1_F_VERSION = 0,
   MUX_DIAG1_F_BYTE_LENGTH = 1,
   MUX_DIAG1_F_SNAPSHOT_ID = 2,
   MUX_DIAG1_F_VALID_MASK_0 = 3,
-  MUX_DIAG1_F_DIAG_ENABLED = 41,
-  MUX_DIAG1_F_RESET_ID = 45,
-  MUX_DIAG1_F_HCLK_HZ = 47,
-  MUX_DIAG1_F_CURRENT_CONFIG_START_SERIAL = 55,
-  MUX_DIAG1_F_C1_CONFIG_START_SERIAL = 66,
-  MUX_DIAG1_F_C1_ACTIVE = 79,
-  MUX_DIAG1_F_NVIC_PRIGROUP = 92,
-  MUX_DIAG1_F_FIRST_MOUNT_CYCLE = 111,
-  MUX_DIAG1_F_TRANSITION0_TYPE = 119,
-  MUX_DIAG1_F_USB_HS_COUNT = 151,
-  MUX_DIAG1_F_USB_C1_HS_COUNT = 185,
-  MUX_DIAG1_F_ADC_ISR_COUNT = 219,
-  MUX_DIAG1_F_SEGMENT_T0_EVENT_COUNT = 232,
-  MUX_DIAG1_F_T0_USB_COUNT = 252,
-  MUX_DIAG1_F_T0_OVER_COUNT = 267,
-  MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT = 273,
-  MUX_DIAG1_F_ADC_CORE_MAX_CYCLES = 280,
-  MUX_DIAG1_F_FIRST_T0_OVER_VALID = 311,
-  MUX_DIAG1_F_MAX_T0_VALID = 488,
-  MUX_DIAG1_F_MAX_T0_NO_USB_VALID = 665,
-  MUX_DIAG1_F_FIRST_FAULT_VALID = 842,
-  MUX_DIAG1_F_FIRST_RETRY_DEADLINE_FAIL_VALID = 1019,
-  MUX_DIAG1_FIELDS = 1196,
+  MUX_DIAG1_F_DIAG_ENABLED = 42,
+  MUX_DIAG1_F_RESET_ID = 46,
+  MUX_DIAG1_F_HCLK_HZ = 48,
+  MUX_DIAG1_F_CURRENT_CONFIG_START_SERIAL = 56,
+  MUX_DIAG1_F_C1_CONFIG_START_SERIAL = 67,
+  MUX_DIAG1_F_C1_ACTIVE = 80,
+  MUX_DIAG1_F_NVIC_PRIGROUP = 93,
+  MUX_DIAG1_F_FIRST_MOUNT_CYCLE = 112,
+  MUX_DIAG1_F_TRANSITION0_TYPE = 120,
+  MUX_DIAG1_F_USB_HS_COUNT = 152,
+  MUX_DIAG1_F_USB_C1_HS_COUNT = 186,
+  MUX_DIAG1_F_ADC_ISR_COUNT = 220,
+  MUX_DIAG1_F_SEGMENT_T0_EVENT_COUNT = 233,
+  MUX_DIAG1_F_T0_USB_COUNT = 253,
+  MUX_DIAG1_F_T0_OVER_COUNT = 268,
+  MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT = 274,
+  MUX_DIAG1_F_ADC_CORE_MAX_CYCLES = 281,
+  MUX_DIAG1_F_FIRST_T0_OVER_VALID = 312,
+  MUX_DIAG1_F_MAX_T0_VALID = 494,
+  MUX_DIAG1_F_MAX_T0_NO_USB_VALID = 676,
+  MUX_DIAG1_F_FIRST_FAULT_VALID = 858,
+  MUX_DIAG1_F_FIRST_RETRY_DEADLINE_FAIL_VALID = 1040,
+  MUX_DIAG1_FIELDS = 1222,
 };
 #define MUX_DIAG1_RECORD_BYTES (MUX_DIAG1_FIELDS * 4u)
 #define MUX_DIAG1_RECORD_PAGES                                                 \
@@ -658,7 +687,7 @@ _Static_assert(MUX_DIAG1_F_FIRST_T0_OVER_VALID +
                            MUX_DIAG1_EVIDENCE_BLOCK_FIELDS ==
                    MUX_DIAG1_FIELDS,
                "diag1 evidence blocks end the field table");
-_Static_assert(MUX_DIAG1_EVIDENCE_BLOCK_FIELDS == 177u,
+_Static_assert(MUX_DIAG1_EVIDENCE_BLOCK_FIELDS == 182u,
                "diag1 evidence block size");
 
 #if defined(MUX_DIAG1_TEST_HOOKS)

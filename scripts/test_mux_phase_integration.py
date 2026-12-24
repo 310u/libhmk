@@ -565,7 +565,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
         self.assertEqual(r["nvic_unexpected_mask"], 0)
         self.assertEqual(r["mount_count"], 1)
-        self.assertEqual(diag1["info"]["version"], 2)
+        self.assertEqual(diag1["info"]["version"], 3)
         self.assertEqual(r["c1_config"]["period_n"], 1944)
         self.assertEqual(r["c1_config"]["compare_k"], 540)
         self.assertEqual(r["current_config"]["start_serial"], 2)
@@ -617,7 +617,57 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertIsNone(ev["t0_occupied_residual_cycles"])
         self.assertEqual(ev["usb_event_count"], 5)
         self.assertEqual(ev["usb_omitted_count"], 1)
-        self.assertEqual(len(ev["usb_events"]), 4)
+        self.assertEqual(ev["usb_evidence_candidate_count"], 5)
+        self.assertEqual(ev["usb_stored_count"], 4)
+        self.assertEqual(ev["usb_evidence_omitted_count"], 1)
+        self.assertTrue(ev["t0_occupied_complete"])
+        self.assertEqual(
+            [u["seq"] for u in ev["usb_events"]], [1, 2, 3, 4])
+
+
+    def test_diag1_missing_u2_record(self):
+        # Fix2 E2E: missing u2 reaches JSON with residuals
+        # null, confirmed occupied null, raw/complete explicit,
+        # exit 0 (not a corrupt record).
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_missing_u2", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["status"], "ok")
+        self.assertEqual(obj["diag1"]["info"]["version"], 3)
+        ev = obj["diag1"]["record"]["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["usb_class"], "usb")
+        self.assertEqual(ev["t0_handler_overlap_cycles"], 1698)
+        self.assertIsNone(ev["t0_occupied_overlap_cycles"])
+        self.assertEqual(ev["t0_occupied_overlap_raw_cycles"], 0)
+        self.assertFalse(ev["t0_occupied_complete"])
+        self.assertIsNone(ev["t0_handler_residual_cycles"])
+        self.assertIsNone(ev["t0_occupied_residual_cycles"])
+        self.assertEqual(ev["t0_residual_status"], "log_invalid")
+        self.assertEqual(ev["usb_evidence_candidate_count"], 1)
+        self.assertEqual(ev["usb_stored_count"], 1)
+        usb = ev["usb_events"][0]
+        self.assertIsNone(usb["log_end_cycle"])
+        self.assertEqual(usb["time_invalid_reason"],
+                         "log_end_missing")
+
+    def test_diag1_occupied_only_evidence(self):
+        # Fix2 E2E: occupied-only candidate is stored and
+        # transferred even though usb_event_count is 0.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_occupied_only", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        ev = obj["diag1"]["record"]["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["usb_event_count"], 0)
+        self.assertEqual(ev["usb_evidence_candidate_count"], 1)
+        self.assertEqual(ev["usb_stored_count"], 1)
+        self.assertEqual(ev["usb_evidence_omitted_count"], 0)
+        self.assertEqual(ev["t0_occupied_overlap_cycles"], 40)
+        self.assertEqual(len(ev["usb_events"]), 1)
+        self.assertEqual(ev["usb_events"][0]["seq"], 1)
+        self.assertEqual(
+            ev["usb_events"][0]["overlap_t0_occupied_cycles"], 40)
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)

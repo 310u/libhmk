@@ -1113,7 +1113,8 @@ MUX_PHASE_B13_AGG_PAGE_COUNT = -(
 # generation mismatched.
 MUX_OP_PHASE_DIAG1_SNAPSHOT = 16
 MUX_OP_PHASE_DIAG1_PAGE = 17
-MUX_PHASE_DIAG1_VERSION = 2
+MUX_PHASE_DIAG1_VERSION = 3
+MUX_PHASE_DIAG1_V2_VERSION = 2
 MUX_PHASE_DIAG1_V1_VERSION = 1
 MUX_DIAG1_ROUTE_NAMES = (
     "normal", "retry_normal", "ht_hold", "first_fault",
@@ -1469,7 +1470,7 @@ MUX_PHASE_DIAG1_V1_PAGE_COUNT = -(
 # Diag1 v2 (Fix1): handler/occupied separation, inclusive
 # counters, C1 config snapshot, NVIC contradiction fields.
 # Mirrors include/mux_diag1.h / src/mux_diag1.c assemble order.
-MUX_DIAG1_EVIDENCE_HEADER_FIELDS = (
+MUX_DIAG1_V2_EVIDENCE_HEADER_FIELDS = (
     MUX_DIAG1_V1_EVIDENCE_HEADER_FIELDS + (
         "t0_handler_overlap_cycles",
         "t0_occupied_overlap_cycles",
@@ -1504,6 +1505,21 @@ MUX_DIAG1_EVIDENCE_HEADER_FIELDS = (
         "valid_mask_2",
     )
 )
+# Diag1 v3 (Fix2): separated evidence counts and the
+# occupied completeness split.  t0_occupied_overlap_cycles
+# is the confirmed value (header-mask clear = null when
+# incomplete); the raw union of obtained intervals and the
+# completeness flag are explicit.  v1/v2 layouts above are
+# byte-identical to their firmware.
+MUX_DIAG1_EVIDENCE_HEADER_FIELDS = (
+    MUX_DIAG1_V2_EVIDENCE_HEADER_FIELDS + (
+        "usb_evidence_candidate_count",
+        "usb_stored_count",
+        "usb_evidence_omitted_count",
+        "t0_occupied_overlap_raw_cycles",
+        "t0_occupied_complete",
+    )
+)
 MUX_DIAG1_EVIDENCE_USB_FIELDS = MUX_DIAG1_V1_EVIDENCE_USB_FIELDS + (
     "log_end_cycle",
     "overlap_t0_handler_cycles",
@@ -1511,9 +1527,9 @@ MUX_DIAG1_EVIDENCE_USB_FIELDS = MUX_DIAG1_V1_EVIDENCE_USB_FIELDS + (
 )
 
 
-def _diag1_v2_fields():
+def _diag1_fields(mask_words, evidence_header_fields):
     fields = ["version", "byte_length", "snapshot_id"]
-    fields += [f"valid_mask_{i}" for i in range(38)]
+    fields += [f"valid_mask_{i}" for i in range(mask_words)]
     fields += [
         "diag_enabled", "allow_one_step", "allow_step0_complete",
         "profile_enabled", "reset_id", "start_serial",
@@ -1607,7 +1623,7 @@ def _diag1_v2_fields():
             "inclusive_max_cycles")]
     for kind in MUX_DIAG1_EVIDENCE_KINDS:
         fields += [f"{kind}_{n}"
-                   for n in MUX_DIAG1_EVIDENCE_HEADER_FIELDS]
+                   for n in evidence_header_fields]
         for a in range(3):
             fields += [f"{kind}_attempt{a}_{n}" for n in
                        MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS]
@@ -1617,7 +1633,13 @@ def _diag1_v2_fields():
     return tuple(fields)
 
 
-MUX_PHASE_DIAG1_FIELDS = _diag1_v2_fields()
+MUX_PHASE_DIAG1_V2_FIELDS = _diag1_fields(
+    38, MUX_DIAG1_V2_EVIDENCE_HEADER_FIELDS)
+MUX_PHASE_DIAG1_V2_BYTES = len(MUX_PHASE_DIAG1_V2_FIELDS) * 4
+MUX_PHASE_DIAG1_V2_PAGE_COUNT = -(
+    -MUX_PHASE_DIAG1_V2_BYTES // MUX_PAGE_DATA_SIZE)
+MUX_PHASE_DIAG1_FIELDS = _diag1_fields(
+    39, MUX_DIAG1_EVIDENCE_HEADER_FIELDS)
 MUX_PHASE_DIAG1_BYTES = len(MUX_PHASE_DIAG1_FIELDS) * 4
 MUX_PHASE_DIAG1_PAGE_COUNT = -(
     -MUX_PHASE_DIAG1_BYTES // MUX_PAGE_DATA_SIZE)
@@ -1628,8 +1650,12 @@ MUX_PHASE_DIAG1_LAYOUTS = {
         MUX_PHASE_DIAG1_V1_PAGE_COUNT, 28,
         MUX_DIAG1_V1_EVIDENCE_HEADER_FIELDS,
         MUX_DIAG1_V1_EVIDENCE_USB_FIELDS),
-    2: (MUX_PHASE_DIAG1_FIELDS, MUX_PHASE_DIAG1_BYTES,
-        MUX_PHASE_DIAG1_PAGE_COUNT, 38,
+    2: (MUX_PHASE_DIAG1_V2_FIELDS, MUX_PHASE_DIAG1_V2_BYTES,
+        MUX_PHASE_DIAG1_V2_PAGE_COUNT, 38,
+        MUX_DIAG1_V2_EVIDENCE_HEADER_FIELDS,
+        MUX_DIAG1_EVIDENCE_USB_FIELDS),
+    3: (MUX_PHASE_DIAG1_FIELDS, MUX_PHASE_DIAG1_BYTES,
+        MUX_PHASE_DIAG1_PAGE_COUNT, 39,
         MUX_DIAG1_EVIDENCE_HEADER_FIELDS,
         MUX_DIAG1_EVIDENCE_USB_FIELDS),
 }
@@ -5668,10 +5694,17 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             combine(f"{prefix}_log_cumulative_lo",
                     f"{prefix}_log_cumulative_hi",
                     f"{prefix}_log_cumulative_cycles")
+            # Occupied/log cumulatives cover only events with
+            # an acquired u2, so occupied may be below the
+            # handler cumulative when u2 is missing (Fix2).
+            # Per acquired event occupied = handler + log.
             if fields[f"{prefix}_occupied_cumulative_cycles"] < \
+                    fields[f"{prefix}_log_cumulative_cycles"] or \
+                    fields[f"{prefix}_occupied_cumulative_cycles"] \
+                    - fields[f"{prefix}_log_cumulative_cycles"] > \
                     fields[f"{prefix}_cumulative_cycles"]:
                 corrupt(f"Mux DMA phase Diag1 {prefix} occupied "
-                        "cumulative is below handler cumulative")
+                        "cumulative is inconsistent")
         if fields[f"{prefix}_total_count"] == 0:
             if fields[f"{prefix}_max_cycles"] is not None:
                 corrupt(f"Mux DMA phase Diag1 {prefix} maximum "
@@ -5917,6 +5950,123 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     "event counts are inconsistent")
         t0_raw = get("t0_cycles")
         overlap = get("usb_overlap_t0_cycles")
+        # Fix2 evidence counts: v3 carries candidate/stored/
+        # omitted explicitly; v1/v2 restore by the legacy
+        # derivation and report the new counts as null (never
+        # estimated).
+        candidate_count = None
+        stored_count = None
+        evidence_omitted = None
+        occupied_raw = None
+        occupied_complete = None
+        if version >= 3:
+            candidate_count = get("usb_evidence_candidate_count")
+            stored_count = get("usb_stored_count")
+            evidence_omitted = get("usb_evidence_omitted_count")
+            if candidate_count is None or stored_count is None \
+                    or evidence_omitted is None \
+                    or stored_count != min(candidate_count, 4) \
+                    or evidence_omitted != \
+                    candidate_count - stored_count \
+                    or candidate_count < get("usb_event_count") \
+                    or candidate_count > 16:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "evidence counts are inconsistent")
+            stored = stored_count
+        else:
+            stored = get("usb_event_count") - \
+                get("usb_omitted_count")
+            if stored < 0 or stored > 4:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "stored USB count is inconsistent")
+        # Slot presence: required slots must be present and
+        # unused slots must be masked out (no stale values).
+        for u in range(4):
+            seq = fields[f"{kind}_usb{u}_seq"]
+            if u < stored and (seq is None or seq == 0):
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        f"required USB slot {u} is missing")
+            if u >= stored and seq is not None:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        f"unused USB slot {u} is present")
+        # Stored USB events with host-derived cycle splits.
+        # Raw times and acquisition flags are kept; a missing
+        # u2 is null (never u1-substituted), an order-invalid
+        # u2 keeps its raw value with an explicit reason.
+        usb_events = []
+        for u in range(stored):
+            eget = lambda name, u=u: fields[f"{kind}_usb{u}_{name}"]
+            flags = eget("flags") or 0
+            entry_cycle = eget("entry_cycle")
+            exit_cycle = eget("exit_cycle")
+
+            def diff(hi, lo):
+                if hi is None or lo is None:
+                    return None
+                value = (hi - lo) & 0xFFFFFFFF
+                return value if value < 0x80000000 else None
+
+            handler_end_valid = (
+                bool(flags & (1 << 7)) if version >= 2 else True)
+            log_end_valid = bool(flags & (1 << 4)) \
+                if version >= 2 else False
+            log_end_raw = eget("log_end_cycle") \
+                if version >= 2 else None
+            handler_cycles = diff(exit_cycle, entry_cycle) \
+                if handler_end_valid else None
+            log_cycles = diff(log_end_raw, exit_cycle) \
+                if log_end_valid else None
+            occupied_cycles = diff(log_end_raw, entry_cycle) \
+                if log_end_valid else None
+            if version >= 2 and not handler_end_valid:
+                time_invalid_reason = "handler_end_missing"
+            elif handler_cycles is None:
+                time_invalid_reason = "handler_order_invalid"
+            elif version >= 2 and not log_end_valid:
+                time_invalid_reason = "log_end_missing"
+            elif version >= 2 and (log_cycles is None or
+                                   occupied_cycles is None):
+                time_invalid_reason = "log_order_invalid"
+                log_cycles = None
+                occupied_cycles = None
+            else:
+                time_invalid_reason = None
+            usb_events.append({
+                "seq": eget("seq"),
+                "irq_id": eget("irq_id"),
+                "entry_cycle": entry_cycle,
+                "entry_valid": entry_cycle is not None,
+                "handler_end_cycle": exit_cycle,
+                "handler_end_valid": handler_end_valid,
+                "exit_cycle": exit_cycle,
+                "log_end_cycle": (log_end_raw
+                                  if log_end_valid else None),
+                "log_end_valid": log_end_valid if version >= 2
+                                 else None,
+                "time_invalid_reason": time_invalid_reason,
+                "handler_cycles": handler_cycles,
+                "log_cycles": log_cycles,
+                "occupied_cycles": occupied_cycles,
+                "gintsts": (eget("gintsts") if flags & 1 else None),
+                "gintmsk": (eget("gintmsk") if flags & 1 else None),
+                "pending": (eget("pending") if flags & 1 else None),
+                "gint_valid": bool(flags & 1),
+                "dma1_active": (
+                    None if version >= 2 and not flags & (1 << 5)
+                    else bool(flags & (1 << 1))),
+                "retto_base": (
+                    None if version >= 2 and not flags & (1 << 6)
+                    else bool(flags & (1 << 2))),
+                "overlap_t0_cycles": eget("overlap_t0_cycles"),
+                "overlap_t0_handler_cycles": (
+                    eget("overlap_t0_handler_cycles")
+                    if version >= 2 else eget("overlap_t0_cycles")),
+                "overlap_t0_occupied_cycles": (
+                    eget("overlap_t0_occupied_cycles")
+                    if version >= 2 else None),
+                "overlap_total_cycles": eget("overlap_total_cycles"),
+                "ms_at_exit": eget("ms_at_exit"),
+            })
         if version == 1:
             if get("usb_class") == 2 and overlap != 0:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
@@ -5942,15 +6092,17 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                               if get("usb_class") == 0 else "none")
             contradiction_events = None
         else:
+            # Structure / required / reason / valid-flag checks
+            # first; overlap comparisons only after explicit
+            # completeness is known (Fix2 F2-1).  Merely
+            # invalid residuals never skip the other checks.
             handler_overlap = get("t0_handler_overlap_cycles")
-            occupied_overlap = get("t0_occupied_overlap_cycles")
-            if handler_overlap is None or occupied_overlap is None \
-                    or handler_overlap != overlap:
+            if handler_overlap is None or handler_overlap != overlap:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} "
                         "handler overlap disagrees")
-            if occupied_overlap < handler_overlap:
+            if handler_overlap > t0_raw:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} "
-                        "occupied overlap is below handler")
+                        "confirmed handler overlap exceeds T0")
             contradiction_events = get("contradiction_event_count")
             if contradiction_events is None:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} "
@@ -5958,35 +6110,107 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             if contradiction_events > 0 and get("usb_class") != 0:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} "
                         "has contradictions but a definite class")
+            reason_code = get("t0_residual_reason")
+            if reason_code not in MUX_DIAG1_RESIDUAL_REASON_NAMES:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "residual reason is unknown")
+            residual_reason = \
+                MUX_DIAG1_RESIDUAL_REASON_NAMES[reason_code]
+            unknown_code = get("usb_unknown_reason")
+            if unknown_code not in MUX_DIAG1_UNKNOWN_REASON_NAMES:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "unknown reason is unknown")
+            unknown_reason = \
+                MUX_DIAG1_UNKNOWN_REASON_NAMES[unknown_code]
+            if get("usb_class") == 0 and unknown_code == 0:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
+                        "UNKNOWN without a reason")
+            if get("usb_class") != 0 and unknown_code != 0:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} has "
+                        "a definite class with an unknown reason")
+            handler_flag = get("t0_handler_residual_valid")
+            occupied_flag = get("t0_occupied_residual_valid")
+            if handler_flag not in (0, 1) or \
+                    occupied_flag not in (0, 1) or \
+                    handler_flag != occupied_flag:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "residual validity disagrees")
+            handler_valid = handler_flag == 1
+            if handler_valid and (reason_code != 0 or
+                                  get("usb_class") == 0):
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "confirmed residual is inconsistent")
+            if not handler_valid and reason_code == 0:
+                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                        "invalid residual has ok reason")
+            if version >= 3:
+                occupied_raw = \
+                    get("t0_occupied_overlap_raw_cycles")
+                complete_flag = get("t0_occupied_complete")
+                occupied_overlap = \
+                    get("t0_occupied_overlap_cycles")
+                if occupied_raw is None or \
+                        complete_flag not in (0, 1):
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "occupied completeness is unmeasured")
+                occupied_complete = complete_flag == 1
+                if occupied_raw > t0_raw:
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "confirmed occupied overlap exceeds T0")
+                if occupied_complete:
+                    if occupied_overlap is None or \
+                            occupied_overlap != occupied_raw or \
+                            occupied_raw < handler_overlap:
+                        corrupt(f"Mux DMA phase Diag1 evidence "
+                                f"{kind} complete occupied "
+                                "overlap is inconsistent")
+                else:
+                    # Incomplete: confirmed value must be null,
+                    # residuals invalid, and the reason must
+                    # name the incompleteness.  The raw union
+                    # may be below the handler overlap.
+                    if occupied_overlap is not None or \
+                            handler_valid or reason_code not in \
+                            (2, 3, 4, 6, 7):
+                        corrupt(f"Mux DMA phase Diag1 evidence "
+                                f"{kind} incomplete occupied "
+                                "overlap is inconsistent")
+                if handler_valid and not occupied_complete:
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "confirmed residual is inconsistent")
+            else:
+                # v2: the occupied field is the raw union as
+                # sent.  The known missing-u2 representation
+                # (occupied below handler, both residuals
+                # invalid, LOG_INVALID) is accepted with the
+                # confirmed value null; an ambiguous reason is
+                # still corruption.
+                occupied_raw = get("t0_occupied_overlap_cycles")
+                if occupied_raw is None:
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "occupied overlap is unmeasured")
+                if occupied_raw >= handler_overlap:
+                    occupied_overlap = occupied_raw
+                    occupied_complete = None
+                elif not handler_valid and reason_code == 4:
+                    occupied_overlap = None
+                    occupied_complete = False
+                else:
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "occupied overlap is below handler")
+                if occupied_raw > t0_raw:
+                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
+                            "confirmed occupied overlap exceeds T0")
             if get("usb_class") == 2 and \
-                    (handler_overlap != 0 or occupied_overlap != 0):
+                    (handler_overlap != 0 or occupied_raw != 0 or
+                     occupied_complete is False):
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
                         "no-USB but has T0 overlap")
             if get("usb_class") == 1 and handler_overlap == 0 and \
-                    occupied_overlap == 0:
+                    occupied_raw == 0:
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
                         "USB but has zero T0 overlap")
-            reason_code = get("t0_residual_reason")
-            residual_reason = MUX_DIAG1_RESIDUAL_REASON_NAMES.get(
-                reason_code, f"reason_{reason_code}")
-            unknown_reason = MUX_DIAG1_UNKNOWN_REASON_NAMES.get(
-                get("usb_unknown_reason"),
-                f"reason_{get('usb_unknown_reason')}")
-            if get("usb_class") == 0 and \
-                    get("usb_unknown_reason") == 0:
-                corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
-                        "UNKNOWN without a reason")
-            handler_valid = get("t0_handler_residual_valid") == 1
-            occupied_valid = get("t0_occupied_residual_valid") == 1
-            if handler_valid != occupied_valid:
-                corrupt(f"Mux DMA phase Diag1 evidence {kind} "
-                        "residual validity disagrees")
             if handler_valid:
-                if get("usb_class") == 0 or \
-                        handler_overlap > t0_raw or \
-                        occupied_overlap > t0_raw:
-                    corrupt(f"Mux DMA phase Diag1 evidence {kind} "
-                            "confirmed residual is inconsistent")
                 handler_residual = t0_raw - handler_overlap
                 occupied_residual = t0_raw - occupied_overlap
                 residual, residual_status = handler_residual, "ok"
@@ -6013,56 +6237,6 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     get("start_serial"):
                 corrupt(f"Mux DMA phase Diag1 evidence {kind} "
                         "C1 config serial disagrees")
-        # Stored USB events with host-derived cycle splits.
-        # WKUP GINT values are unacquired (null), and NVIC
-        # state is null when its valid bit is clear.
-        usb_events = []
-        stored = get("usb_event_count") - get("usb_omitted_count")
-        for u in range(min(stored, 4)):
-            eget = lambda name, u=u: fields[f"{kind}_usb{u}_{name}"]
-            flags = eget("flags") or 0
-            entry_cycle = eget("entry_cycle")
-            exit_cycle = eget("exit_cycle")
-
-            def diff(hi, lo):
-                if hi is None or lo is None:
-                    return None
-                value = (hi - lo) & 0xFFFFFFFF
-                return value if value < 0x80000000 else None
-
-            log_end = (eget("log_end_cycle")
-                       if version >= 2 and flags & (1 << 4)
-                       else None)
-            usb_events.append({
-                "seq": eget("seq"),
-                "irq_id": eget("irq_id"),
-                "entry_cycle": entry_cycle,
-                "handler_end_cycle": exit_cycle,
-                "exit_cycle": exit_cycle,
-                "log_end_cycle": log_end,
-                "handler_cycles": diff(exit_cycle, entry_cycle),
-                "log_cycles": diff(log_end, exit_cycle),
-                "occupied_cycles": diff(log_end, entry_cycle),
-                "gintsts": (eget("gintsts") if flags & 1 else None),
-                "gintmsk": (eget("gintmsk") if flags & 1 else None),
-                "pending": (eget("pending") if flags & 1 else None),
-                "gint_valid": bool(flags & 1),
-                "dma1_active": (
-                    None if version >= 2 and not flags & (1 << 5)
-                    else bool(flags & (1 << 1))),
-                "retto_base": (
-                    None if version >= 2 and not flags & (1 << 6)
-                    else bool(flags & (1 << 2))),
-                "overlap_t0_cycles": eget("overlap_t0_cycles"),
-                "overlap_t0_handler_cycles": (
-                    eget("overlap_t0_handler_cycles")
-                    if version >= 2 else eget("overlap_t0_cycles")),
-                "overlap_t0_occupied_cycles": (
-                    eget("overlap_t0_occupied_cycles")
-                    if version >= 2 else None),
-                "overlap_total_cycles": eget("overlap_total_cycles"),
-                "ms_at_exit": eget("ms_at_exit"),
-            })
         route_code = get("route") if version >= 2 else None
         evidence[kind] = {
             "adc_seq": get("adc_seq"),
@@ -6087,6 +6261,11 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             "contradiction_event_count": contradiction_events,
             "usb_event_count": get("usb_event_count"),
             "usb_omitted_count": get("usb_omitted_count"),
+            "usb_evidence_candidate_count": candidate_count,
+            "usb_stored_count": stored_count,
+            "usb_evidence_omitted_count": evidence_omitted,
+            "t0_occupied_overlap_raw_cycles": occupied_raw,
+            "t0_occupied_complete": occupied_complete,
             "missing_count": get("missing_count"),
             "publish_outcome": MUX_DIAG1_OUTCOME_NAMES.get(
                 get("publish_outcome"), get("publish_outcome")),
@@ -6496,6 +6675,13 @@ def _print_mux_phase_diag1(result: dict):
                 f"{ev.get('inclusive_cycles')} "
                 f"usb_events={ev['usb_event_count']} "
                 f"omitted={ev['usb_omitted_count']} "
+                f"candidate/stored/evidence_omitted="
+                f"{ev.get('usb_evidence_candidate_count')}/"
+                f"{ev.get('usb_stored_count')}/"
+                f"{ev.get('usb_evidence_omitted_count')} "
+                f"occupied_raw/complete="
+                f"{ev.get('t0_occupied_overlap_raw_cycles')}/"
+                f"{ev.get('t0_occupied_complete')} "
                 f"missing={ev['missing_count']} "
                 f"outcome={ev['publish_outcome']} "
                 f"attempts={ev['legacy_count']}/"

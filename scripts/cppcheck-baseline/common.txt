@@ -155,7 +155,7 @@ constVariablePointer:src/advanced_key_combo.c:149
 constVariablePointer:src/advanced_key_combo.c:174
 constVariablePointer:src/advanced_key_combo.c:311
 constVariablePointer:src/advanced_key_combo.c:321
-intToPointerCast:src/hardware/at32f405xx/board.c:225
+intToPointerCast:src/hardware/at32f405xx/board.c:226
 constParameterPointer:src/hardware/at32f405xx/spi.c:104
 knownConditionTrueFalse:src/hardware/at32f405xx/timer.c:35
 constVariablePointer:src/hid.c:260

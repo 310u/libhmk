@@ -585,7 +585,15 @@ uint32_t mux_diag1_usb_publish(const mux_diag1_usb_event_input_t *event) {
   entry->gintsts = event->gint_valid ? event->gintsts : 0u;
   entry->gintmsk = event->gint_valid ? event->gintmsk : 0u;
   entry->pending = pending;
+  // Fix2 F2-3: decisions that do not depend on u2 are made
+  // before sampling it (c1_active cannot change while this
+  // priority-0 handler runs; the log-end flag is set now
+  // because the slot sequence is still unpublished).
+  mux_diag1_usb_totals_t *const c1_totals =
+      diag1.c1_active ? &diag1.usb_totals_c1 : NULL;
   entry->flags =
+      (event->clock_fn != NULL ? MUX_DIAG1_USB_FLAG_LOG_END_VALID
+                               : 0u) |
       (event->gint_valid ? MUX_DIAG1_USB_FLAG_GINT_VALID : 0u) |
       (event->dma1_active ? MUX_DIAG1_USB_FLAG_DMA1_ACTIVE : 0u) |
       (event->retto_base ? MUX_DIAG1_USB_FLAG_RETTO_BASE : 0u) |
@@ -599,30 +607,30 @@ uint32_t mux_diag1_usb_publish(const mux_diag1_usb_event_input_t *event) {
                            pending, event->gint_valid,
                            event->dma1_active, event->retto_base,
                            event->ms_at_exit);
-  if (diag1.c1_active) {
-    mux_diag1_usb_totals_add(&diag1.usb_totals_c1, seq, event->irq_id,
+  if (c1_totals != NULL) {
+    mux_diag1_usb_totals_add(c1_totals, seq, event->irq_id,
                              event->entry_cycle, duration,
                              event->gintsts, pending, event->gint_valid,
                              event->dma1_active, event->retto_base,
                              event->ms_at_exit);
   }
-  // u2: after the log work above, before publication.  The
-  // occupied/log aggregate adds below and the publication
-  // stores are the only trailing work after u2 (no waiting,
-  // no strings, no allocation, no interrupt masking, and the
-  // log statistics are not recursively measured).
+  // u2: after the log work above, before publication.
+  // After u2 only the time-dependent minimum remains: store
+  // u2, two differences, the occupied/log aggregate adds
+  // (pre-selected totals) and the publication stores.  No
+  // waiting, strings, allocation, interrupt masking or
+  // recursive measurement of the log statistics.
   if (event->clock_fn != NULL) {
     const uint32_t log_end = event->clock_fn();
     entry->log_end_cycle = log_end;
-    entry->flags |= MUX_DIAG1_USB_FLAG_LOG_END_VALID;
     const uint32_t log_cycles = log_end - event->exit_cycle;
     const uint32_t occupied = log_end - event->entry_cycle;
     if (log_cycles < 0x80000000u && occupied < 0x80000000u) {
       mux_diag1_usb_totals_add_occupied(&diag1.usb_totals, occupied,
                                         log_cycles);
-      if (diag1.c1_active) {
-        mux_diag1_usb_totals_add_occupied(&diag1.usb_totals_c1,
-                                          occupied, log_cycles);
+      if (c1_totals != NULL) {
+        mux_diag1_usb_totals_add_occupied(c1_totals, occupied,
+                                          log_cycles);
       }
       if (log_cycles > diag1.usb_log_max_cycles) {
         diag1.usb_log_max_cycles = log_cycles;
@@ -868,6 +876,13 @@ enum {
   EV_C1_CONFIG_DELAY,
   EV_C1_CONFIG_VALID,
   EV_VALID_MASK_2,
+  // Fix2 v3 (header indices 70..74, covered by mask_2 bits
+  // 6..10).
+  EV_USB_CANDIDATE_COUNT,
+  EV_USB_STORED_COUNT,
+  EV_USB_EVIDENCE_OMITTED,
+  EV_T0_OCCUPIED_RAW,
+  EV_T0_OCCUPIED_COMPLETE,
 };
 
 static void mux_diag1_fill_evidence(
@@ -940,7 +955,21 @@ static void mux_diag1_fill_evidence(
     EV_SET(EV_EXTRA_START_DELTA, input->extra_start_delta_cycles);
   }
   EV_SET(EV_T0_HANDLER_OVERLAP, result->t0_handler_overlap_cycles);
-  EV_SET(EV_T0_OCCUPIED_OVERLAP, result->t0_occupied_overlap_cycles);
+  // Fix2: the confirmed occupied overlap is issued only
+  // when complete; otherwise its header-mask bit stays
+  // clear (null on the host) and the raw union below is
+  // the only occupied aggregate.  Never substitute u1.
+  if (result->occupied_complete) {
+    EV_SET(EV_T0_OCCUPIED_OVERLAP, result->t0_occupied_overlap_cycles);
+  }
+  EV_SET(EV_USB_CANDIDATE_COUNT,
+         result->usb_evidence_candidate_count);
+  EV_SET(EV_USB_STORED_COUNT, usb_stored);
+  EV_SET(EV_USB_EVIDENCE_OMITTED,
+         result->usb_evidence_omitted_count);
+  EV_SET(EV_T0_OCCUPIED_RAW, result->t0_occupied_overlap_cycles);
+  EV_SET(EV_T0_OCCUPIED_COMPLETE,
+         result->occupied_complete ? 1u : 0u);
   EV_SET(EV_HANDLER_RESIDUAL_VALID,
          result->handler_residual_valid ? 1u : 0u);
   EV_SET(EV_OCCUPIED_RESIDUAL_VALID,
@@ -1124,8 +1153,7 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
       diag1.finalize_usb_occupied;
   mux_diag1_evidence_usb_t *evidence_usb = diag1.finalize_evidence;
   uint32_t evidence_stored = 0u;
-  uint32_t usb_interval_count = 0u;
-  uint32_t occupied_interval_count = 0u;
+  uint32_t evidence_candidates = 0u;
   mux_diag1_overlap_result_t *overlap_ptr = &diag1.finalize_overlap;
   mux_diag1_overlap_result_t *occupied_ptr =
       &diag1.finalize_occupied_overlap;
@@ -1152,6 +1180,8 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
       first_seq = latest - MUX_DIAG1_RING_ENTRIES + 1u;
     }
     uint32_t consumed = latest;
+    uint32_t usb_interval_count = 0u;
+    uint32_t occupied_interval_count = 0u;
     // Judge ALL ring events before trimming evidence to 4:
     // a contradiction in the 5th event still classifies the
     // whole T0 UNKNOWN (F5).
@@ -1209,9 +1239,12 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
           (int32_t)(entry.log_end_cycle - input->entry_cycle);
       if (!handler_valid) {
         // Raw times are kept in evidence; the interval cannot
-        // be placed, so this ISR cannot be confirmed.
+        // be placed, so this ISR cannot be confirmed.  Fix2:
+        // an in-scope time anomaly is an evidence candidate,
+        // counted before the storage cap check.
         invalid_time_possible = true;
         diag1.incomplete_event_count++;
+        evidence_candidates++;
         if (evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
           evidence_usb[evidence_stored].entry = entry;
           evidence_usb[evidence_stored].overlap_t0 = 0u;
@@ -1233,14 +1266,25 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
       if (occupied_t0 > 0u) {
         result->t0_occupied_event_count++;
       }
-      if (!log_valid && rel_start < t0_rel && rel_end < t0_rel) {
-        // Occupied extent unknown and could reach T0.  When
-        // the handler itself overlaps T0 the class can still
-        // be confirmed, but no confirmed residual is issued.
+      bool log_anomaly_candidate = false;
+      if (!log_valid && rel_start < t0_rel) {
+        // Occupied extent unknown.  Fix2: this accumulates
+        // over all events and is never cleared by a later
+        // normal event.  When the handler itself overlaps
+        // T0 (even if u1 is at/after the T0 end) the class
+        // can still be confirmed by u1, but both residuals
+        // stay invalid and the confirmed occupied overlap
+        // is not issued.  With no handler overlap, an
+        // occupied interval that could still reach T0 makes
+        // the overlap itself unknown.  Events starting
+        // at/after the T0 end cannot affect T0 and are
+        // excluded.
         if (handler_t0 > 0u) {
           log_invalid_t0 = true;
-        } else {
+          log_anomaly_candidate = true;
+        } else if (rel_end < t0_rel) {
           log_missing_possible_t0 = true;
+          log_anomaly_candidate = true;
         }
       }
       if (handler_t0 > 0u || occupied_t0 > 0u) {
@@ -1285,7 +1329,24 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
         occupied_intervals[occupied_interval_count].segment = 0u;
         occupied_interval_count++;
       }
-      if ((handler_in_window || occupied_in_window) &&
+      // Fix2 candidate: positive handler overlap with the
+      // correlation window [a0,a1), positive occupied-only
+      // overlap, or an in-scope time anomaly -- once per
+      // serial, counted before the storage cap check.
+      // Events beyond the cap still contribute to the
+      // unions, contradiction, missing and classification
+      // above; the cap alone never invalidates residuals.
+      const bool candidate =
+          mux_diag1_clip_overlap(rel_start, rel_end, 0,
+                                 (int32_t)exit_rel) > 0u ||
+          (log_valid &&
+           mux_diag1_clip_overlap(rel_start, rel_log_end, 0,
+                                  (int32_t)exit_rel) > 0u) ||
+          log_anomaly_candidate;
+      if (candidate) {
+        evidence_candidates++;
+      }
+      if (candidate &&
           evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
         mux_diag1_interval_t one = {rel_start, rel_end, 0u};
         mux_diag1_overlap_result_t *one_result =
@@ -1324,6 +1385,23 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
                                 !invalid_time_possible &&
                                 !usb_prio_mismatch;
   result->history_complete = history_complete;
+  result->usb_evidence_candidate_count = evidence_candidates;
+  result->usb_stored_count = evidence_stored;
+  result->usb_evidence_omitted_count =
+      evidence_candidates - evidence_stored;
+  // Occupied completeness is separate from residual
+  // validity: a contradiction-only UNKNOWN keeps its valid
+  // overlaps (complete), while a T0-affecting missing/
+  // invalid u2 or incomplete history makes the confirmed
+  // occupied overlap unissuable (raw union kept).
+  result->route = mux_diag1_route_for(
+      input->publish_outcome, input->legacy_count,
+      input->total_count, input->first_fault_relation);
+  result->retry = input->total_count > input->legacy_count;
+  result->occupied_complete = history_complete &&
+                              !log_invalid_t0 &&
+                              !log_missing_possible_t0 &&
+                              !invalid_time_possible;
 
   // F5 classification: a contradiction anywhere in T0 makes
   // the whole T0 UNKNOWN, ahead of a normal event; a
@@ -1357,7 +1435,7 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   // for every T0 event.  Raw overlaps are kept regardless.
   const bool residual_ok =
       result->usb_class != MUX_DIAG1_USB_CLASS_UNKNOWN &&
-      history_complete && !log_invalid_t0 &&
+      history_complete && result->occupied_complete &&
       result->t0_handler_overlap_cycles <= result->t0_cycles &&
       result->t0_occupied_overlap_cycles <= result->t0_cycles &&
       result->t0_occupied_overlap_cycles >=
@@ -1510,10 +1588,9 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
   if (!timing_valid) {
     diag1.adc_timing_invalid_count++;
   } else {
-    const uint32_t route = mux_diag1_route_for(
-        input->publish_outcome, input->legacy_count, input->total_count,
-        input->first_fault_relation);
-    const bool retry = input->total_count > input->legacy_count;
+    // Route/retry were decided in finalize, before a2.
+    const uint32_t route = result->route;
+    const bool retry = result->retry;
     const bool over = mux_dma_phase_isr_over_period(inclusive);
     if (core > diag1.adc_core_max_cycles) {
       diag1.adc_core_max_cycles = core;
@@ -1972,10 +2049,12 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     const uint32_t total_count = block[EV_TOTAL_COUNT] < 3u
                                      ? block[EV_TOTAL_COUNT]
                                      : 3u;
+    // Fix2: transfer exactly the stored slots; never derive
+    // the count from the handler-overlap event count.
     const uint32_t usb_stored =
-        block[EV_USB_EVENT_COUNT] > block[EV_USB_OMITTED]
-            ? block[EV_USB_EVENT_COUNT] - block[EV_USB_OMITTED]
-            : 0u;
+        block[EV_USB_STORED_COUNT] < MUX_DIAG1_EVIDENCE_USB_MAX
+            ? block[EV_USB_STORED_COUNT]
+            : MUX_DIAG1_EVIDENCE_USB_MAX;
     for (uint32_t i = 0u; i < MUX_DIAG1_EVIDENCE_BLOCK_FIELDS; i++) {
       bool present = true;
       if (i >= MUX_DIAG1_EVIDENCE_HEADER_FIELDS &&

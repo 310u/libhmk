@@ -1,6 +1,6 @@
 constParameterPointer:src/encoder.c:105
-constParameterPointer:src/hardware/at32f405xx/analog.c:182
-unsignedLessThanZero:src/hardware/at32f405xx/board.c:134
+constParameterPointer:src/hardware/at32f405xx/analog.c:183
+unsignedLessThanZero:src/hardware/at32f405xx/board.c:135
 knownConditionTrueFalse:src/hardware/at32f405xx/rgb.c:308
 knownConditionTrueFalse:src/hardware/at32f405xx/spi.c:205
 constParameterPointer:src/trackball.c:283

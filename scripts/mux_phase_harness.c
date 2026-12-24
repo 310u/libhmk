@@ -760,7 +760,10 @@ static void scenario_profile_anomaly(void) {
 static uint32_t diag1_mock_log_end;
 static uint32_t diag1_mock_clock(void) { return diag1_mock_log_end; }
 
-static void scenario_diag1_ex(bool contradiction) {
+// mode: 0 normal, 1 contradiction, 2 missing u2,
+// 3 occupied-only candidate.
+static void scenario_diag1_ex(int mode) {
+  const bool contradiction = mode == 1;
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
   mux_diag1_note_transition(MUX_DIAG1_TRANSITION_MOUNT, 5000u, 50u,
                             true);
@@ -791,8 +794,29 @@ static void scenario_diag1_ex(bool contradiction) {
       .ms_valid = true,
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
-  if (!contradiction) {
-    // u0=entry+100, u1=entry+1798 (handler 1698), u2=u1+500.
+  if (mode == 3) {
+    // Occupied-only: handler [entry-100, entry-20), occupied
+    // to entry+40.  Event count 0, candidate/stored 1.
+    const mux_diag1_usb_event_input_t event = {
+        .irq_id = MUX_DIAG1_IRQ_OTGHS,
+        .entry_cycle = 99900u,
+        .exit_cycle = 99980u,
+        .gintsts = MUX_DIAG1_GINT_RXFLVL,
+        .gintmsk = 0xFFFFFFFFu,
+        .gint_valid = true,
+        .dma1_active = true,
+        .dma1_valid = true,
+        .retto_base = false,
+        .retto_valid = true,
+        .ms_at_exit = 100u,
+        .ms_valid = true,
+        .clock_fn = diag1_mock_clock,
+    };
+    diag1_mock_log_end = 100040u;
+    mux_diag1_usb_publish(&event);
+  } else if (!contradiction) {
+    // u0=entry+100, u1=entry+1798 (handler 1698), u2=u1+500
+    // (mode 2: u2 not acquired at all).
     const mux_diag1_usb_event_input_t event = {
         .irq_id = MUX_DIAG1_IRQ_OTGHS,
         .entry_cycle = 100100u,
@@ -806,7 +830,7 @@ static void scenario_diag1_ex(bool contradiction) {
         .retto_valid = true,
         .ms_at_exit = 100u,
         .ms_valid = true,
-        .clock_fn = diag1_mock_clock,
+        .clock_fn = mode == 2 ? NULL : diag1_mock_clock,
     };
     diag1_mock_log_end = 102298u;
     mux_diag1_usb_publish(&event);
@@ -865,13 +889,29 @@ static void scenario_diag1_ex(bool contradiction) {
   input.early_action = MUX_DMA_EARLY_STOP_STABLE;
   mux_diag1_adc_result_t result;
   mux_diag1_adc_finalize(&input, &result);
-  if ((!contradiction &&
+  if ((mode == 0 &&
        (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
         result.t0_overlap_cycles != 1698u ||
-        result.t0_occupied_overlap_cycles != 1937u)) ||
-      (contradiction &&
+        result.t0_occupied_overlap_cycles != 1937u ||
+        !result.occupied_complete)) ||
+      (mode == 1 &&
        (result.usb_class != MUX_DIAG1_USB_CLASS_UNKNOWN ||
-        result.contradiction_event_count != 1u))) {
+        result.contradiction_event_count != 1u ||
+        result.usb_evidence_candidate_count != 5u ||
+        result.usb_stored_count != 4u ||
+        result.usb_evidence_omitted_count != 1u)) ||
+      (mode == 2 &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
+        result.t0_overlap_cycles != 1698u ||
+        result.t0_occupied_overlap_cycles != 0u ||
+        result.occupied_complete ||
+        result.residual_reason != MUX_DIAG1_RESIDUAL_LOG_INVALID)) ||
+      (mode == 3 &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
+        result.usb_event_count != 0u ||
+        result.usb_evidence_candidate_count != 1u ||
+        result.usb_stored_count != 1u ||
+        result.t0_occupied_overlap_cycles != 40u))) {
     exit(31);
   }
   mux_diag1_adc_finish(&input, &result, input.exit_cycle + 123u,
@@ -1104,10 +1144,16 @@ int main(int argc, char **argv) {
              strcmp(scenario_name, "reset_before_op16") == 0 ||
              strcmp(scenario_name, "reset_mid_op17") == 0) {
     scenario_step0_confirmed();
-    scenario_diag1_ex(false);
+    scenario_diag1_ex(0);
   } else if (strcmp(scenario_name, "diag1_contradiction") == 0) {
     scenario_step0_confirmed();
-    scenario_diag1_ex(true);
+    scenario_diag1_ex(1);
+  } else if (strcmp(scenario_name, "diag1_missing_u2") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(2);
+  } else if (strcmp(scenario_name, "diag1_occupied_only") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(3);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
