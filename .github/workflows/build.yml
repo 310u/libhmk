@@ -76,6 +76,11 @@ jobs:
       - name: Test scan diagnostic CLI
         run: python -m unittest discover -s scripts -p test_scan_rate_diag.py
 
+      - name: Test mux phase C-to-Python integration
+        run: |
+          echo "Running mux phase C-to-Python integration tests"
+          python -m unittest discover -s scripts -p test_mux_phase_integration.py -v
+
       - name: Run Native Test Suite
         run: |
           python setup.py -k mochiko40he

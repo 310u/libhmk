@@ -47,14 +47,19 @@ extension (extension.status=corrupt) also exits nonzero after the v1
 record and JSON are saved; unsupported extension and EMPTY exit zero.
 
 --mux-phase reads the Phase 3-C1.2 unit B1 phase-judgement aggregate
-(command 172 ops 8/9): old/new cross counts, one-step candidates,
-continuity results, adopted count (B2 experiment build), ISR/entry
-timing maxima and the first judgement mismatch.  Counters are since
-boot and survive diagnostic RESET.  Firmware without ops 8/9 answers
-255 and --mux-phase exits nonzero as unsupported; counters are never
+(command 172 ops 8/9) plus the B1.1 extension (ops 10/11): old/new
+cross counts, one-step candidates, continuity results (the normal
+record's continuity counters are ONE_STEP-only; STEP0_COMPLETE
+continuity is in the extension), adopted counts, ISR/entry timing
+maxima and the first judgement mismatch.  Counters are since boot
+and survive diagnostic RESET.  Firmware without ops 8/9 answers 255
+and --mux-phase exits nonzero as unsupported; counters are never
 shown as zero for unsupported firmware, and unmeasured values are
-reported as not measured.  It is single-shot and cannot be combined
-with --mux-fault/--mux-dma/--profile/--lite/--reset.
+reported as not measured.  If op 10 answers 255, one read-only QUERY
+distinguishes a diagnostic RESET that invalidated the snapshot
+(partial JSON, nonzero exit) from old firmware without the
+extension (unsupported, exit zero).  It is single-shot and cannot be
+combined with --mux-fault/--mux-dma/--profile/--lite/--reset.
 """
 
 import argparse
@@ -221,6 +226,9 @@ MUX_FEATURE_SNAPSHOT = 1 << 1
 MUX_FEATURE_RESET = 1 << 2
 MUX_FEATURE_AUDIT = 1 << 3
 MUX_FEATURE_MUX_DMA = 1 << 4
+# Ops 10/11 (B1.1 phase extension) implemented; see
+# MUX_DMA_FEATURE_PHASE_EXT in include/mux_dma.h.
+MUX_FEATURE_PHASE_EXT = 1 << 5
 
 MUX_STATE_SNAPSHOT_VALID = 1 << 0
 MUX_STATE_CLOCK_VALID = 1 << 1
@@ -635,9 +643,11 @@ MUX_FAULT_INITIAL_HT_STATE_NAMES = {
 MUX_OP_PHASE_SNAPSHOT = 8
 MUX_OP_PHASE_PAGE = 9
 # Phase 3-C1.2 unit B1.1 extension (ops 10/11).  Ops 0-9, the v1
-# fault record and the 596-byte aggregate above are unchanged;
-# firmware without the extension answers 255 to op 10, which is
-# reported as unsupported, never as zero counters.
+# fault record and the 596-byte aggregate above are unchanged.
+# A 255 answer to op 10 is ambiguous (old firmware without the
+# extension, or a diagnostic RESET invalidating the snapshot), so
+# fetch_mux_phase_ext() resolves it with one QUERY; extension
+# counters are never reported as zero when unmeasured.
 MUX_OP_PHASE_EXT_SNAPSHOT = 10
 MUX_OP_PHASE_EXT_PAGE = 11
 MUX_PHASE_EXT_AGG_VERSION = 1
@@ -1762,14 +1772,11 @@ def _mux_read_response(device, timeout_ms: int = 1000,
                 "the v1 fault record was kept.",
             )
         if op == MUX_OP_PHASE_EXT_SNAPSHOT:
-            raise ProfileError(
-                "mux_phase_ext_unsupported",
-                "firmware does not support the B1.1 phase extension "
-                f"aggregate (command {COMMAND_GET_MUX_DMA} op "
-                f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered "
-                f"{COMMAND_UNKNOWN}); no extension counters were "
-                "treated as zero.",
-            )
+            # Judgement deferred: 255 here is either old firmware
+            # without ops 10/11 or a snapshot invalidated by a
+            # diagnostic RESET after op 8.  fetch_mux_phase_ext()
+            # resolves it with one read-only QUERY.
+            return response
         if op == MUX_OP_PHASE_SNAPSHOT:
             raise ProfileError(
                 "mux_phase_unsupported",
@@ -2921,6 +2928,10 @@ def parse_mux_phase_record(data: bytes, info: dict) -> dict:
                 fields["old_only_accept"]:
             corrupt("Mux DMA phase additional-observation count "
                     "exceeds old-only accepts")
+    # Normal continuity counters are ONE_STEP-only, so each is
+    # bounded by the one-step candidate count.  A record exceeding
+    # it (e.g. STEP0 continuity leaking into the normal record) is
+    # corrupt and stays rejected.
     if fields["one_step_selected"] > \
             fields["one_step_phase_candidates"] or \
             fields["one_step_adopted"] > fields["one_step_selected"] or \
@@ -3010,11 +3021,15 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
         if result["ext"].get("status") == "ok":
             _mux_phase_cross_check(result)
     except ProfileError as exc:
-        # Corruption: keep what was obtained for the JSON save and
-        # still fail (nonzero exit), per the B1.1 instruction.
+        # Keep what was obtained for the JSON save and still fail
+        # (nonzero exit).  The extension fetch attaches its own
+        # ext status/reason/ids when it knows them (e.g. a RESET
+        # invalidating the snapshot is not data corruption).
         if result.get("ext", {}).get("status") != "ok":
-            result["ext"] = {"status": "corrupt", "reason": exc.reason,
-                             "error": str(exc)}
+            result["ext"] = getattr(
+                exc, "ext",
+                {"status": "corrupt", "reason": exc.reason,
+                 "error": str(exc)})
         exc.partial = result
         raise
     return result
@@ -3027,7 +3042,12 @@ def _mux_phase_cross_check(result: dict):
     common one-step counters agree.  A same-id pair that disagrees
     (e.g. old firmware re-aggregating the extension at op 10) is
     corruption: the obtained JSON is kept and the caller exits
-    nonzero with the reason.
+    nonzero with the reason.  Continuity equality between the
+    normal record and the extension ONE_STEP counters is not
+    enforced here: pre-Fix2 firmware mixed STEP0 continuity into
+    the normal record, and the success path does not QUERY for the
+    feature bit.  The C integration test asserts the equality on
+    fixed firmware.
     """
     info, record = result["info"], result["record"]
     ext_info = result["ext"]["info"]
@@ -3207,78 +3227,169 @@ def parse_mux_phase_ext_record(data: bytes, info: dict) -> dict:
     return fields
 
 
+def _mux_phase_ext_op10_unknown(device, phase_info: dict,
+                                timeout_ms: int) -> dict:
+    """Resolve a 255 answer to op 10 with one read-only QUERY.
+
+    Returns the unsupported ext dict for old firmware; raises
+    ProfileError (with an ``ext`` dict attached) for a RESET that
+    invalidated the snapshot, an unavailable snapshot on firmware
+    that has the extension, or a failed/invalid QUERY.  The QUERY
+    reset_id is compared with the op-8 value; its snapshot_id is
+    the normal mux snapshot's and is never compared with the phase
+    snapshot id.  No op-8 reissue, RESET or retry happens here.
+    """
+    base = {
+        "snapshot_id": phase_info["snapshot_id"],
+        "snapshot_reset_id": phase_info["reset_id"],
+    }
+    try:
+        control = mux_control(device, MUX_OP_QUERY, timeout_ms)
+    except ProfileError as exc:
+        error = ProfileError(
+            "phase_ext_query_failed",
+            "Mux DMA phase ext op "
+            f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered {COMMAND_UNKNOWN} "
+            f"and the follow-up QUERY failed ({exc.reason}): {exc}; "
+            "cannot tell old firmware from a reset-invalidated "
+            "snapshot, so the normal record is kept and the "
+            "extension is reported unmeasured",
+        )
+        error.ext = {"status": "error", "reason": error.reason,
+                     "error": str(error), **base}
+        raise error from exc
+    if control["reset_id"] != phase_info["reset_id"]:
+        error = ProfileError(
+            "phase_snapshot_invalidated_by_reset",
+            "Mux DMA phase snapshot was invalidated by a diagnostic "
+            f"RESET between op 8/9 and op "
+            f"{MUX_OP_PHASE_EXT_SNAPSHOT} (snapshot reset_id "
+            f"{phase_info['reset_id']}, current reset_id "
+            f"{control['reset_id']}); the normal record is kept and "
+            "no extension counters were treated as zero",
+        )
+        error.ext = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    if control["features"] & MUX_FEATURE_PHASE_EXT:
+        error = ProfileError(
+            "phase_ext_snapshot_unavailable",
+            "Mux DMA phase ext op "
+            f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered {COMMAND_UNKNOWN} "
+            "although the firmware advertises the phase extension "
+            f"and reset_id {phase_info['reset_id']} is unchanged; "
+            "the committed extension snapshot is unavailable for an "
+            "unknown reason (not attributed to RESET)",
+        )
+        error.ext = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    # Same reset generation and no extension feature bit: old
+    # firmware compatibility estimate.  A same-generation fetch
+    # failure on such firmware cannot be fully distinguished from
+    # "unsupported"; the extension stays unmeasured either way.
+    # B1.1 firmware without the bit still returns the extension
+    # above, so the bit alone never skips op 10.
+    return {
+        "status": "unsupported",
+        "reason": "mux_phase_ext_unsupported",
+        "error": "firmware does not support the B1.1 phase "
+                 "extension aggregate (op "
+                 f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered "
+                 f"{COMMAND_UNKNOWN}, QUERY shows no phase-ext "
+                 "feature and an unchanged reset_id); no extension "
+                 "counters were treated as zero",
+        **base,
+        "current_reset_id": control["reset_id"],
+    }
+
+
 def fetch_mux_phase_ext(device, phase_info: dict,
                         timeout_ms: int = 1000) -> dict:
     """Fetch the B1.1 extension (ops 10/11) for a phase snapshot.
 
-    Old firmware answering 255 to op 10 is reported as unsupported
-    (distinct from corruption); any other failure raises, with the
-    already-obtained phase result attached by the caller.
+    A 255 answer to op 10 is resolved by _mux_phase_ext_op10_unknown
+    (unsupported old firmware vs RESET invalidation); any other
+    failure raises, with the already-obtained phase result attached
+    by the caller.
     """
     send_command(device, COMMAND_GET_MUX_DMA,
                  bytes([MUX_OP_PHASE_EXT_SNAPSHOT]))
-    try:
-        response = _mux_read_response(
-            device, timeout_ms, MUX_OP_PHASE_EXT_SNAPSHOT)
-    except ProfileError as exc:
-        if exc.reason == "mux_phase_ext_unsupported":
-            return {"status": "unsupported"}
-        raise
+    response = _mux_read_response(
+        device, timeout_ms, MUX_OP_PHASE_EXT_SNAPSHOT)
+    if response[0] == COMMAND_UNKNOWN:
+        return _mux_phase_ext_op10_unknown(
+            device, phase_info, timeout_ms)
     info = parse_mux_phase_ext_info(response, phase_info)
-    pages = []
-    for page_index in range(MUX_PHASE_EXT_AGG_PAGE_COUNT):
-        payload = struct.pack(
-            "<BHI", MUX_OP_PHASE_EXT_PAGE, page_index,
-            info["snapshot_id"],
-        )
-        send_command(device, COMMAND_GET_MUX_DMA, payload)
-        header = parse_mux_header(
-            _mux_read_response(device, timeout_ms,
-                               MUX_OP_PHASE_EXT_PAGE)
-        )
-        if header["op"] != MUX_OP_PHASE_EXT_PAGE:
-            raise ProfileError(
-                "op_mismatch",
-                f"Mux DMA op mismatch: got {header['op']} "
-                f"(expected {MUX_OP_PHASE_EXT_PAGE})",
+    try:
+        pages = []
+        for page_index in range(MUX_PHASE_EXT_AGG_PAGE_COUNT):
+            payload = struct.pack(
+                "<BHI", MUX_OP_PHASE_EXT_PAGE, page_index,
+                info["snapshot_id"],
             )
-        if header["reset_id"] != info["reset_id"]:
-            raise ProfileError(
-                "phase_ext_reset_id_mismatch",
-                f"Mux DMA phase ext page {page_index} belongs to "
-                f"reset_id {header['reset_id']} (expected "
-                f"{info['reset_id']}); pages from different "
-                "snapshots must not be mixed",
+            send_command(device, COMMAND_GET_MUX_DMA, payload)
+            header = parse_mux_header(
+                _mux_read_response(device, timeout_ms,
+                                   MUX_OP_PHASE_EXT_PAGE)
             )
-        if header["snapshot_id"] != info["snapshot_id"]:
-            raise ProfileError(
-                "phase_ext_snapshot_id_mismatch",
-                f"Mux DMA phase ext page {page_index} belongs to "
-                f"snapshot {header['snapshot_id']} (expected "
-                f"{info['snapshot_id']}); pages from different "
-                "snapshots must not be mixed",
+            if header["op"] != MUX_OP_PHASE_EXT_PAGE:
+                raise ProfileError(
+                    "op_mismatch",
+                    f"Mux DMA op mismatch: got {header['op']} "
+                    f"(expected {MUX_OP_PHASE_EXT_PAGE})",
+                )
+            if header["reset_id"] != info["reset_id"]:
+                raise ProfileError(
+                    "phase_ext_reset_id_mismatch",
+                    f"Mux DMA phase ext page {page_index} belongs to "
+                    f"reset_id {header['reset_id']} (expected "
+                    f"{info['reset_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["snapshot_id"] != info["snapshot_id"]:
+                raise ProfileError(
+                    "phase_ext_snapshot_id_mismatch",
+                    f"Mux DMA phase ext page {page_index} belongs to "
+                    f"snapshot {header['snapshot_id']} (expected "
+                    f"{info['snapshot_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["page_count"] != MUX_PHASE_EXT_AGG_PAGE_COUNT or \
+                    header["page_index"] != page_index:
+                raise ProfileError(
+                    "page_missing",
+                    f"Mux DMA phase ext page missing/out of order: "
+                    f"requested {page_index}, got {header['page_index']} "
+                    f"of {header['page_count']}",
+                )
+            expected_bytes = min(
+                MUX_PAGE_DATA_SIZE,
+                MUX_PHASE_EXT_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
             )
-        if header["page_count"] != MUX_PHASE_EXT_AGG_PAGE_COUNT or \
-                header["page_index"] != page_index:
-            raise ProfileError(
-                "page_missing",
-                f"Mux DMA phase ext page missing/out of order: "
-                f"requested {page_index}, got {header['page_index']} "
-                f"of {header['page_count']}",
-            )
-        expected_bytes = min(
-            MUX_PAGE_DATA_SIZE,
-            MUX_PHASE_EXT_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
-        )
-        if header["data_bytes"] != expected_bytes:
-            raise ProfileError(
-                "page_short",
-                f"Mux DMA phase ext page {page_index} has "
-                f"{header['data_bytes']} data bytes (expected "
-                f"{expected_bytes})",
-            )
-        pages.append(header["data"])
-    record = parse_mux_phase_ext_record(b"".join(pages), info)
+            if header["data_bytes"] != expected_bytes:
+                raise ProfileError(
+                    "page_short",
+                    f"Mux DMA phase ext page {page_index} has "
+                    f"{header['data_bytes']} data bytes (expected "
+                    f"{expected_bytes})",
+                )
+            pages.append(header["data"])
+        record = parse_mux_phase_ext_record(b"".join(pages), info)
+    except ProfileError as exc:
+        # Keep the obtained extension info with the failure
+        # (e.g. RESET mid-op-11); no record is fabricated.
+        if not hasattr(exc, "ext"):
+            exc.ext = {"status": "corrupt",
+                       "reason": exc.reason,
+                       "error": str(exc), "info": info}
+        raise
     return {"status": "ok", "info": info, "record": record}
 
 
@@ -3343,9 +3454,11 @@ def print_mux_phase(result: dict):
         f"one_step_phase_candidates={f['one_step_phase_candidates']} "
         f"one_step_selected={f['one_step_selected']} "
         f"one_step_adopted={f['one_step_adopted']} "
-        f"continuity_confirmed={f['continuity_confirmed']} "
-        f"continuity_unknown={f['continuity_unknown']} "
-        f"continuity_mismatch={f['continuity_mismatch']} "
+        # Normal-record continuity is ONE_STEP-only; STEP0
+        # continuity is printed from the extension below.
+        f"one_step_continuity_confirmed={f['continuity_confirmed']} "
+        f"one_step_continuity_unknown={f['continuity_unknown']} "
+        f"one_step_continuity_mismatch={f['continuity_mismatch']} "
         f"consecutive_one_step_rejects="
         f"{f['consecutive_one_step_rejects']}"
     )
@@ -3398,8 +3511,12 @@ def print_mux_phase(result: dict):
     print(f"  last_reject: {_mux_phase_block_text(f, 'last_reject')}")
     ext = result.get("ext") or {"status": "unsupported"}
     if ext["status"] != "ok":
-        print(f"  phase_ext: {ext['status']} "
-              "(B1.1 extension counters not measured)")
+        reason = ext.get("reason")
+        print(f"  phase_ext: {ext['status']}"
+              + (f" ({reason})" if reason else "")
+              + " (B1.1 extension counters not measured)")
+        if ext.get("error"):
+            print(f"  phase_ext error: {ext['error']}")
         return
     e = ext["record"]
     print(
@@ -6371,7 +6488,7 @@ def run_mux_phase_mode(device, args) -> int:
             with open(phase_json, "w", encoding="utf-8") as f:
                 json.dump(partial, f, indent=2, sort_keys=True)
                 f.write("\n")
-            print(f"Wrote {phase_json} (partial, corrupt extension)")
+            print(f"Wrote {phase_json} (partial: {exc.reason})")
         return 1
     print_mux_phase(result)
     phase_json = getattr(args, "phase_json", None)

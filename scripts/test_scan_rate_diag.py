@@ -3129,7 +3129,9 @@ class FakeMuxPhaseDevice:
 
     def __init__(self, record=None, unsupported=False, allow=0,
                  corrupt_page=None, ext="unsupported",
-                 ext_record=None, ext_corrupt_page=None):
+                 ext_record=None, ext_corrupt_page=None,
+                 query_features=0x1F, query_reset_id=2,
+                 query_response=None):
         self.record = (record if record is not None
                        else mux_phase_record_bytes())
         self.unsupported = unsupported
@@ -3139,6 +3141,11 @@ class FakeMuxPhaseDevice:
         self.ext_record = (ext_record if ext_record is not None
                            else mux_phase_ext_record_bytes())
         self.ext_corrupt_page = ext_corrupt_page
+        # Follow-up QUERY after an op-10 255: old firmware by
+        # default (no phase-ext feature bit, same reset_id).
+        self.query_features = query_features
+        self.query_reset_id = query_reset_id
+        self.query_response = query_response
         self.ops = []
         self.queue = []
 
@@ -3149,7 +3156,14 @@ class FakeMuxPhaseDevice:
         payload = report[2:]
         op = payload[0]
         self.ops.append(op)
-        if op == 8:
+        if op == 0:
+            if self.query_response is not None:
+                self.queue.append(self.query_response)
+            else:
+                self.queue.append(mux_control_response(
+                    0, reset_id=self.query_reset_id,
+                    features=self.query_features))
+        elif op == 8:
             data = struct.pack(
                 "<IIIIII", 1, scan_rate_diag.MUX_PHASE_AGG_BYTES,
                 scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT, 5, self.allow, 1,
@@ -3219,9 +3233,15 @@ class ScanMuxPhaseTest(unittest.TestCase):
         result = scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(
             device.ops,
-            [8] + [9] * scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT + [10])
-        # Old firmware: extension unsupported, never zero counters.
-        self.assertEqual(result["ext"], {"status": "unsupported"})
+            [8] + [9] * scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT
+            + [10, 0])
+        # Old firmware: op-10 255 resolved by one QUERY (same
+        # reset_id, no phase-ext bit) as unsupported, never zero
+        # counters.
+        self.assertEqual(result["ext"]["status"], "unsupported")
+        self.assertEqual(result["ext"]["reason"],
+                         "mux_phase_ext_unsupported")
+        self.assertNotIn("record", result["ext"])
         record = result["record"]
         self.assertEqual(record["total_comparisons"], 479079)
         self.assertEqual(record["one_step_phase_candidates"], 1)
@@ -3570,6 +3590,63 @@ int main(void) {
                          result["ext"]["info"]["snapshot_id"])
         self.assertEqual(result["info"]["reset_id"],
                          result["ext"]["info"]["reset_id"])
+
+    def test_phase_ext_op10_255_branches(self):
+        # Fix2 P1 table: only same-reset + no feature bit is the
+        # old-firmware unsupported case (exit zero); every other
+        # op-10 255 keeps the normal record and exits nonzero.
+        cases = (
+            # (device kwargs, reason, exit code)
+            (dict(query_reset_id=3),
+             "phase_snapshot_invalidated_by_reset", 1),
+            (dict(query_features=0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT),
+             "phase_ext_snapshot_unavailable", 1),
+            (dict(query_response=bytes([255]) + bytes(63)),
+             "phase_ext_query_failed", 1),
+            (dict(query_response=mux_control_response(
+                0, reset_id=2, features=0x1F, snapshot_bytes=64)),
+             "phase_ext_query_failed", 1),
+            (dict(), "mux_phase_ext_unsupported", 0),
+        )
+        for kwargs, reason, expected_exit in cases:
+            device = FakeMuxPhaseDevice(**kwargs)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "phase.json")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = scan_rate_diag.run_mux_phase_mode(
+                        device, self.phase_args(phase_json=path))
+                with open(path, encoding="utf-8") as f:
+                    import json
+                    obj = json.load(f)
+            self.assertEqual(exit_code, expected_exit, reason)
+            # Exactly one follow-up QUERY, no op-8 reissue/RESET.
+            self.assertEqual(device.ops.count(0), 1, reason)
+            self.assertEqual(device.ops.count(8), 1, reason)
+            self.assertNotIn(1, device.ops, reason)
+            self.assertEqual(obj["record"]["total_comparisons"], 479079)
+            self.assertEqual(obj["ext"]["reason"], reason)
+            self.assertNotIn("record", obj["ext"])
+            if reason == "phase_snapshot_invalidated_by_reset":
+                self.assertEqual(obj["ext"]["snapshot_reset_id"], 2)
+                self.assertEqual(obj["ext"]["current_reset_id"], 3)
+                self.assertIn(reason, stderr.getvalue())
+
+    def test_phase_continuity_above_candidates_still_corrupt(self):
+        # Fix2 P0 guard stays: normal continuity exceeding the
+        # one-step candidate count is rejected, not truncated.
+        device = FakeMuxPhaseDevice(
+            record=mux_phase_record_bytes(
+                one_step_phase_candidates=0,
+                continuity_confirmed=1,
+                continuity_unknown=0,
+                reject_count_continuity_unknown=0,
+            ),
+            ext="ok",
+        )
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(ctx.exception.reason, "corrupt_phase_record")
 
     def test_phase_cli_combination_rejected(self):
         for argv in (

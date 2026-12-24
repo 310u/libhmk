@@ -250,8 +250,11 @@ static void test_query_features(void) {
   TEST_ASSERT_TRUE(mux_dma_command_query(payload));
   const uint32_t features = test_get_u32(payload, 16u);
   TEST_ASSERT_TRUE((features & MUX_DMA_FEATURE_SUPPORTED) != 0u);
-  // C1.1 adds no QUERY feature bit, so the old CLI keeps accepting it.
-  TEST_ASSERT_EQUAL_UINT32(0u, features & ~0x1Fu);
+  // Fix2: ops 10/11 advertise MUX_DMA_FEATURE_PHASE_EXT so the CLI
+  // can tell a reset-invalidated snapshot from old firmware.
+  // Required-bit mask checks keep older CLIs accepting this.
+  TEST_ASSERT_TRUE((features & MUX_DMA_FEATURE_PHASE_EXT) != 0u);
+  TEST_ASSERT_EQUAL_UINT32(0u, features & ~0x3Fu);
   TEST_ASSERT_TRUE((features & MUX_DMA_FEATURE_AUDIT) != 0u);
 #if HMK_ADC_MUX_TIMER_DMA
   TEST_ASSERT_TRUE((features & MUX_DMA_FEATURE_MUX_DMA) != 0u);
@@ -2398,6 +2401,111 @@ static void test_b11fix_snapshot_atomic(void) {
   TEST_ASSERT_TRUE(test_phase_ext_fields(ext, 1u));
 }
 
+// --- Phase 3-C1.2 unit B1.1 fix2 -------------------------------------------
+
+static void test_b11fix2_continuity_one_step_only_and_reset(void) {
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  uint32_t normal[MUX_DMA_FP_FIELDS];
+  uint32_t ext[MUX_DMA_PX_FIELDS];
+
+  // STEP0_COMPLETE confirmed alone (Fix2 P0 synthetic input):
+  // normal continuity stays 0, extension step0 confirmed is 1.
+  test_phase_setup(false);
+  test_phase_context.prev_cnt_after = 801u;
+  test_phase_context.prev_t0_cycle = 1000u;
+  test_phase_context.prev_t1_cycle = 1100u;
+  test_phase_set_attempt(0u, 17300u, 17446u, 105u, 8u, 0u, 1473u,
+                         1539u);
+  test_phase_attempts[0].adc_before = 106u;
+  test_phase_set_attempt(1u, 17700u, 17846u, 105u, 8u, 0u, 1873u,
+                         1939u);
+  test_phase_attempts[1].flags_before = 0x20u;
+  mux_dma_phase_selection_t selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_STEP0_COMPLETE,
+                           selection.classification);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CONTINUITY_CONFIRMED,
+                           selection.continuity_status);
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  legacy.fault_reason = MUX_DMA_FAULT_NONE;
+  const mux_dma_phase_note_t step0_note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &test_phase_context,
+      .attempts = test_phase_attempts,
+      .selection = &selection,
+      .entry_cycle = 17000u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 400u,
+      .additional_observation_recovered = true,
+      .comparison_retry_enabled = true,
+  };
+  mux_dma_phase_note_comparison(&step0_note);
+  const uint32_t id1 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id1));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES]);
+  TEST_ASSERT_EQUAL_UINT32(0u, normal[MUX_DMA_FP_CONTINUITY_CONFIRMED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, normal[MUX_DMA_FP_CONTINUITY_UNKNOWN]);
+  TEST_ASSERT_EQUAL_UINT32(0u, normal[MUX_DMA_FP_CONTINUITY_MISMATCH]);
+  TEST_ASSERT_EQUAL_UINT32(0u, normal[MUX_DMA_FP_ONE_STEP_SELECTED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, normal[MUX_DMA_FP_ONE_STEP_ADOPTED]);
+  TEST_ASSERT_EQUAL_UINT32(1u, ext[MUX_DMA_PX_STEP0_CANDIDATES]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, ext[MUX_DMA_PX_STEP0_CONTINUITY_CONFIRMED]);
+  TEST_ASSERT_EQUAL_UINT32(1u, ext[MUX_DMA_PX_STEP0_SELECTED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ext[MUX_DMA_PX_STEP0_ADOPTED]);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, ext[MUX_DMA_PX_ONE_STEP_CONTINUITY_CONFIRMED]);
+
+  // Mixed: one ONE_STEP confirmed on top.  Normal confirmed is 1
+  // (the ONE_STEP one), extension keeps each kind at 1.
+  test_phase_setup(true);
+  test_phase_set_candidate(0u, true);
+  selection = test_phase_select();
+  TEST_ASSERT_TRUE(selection.accepted);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DMA_PHASE_CLASS_ONE_STEP,
+                           selection.classification);
+  legacy.fault_reason = MUX_DMA_FAULT_REMAINING;
+  const mux_dma_phase_note_t one_step_note = {
+      .legacy_known = true,
+      .legacy_accepted = false,
+      .outcome_fault = true,
+      .legacy_verdict = &legacy,
+      .context = &test_phase_context,
+      .attempts = test_phase_attempts,
+      .selection = &selection,
+      .entry_cycle = 17000u,
+      .comparison_retry_enabled = true,
+  };
+  mux_dma_phase_note_comparison(&one_step_note);
+  const uint32_t id2 = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(test_phase_ext_fields(ext, id2));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, normal[MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES]);
+  TEST_ASSERT_EQUAL_UINT32(1u, normal[MUX_DMA_FP_CONTINUITY_CONFIRMED]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, ext[MUX_DMA_PX_ONE_STEP_CONTINUITY_CONFIRMED]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, ext[MUX_DMA_PX_STEP0_CONTINUITY_CONFIRMED]);
+
+  // Diagnostic RESET after op 8/9 invalidates ops 10/11, and the
+  // QUERY reset_id moves so the CLI can identify the cause.
+  TEST_ASSERT_TRUE(mux_dma_command_query(payload));
+  const uint32_t reset_before = test_get_u32(payload, 12u);
+  mux_dma_reset_diagnostics();
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_snapshot(payload));
+  TEST_ASSERT_FALSE(mux_dma_command_phase_ext_page(0u, id2, payload));
+  TEST_ASSERT_TRUE(mux_dma_command_query(payload));
+  TEST_ASSERT_EQUAL_UINT32(reset_before + 1u,
+                           test_get_u32(payload, 12u));
+  TEST_ASSERT_TRUE(
+      (test_get_u32(payload, 16u) & MUX_DMA_FEATURE_PHASE_EXT) != 0u);
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_scr_masks);
@@ -2443,5 +2551,6 @@ int main(void) {
   RUN_TEST(test_b11fix_legacy_publish_step0_not_adopted);
   RUN_TEST(test_b11fix_publish_route_adoption);
   RUN_TEST(test_b11fix_snapshot_atomic);
+  RUN_TEST(test_b11fix2_continuity_one_step_only_and_reset);
   return UNITY_END();
 }

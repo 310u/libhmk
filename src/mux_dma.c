@@ -1434,19 +1434,10 @@ void mux_dma_phase_note_comparison(const mux_dma_phase_note_t *note) {
           note->additional_observation_cycles;
     }
   }
-  switch (selection->continuity_status) {
-  case MUX_DMA_PHASE_CONTINUITY_CONFIRMED:
-    state->phase_continuity_confirmed++;
-    break;
-  case MUX_DMA_PHASE_CONTINUITY_UNKNOWN:
-    state->phase_continuity_unknown++;
-    break;
-  case MUX_DMA_PHASE_CONTINUITY_MISMATCH:
-    state->phase_continuity_mismatch++;
-    break;
-  default:
-    break;
-  }
+  // Continuity is counted per candidate kind above only.  The
+  // normal record's continuity_* fields mirror the ONE_STEP
+  // counters at assembly time; STEP0_COMPLETE continuity must not
+  // leak into them (Fix2 P0).
   if (selection->reject_reason ==
       MUX_DMA_PHASE_REJECT_CONSECUTIVE_ONE_STEP) {
     state->phase_consecutive_one_step_rejects++;
@@ -2071,7 +2062,8 @@ static void mux_dma_put_u32(uint8_t *dst, uint32_t value) {
 
 static uint32_t mux_dma_features(void) {
   uint32_t features = MUX_DMA_FEATURE_SUPPORTED | MUX_DMA_FEATURE_SNAPSHOT |
-                      MUX_DMA_FEATURE_RESET | MUX_DMA_FEATURE_AUDIT;
+                      MUX_DMA_FEATURE_RESET | MUX_DMA_FEATURE_AUDIT |
+                      MUX_DMA_FEATURE_PHASE_EXT;
 #if HMK_ADC_MUX_TIMER_DMA
   features |= MUX_DMA_FEATURE_MUX_DMA;
 #endif
@@ -2442,12 +2434,13 @@ static void mux_dma_phase_assemble_normal(mux_dma_state_t *state,
                  state->phase_one_step_selected);
   MUX_DMA_FP_SET(MUX_DMA_FP_ONE_STEP_ADOPTED,
                  state->phase_one_step_adopted);
+  // ONE_STEP-only, single source: the per-kind counters.
   MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_CONFIRMED,
-                 state->phase_continuity_confirmed);
+                 state->phase_one_step_continuity_confirmed);
   MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_UNKNOWN,
-                 state->phase_continuity_unknown);
+                 state->phase_one_step_continuity_unknown);
   MUX_DMA_FP_SET(MUX_DMA_FP_CONTINUITY_MISMATCH,
-                 state->phase_continuity_mismatch);
+                 state->phase_one_step_continuity_mismatch);
   MUX_DMA_FP_SET(MUX_DMA_FP_CONSECUTIVE_ONE_STEP_REJECTS,
                  state->phase_consecutive_one_step_rejects);
   MUX_DMA_FP_SET(MUX_DMA_FP_MAX_ISR_CYCLES, state->phase_max_isr_cycles);

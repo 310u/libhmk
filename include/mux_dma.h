@@ -126,6 +126,10 @@
 #define MUX_DMA_FEATURE_RESET (1u << 2)
 #define MUX_DMA_FEATURE_AUDIT (1u << 3)
 #define MUX_DMA_FEATURE_MUX_DMA (1u << 4)
+// Ops 10/11 (B1.1 phase extension) are implemented.  Lets the CLI
+// tell a reset-invalidated snapshot apart from old firmware that
+// answers 255 to op 10 because it has no extension at all.
+#define MUX_DMA_FEATURE_PHASE_EXT (1u << 5)
 
 // Snapshot field indices (u32 LE each).  Frozen with the CLI.
 enum {
@@ -989,6 +993,9 @@ enum {
   MUX_DMA_FP_ONE_STEP_PHASE_CANDIDATES,
   MUX_DMA_FP_ONE_STEP_SELECTED,
   MUX_DMA_FP_ONE_STEP_ADOPTED,
+  // Normal-record continuity counters are ONE_STEP-only (Fix2 P0):
+  // they mirror the extension's one_step_continuity_* values.
+  // STEP0_COMPLETE continuity lives only in the extension record.
   MUX_DMA_FP_CONTINUITY_CONFIRMED,
   MUX_DMA_FP_CONTINUITY_UNKNOWN,
   MUX_DMA_FP_CONTINUITY_MISMATCH,
@@ -1429,9 +1436,9 @@ typedef struct {
   uint32_t phase_one_step_candidates;
   uint32_t phase_one_step_selected;
   uint32_t phase_one_step_adopted;
-  uint32_t phase_continuity_confirmed;
-  uint32_t phase_continuity_unknown;
-  uint32_t phase_continuity_mismatch;
+  // No separate normal continuity counters: the normal record's
+  // continuity_* fields are assembled from the per-kind
+  // phase_one_step_continuity_* counters below (ONE_STEP-only).
   uint32_t phase_consecutive_one_step_rejects;
   uint32_t phase_max_isr_cycles;
   uint32_t phase_max_entry_to_first_gpio_cycles;
