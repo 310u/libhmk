@@ -577,6 +577,21 @@ if __name__ == "__main__":
                     "-DHMK_MUX_DMA_ALLOW_ONE_STEP=1",
                 ],
             ),
+            # Phase 3-C1.2 unit B1.3-Diag1 (D01): normal C1
+            # comparison build plus USB-interrupt correlation
+            # diagnostics only.  T0-T11 profile stays OFF and
+            # both allow flags stay 0; this env is archived as
+            # a separate diagnostic artifact and excluded from
+            # the release ZIP.
+            (
+                "_hw_dma_mux_diag1",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_ADC_MUX_TIMER_DMA=1",
+                    "-DHMK_MUX_DMA_USB_DIAG=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -663,6 +678,7 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma_mux",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_profile",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_onestep",
+                    f"env:{keyboard}_matrix_16k_hw_dma_mux_diag1",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -956,6 +972,18 @@ if __name__ == "__main__":
             "-DHMK_ADC_MUX_TIMER_DMA=1",
             "-DHMK_16K_EXPERIMENT_BOARD=1",
             "-DHMK_MUX_DMA_ALLOW_ONE_STEP=1",
+        ],
+    )
+    # Diag1 USB-correlation unit tests: real mux_dma.c +
+    # mux_diag1.c with the D01 flag and test hooks.
+    pio_config["env:native_test_mux_diag1"] = native_test_env(
+        "test_mux_diag1",
+        "+<mux_dma.c> +<mux_diag1.c>",
+        [
+            "-DHMK_ADC_MUX_TIMER_DMA=1",
+            "-DHMK_16K_EXPERIMENT_BOARD=1",
+            "-DHMK_MUX_DMA_USB_DIAG=1",
+            "-DMUX_DIAG1_TEST_HOOKS=1",
         ],
     )
     pio_config["env:native_test_adc_timing"] = native_test_env(

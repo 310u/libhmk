@@ -18,6 +18,7 @@
 
 #include "at32f402_405.h"
 #include "analog_scan.h"
+#include "mux_diag1.h"
 #include "mux_dma.h"
 #include "scan_lite.h"
 #include "scan_profile.h"
@@ -1386,6 +1387,49 @@ static bool analog_init_common(bool use_hw) {
       // Publish state, arm both DMAs, start TMR2 last.
       mux_dma_state.expect_half = true;
       analog_mux_stopped = false;
+#if HMK_MUX_DMA_USB_DIAG
+      // Diag1 D01: arm the USB-history consumption for this
+      // C1 run and, at the first start (initialisation
+      // complete: USB/DMA/SysTick priorities are set), record
+      // the effective NVIC/clock state.  Unexpected values are
+      // recorded only, never reconfigured.  SysTick priority
+      // comes from SCB SHP and its enable from SysTick CTRL
+      // TICKINT, not from an external-IRQ enable read.
+      mux_diag1_note_c1_start(board_cycle_count(), timer_read(), true,
+                              analog_mux_start_serial);
+      if (!mux_diag1_nvic_snapshot_taken()) {
+        const mux_diag1_nvic_snapshot_t nvic_snapshot = {
+            .prigroup = (SCB->AIRCR >> 8u) & 7u,
+            .prio_otghs = NVIC_GetPriority(OTGHS_IRQn),
+            .prio_wkup = NVIC_GetPriority(OTGHS_WKUP_IRQn),
+            .prio_dma1_ch1 = NVIC_GetPriority(DMA1_Channel1_IRQn),
+            .prio_dma2_ch1 = NVIC_GetPriority(DMA2_Channel1_IRQn),
+            .prio_systick = (uint32_t)SCB->SHP[11] >> 4u,
+            .enable_otghs =
+                (NVIC->ISER[OTGHS_IRQn / 32u] &
+                 (1u << (OTGHS_IRQn % 32u))) != 0u,
+            .enable_wkup =
+                (NVIC->ISER[OTGHS_WKUP_IRQn / 32u] &
+                 (1u << (OTGHS_WKUP_IRQn % 32u))) != 0u,
+            .enable_dma1_ch1 =
+                (NVIC->ISER[DMA1_Channel1_IRQn / 32u] &
+                 (1u << (DMA1_Channel1_IRQn % 32u))) != 0u,
+            .enable_dma2_ch1 =
+                (NVIC->ISER[DMA2_Channel1_IRQn / 32u] &
+                 (1u << (DMA2_Channel1_IRQn % 32u))) != 0u,
+            .systick_tickint =
+                (SysTick->CTRL & SysTick_CTRL_TICKINT_Msk) != 0u,
+            .systick_enable =
+                (SysTick->CTRL & SysTick_CTRL_ENABLE_Msk) != 0u,
+            .crm_ahben1 = CRM->ahben1,
+            .crm_apb2en = CRM->apb2en,
+            .cycle = board_cycle_count(),
+            .ms = timer_read(),
+            .ms_valid = true,
+        };
+        mux_diag1_note_nvic_snapshot(&nvic_snapshot);
+      }
+#endif
       analog_mux_active = true;
       dma_channel_enable(DMA2_CHANNEL1, TRUE);
       tmr_dma_request_enable(TMR2, TMR_OVERFLOW_DMA_REQUEST, TRUE);
@@ -1483,6 +1527,13 @@ static void analog_phase2_stop(void) {
 #if HMK_ADC_MUX_TIMER_DMA
   NVIC_DisableIRQ(DMA2_Channel1_IRQn);
   analog_mux_active = false;
+#if HMK_MUX_DMA_USB_DIAG
+  // Diag1: C1 observation ends here (reason refined to
+  // fallback/both-stopped when the recovery outcome is
+  // known).  Ignored when C1 was not active.
+  mux_diag1_note_c1_end(board_cycle_count(), timer_read(), true,
+                        MUX_DIAG1_END_STOPPED);
+#endif
 #endif
 #if HMK_ADC_HW_TRIGGER
   analog_hw_active = false;
@@ -1551,6 +1602,9 @@ static bool analog_phase2_start_legacy(void) {
 bool analog_mux_input_stopped(void) { return analog_mux_stopped; }
 
 static void analog_mux_publish_neutral(void) {
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_update_c1_end_reason(MUX_DIAG1_END_BOTH_STOPPED);
+#endif
   analog_mux_stopped = true;
   analog_adc_start_path = 0u;
   static const uint16_t neutral[MUX_DMA_LANES] = {0u, 0u, 0u, 0u,
@@ -1581,6 +1635,9 @@ static bool analog_mux_recover_c0(uint16_t delay_us) {
   analog_adc_start_path = 1u;
   analog_set_mux_sample_delay_us(delay_us);
   mux_dma_note_recovery();
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_update_c1_end_reason(MUX_DIAG1_END_FALLBACK_C0);
+#endif
   return true;
 }
 #endif
@@ -2367,6 +2424,93 @@ static void analog_mux_profile_finish(uint32_t entry_cycle) {
 #define ANALOG_MUX_PROFILE_FINISH(entry_cycle) ((void)0)
 #endif
 
+#if HMK_MUX_DMA_USB_DIAG
+// Diag1 D01 pending correlation input for the current ADC
+// ISR.  Static RAM, DMA1 ISR only.  Filled once after all
+// observations (at the comparison-note build point, never
+// between the final publish guard and commit); the outcome
+// path completes publish_outcome / first_fault_relation;
+// analog_mux_isr_exit() finalizes exactly once on every
+// route.  Nothing is added between ISR entry and the first
+// observation: USB events from that window are recovered
+// from the USB ring history at finalize time.
+static mux_diag1_adc_input_t analog_diag1_pending;
+static bool analog_diag1_pending_valid;
+static uint32_t analog_diag1_judgement_end_cycle;
+static bool analog_diag1_judgement_end_valid;
+
+static void analog_diag1_fill_pending(
+    uint32_t entry_cycle, uint32_t first_gpio_pre_cycle, bool half_flag,
+    uint32_t legacy_count, uint32_t total_count,
+    const mux_dma_verdict_t *verdict, uint32_t early_action,
+    uint32_t early_cause_bits, uint32_t decision_delta_cycles,
+    uint32_t extra_start_delta_cycles, uint32_t start_serial_entry) {
+  mux_diag1_adc_input_t *input = &analog_diag1_pending;
+  input->entry_cycle = entry_cycle;
+  input->first_t0_cycle =
+      entry_cycle + analog_mux_ext_scratch[0].t0_delta;
+  input->first_gpio_pre_cycle = first_gpio_pre_cycle;
+  input->exit_cycle = entry_cycle; // sampled in isr_exit
+  input->judgement_end_cycle = analog_diag1_judgement_end_cycle;
+  input->judgement_end_valid = analog_diag1_judgement_end_valid;
+  input->uptime_ms = timer_read();
+  input->uptime_valid = true;
+  input->reset_id = mux_dma_state.reset_id;
+  input->start_serial = start_serial_entry;
+  input->boundary =
+      half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS;
+  input->half_flag = half_flag;
+  input->legacy_count = legacy_count;
+  input->total_count = total_count;
+  for (uint32_t i = 0u; i < total_count && i < 3u; i++) {
+    const mux_dma_ext_attempt_t *attempt = &analog_mux_ext_scratch[i];
+    mux_diag1_attempt_t *out = &input->attempts[i];
+    out->t0_delta = attempt->t0_delta;
+    out->t1_delta = attempt->t1_delta;
+    out->adc_before = attempt->adc_before;
+    out->adc_after = attempt->adc_after;
+    out->gpio_before = attempt->gpio_before;
+    out->gpio_after = attempt->gpio_after;
+    out->odt = attempt->odt;
+    out->cnt_before = attempt->cnt_before;
+    out->cnt_after = attempt->cnt_after;
+    out->flags_before = attempt->flags_before;
+    out->flags_after = attempt->flags_after;
+    out->tail_cnt = analog_mux_phase_scratch[i].tail_cnt;
+    out->tail_gpio = analog_mux_phase_scratch[i].tail_gpio;
+    out->tail_valid = analog_mux_phase_scratch[i].tail_valid;
+    out->phase_classification =
+        analog_mux_phase_selection.attempt_classifications[i];
+    out->phase_reject_reason =
+        analog_mux_phase_selection.attempt_reject_reasons[i];
+    out->valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+  }
+  input->old_fault_reason = verdict->fault_reason;
+  input->old_detail_reason = verdict->detail_reason;
+  input->old_fail_mask = verdict->fail_mask;
+  input->phase_classification = analog_mux_phase_selection.classification;
+  input->phase_reject_reason = analog_mux_phase_selection.reject_reason;
+  input->publish_outcome = MUX_DIAG1_OUTCOME_UNKNOWN;
+  input->first_fault_relation =
+      mux_dma_fault_record_state() == MUX_DMA_FAULT_STATE_VALID
+          ? MUX_DIAG1_FIRST_FAULT_AFTER
+          : MUX_DIAG1_FIRST_FAULT_NONE;
+  input->early_action = early_action;
+  input->early_cause_bits = early_cause_bits;
+  input->decision_delta_cycles = decision_delta_cycles;
+  input->decision_valid = decision_delta_cycles != UINT32_MAX;
+  input->extra_start_delta_cycles = extra_start_delta_cycles;
+  input->extra_start_valid = extra_start_delta_cycles != UINT32_MAX;
+  input->prev_good_valid = analog_prev_good_valid &&
+                           analog_prev_good_start_serial ==
+                               start_serial_entry;
+  input->prev_good_entry_cycle = analog_prev_good_entry_cycle;
+  input->prev_good_isr_cycles = analog_prev_good_isr_cycles;
+  input->prev_good_cnt = analog_prev_good_timer_count;
+  analog_diag1_pending_valid = true;
+}
+#endif
+
 // B1.3 Fix1 F2: the single ISR exit measurement for every route
 // (normal publish, retry normal publish, initial HT held, first
 // fault, secondary fault, publish-guard fault, commit failure).
@@ -2382,8 +2526,28 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
                                     uint32_t route,
                                     bool comparison_retry) {
   ANALOG_MUX_PROFILE_FINISH(entry_cycle);
+#if HMK_MUX_DMA_USB_DIAG
+  // Diag1: the exit sample is taken first; correlation runs
+  // after it, so the measured ISR time keeps its existing
+  // definition and the finalize cost is reported separately
+  // (adc_finalize_*_cycles).  Exactly one finalize per ISR
+  // on every route that reaches this exit.
+  const uint32_t diag1_exit_cycle = board_cycle_count();
+  if (analog_diag1_pending_valid &&
+      analog_diag1_pending.entry_cycle == entry_cycle) {
+    analog_diag1_pending.exit_cycle = diag1_exit_cycle;
+    mux_diag1_adc_result_t diag1_result;
+    mux_diag1_adc_finalize(&analog_diag1_pending, &diag1_result);
+    mux_diag1_adc_note_finalize_cycles(board_cycle_count() -
+                                       diag1_exit_cycle);
+    analog_diag1_pending_valid = false;
+  }
+  const uint32_t elapsed = mux_dma_phase_isr_elapsed_cycles(
+      entry_cycle, diag1_exit_cycle);
+#else
   const uint32_t elapsed = mux_dma_phase_isr_elapsed_cycles(
       entry_cycle, board_cycle_count());
+#endif
   mux_dma_phase_note_isr_time(elapsed, entry_to_first_gpio_cycles,
                               route, comparison_retry);
   return elapsed;
@@ -2392,6 +2556,11 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
 static void analog_mux_dma_isr(void) {
   const uint32_t entry_cycle = board_cycle_count();
   ANALOG_MUX_PROFILE_BEGIN();
+#if HMK_MUX_DMA_USB_DIAG
+  // One flag store only: no sampling or aggregation is added
+  // between entry and the first observation.
+  analog_diag1_judgement_end_valid = false;
+#endif
   const uint32_t dma1_sts_entry = DMA1->sts;
   const uint32_t dma2_sts_entry = DMA2->sts;
   const bool error_flag = (dma1_sts_entry & DMA1_DTERR1_FLAG) != 0u;
@@ -2593,6 +2762,10 @@ static void analog_mux_dma_isr(void) {
             MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
             observation_processing_end_cycle - decision_cycle);
 #endif
+#if HMK_MUX_DMA_USB_DIAG
+        analog_diag1_judgement_end_cycle = board_cycle_count();
+        analog_diag1_judgement_end_valid = true;
+#endif
         break;
       }
       const uint32_t index = total_count;
@@ -2623,6 +2796,10 @@ static void analog_mux_dma_isr(void) {
         observation_processing_end_cycle = extra_start_cycle;
         ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
                                extra_start_cycle - decision_cycle);
+#endif
+#if HMK_MUX_DMA_USB_DIAG
+        analog_diag1_judgement_end_cycle = extra_start_cycle;
+        analog_diag1_judgement_end_valid = true;
 #endif
         break;
       }
@@ -2871,6 +3048,14 @@ static void analog_mux_dma_isr(void) {
   note.first_t1_to_decision_cycles = first_t1_to_decision_cycles;
   note.decision_delta_cycles = decision_delta_cycles;
   note.extra_start_delta_cycles = extra_start_delta_cycles;
+#if HMK_MUX_DMA_USB_DIAG
+  analog_diag1_fill_pending(entry_cycle, first_gpio_pre_cycle, half_flag,
+                            legacy_count, total_count, &verdict,
+                            early_action, early_cause_bits,
+                            decision_delta_cycles,
+                            extra_start_delta_cycles,
+                            start_serial_entry);
+#endif
   if (judgement_fault) {
     uint32_t fault;
     uint32_t detail;
@@ -2903,6 +3088,9 @@ static void analog_mux_dma_isr(void) {
     note.legacy_accepted = verdict.fault_reason == MUX_DMA_FAULT_NONE &&
                            !analog_fault_pending;
     note.outcome_fault = true;
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+#endif
     ANALOG_MUX_NOTE_COMPARISON(&note);
     const bool pending_only =
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
@@ -2916,6 +3104,11 @@ static void analog_mux_dma_isr(void) {
                      : MUX_DMA_FAULT_STAGE_JUDGEMENT,
         fault, detail, fail_mask, true, entry_cycle, board_cycle_count(),
         true);
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.first_fault_relation =
+        capture != NULL ? MUX_DIAG1_FIRST_FAULT_THIS
+                        : MUX_DIAG1_FIRST_FAULT_AFTER;
+#endif
     if (capture != NULL) {
       analog_mux_fault_fill_observation(
           capture, &observation, &verdict, dma1_flags, dma2_flags,
@@ -2981,6 +3174,15 @@ publish_guard_fault:
     note.legacy_accepted = false;
     note.outcome_fault = true;
     note.legacy_verdict = &post_verdict;
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.publish_outcome =
+        MUX_DIAG1_OUTCOME_GUARD_FAULT;
+    // The guard verdict replaces the legacy verdict for this
+    // ISR's evidence.
+    analog_diag1_pending.old_fault_reason = post_verdict.fault_reason;
+    analog_diag1_pending.old_detail_reason = post_verdict.detail_reason;
+    analog_diag1_pending.old_fail_mask = post_verdict.fail_mask;
+#endif
     ANALOG_MUX_NOTE_COMPARISON(&note);
     uint32_t fault;
     uint32_t detail;
@@ -3001,6 +3203,11 @@ publish_guard_fault:
     mux_dma_fault_capture_t *capture = analog_mux_fault_begin(
         MUX_DMA_FAULT_SOURCE_DMA1_ISR, MUX_DMA_FAULT_STAGE_COPY, fault,
         detail, fail_mask, true, entry_cycle, board_cycle_count(), true);
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.first_fault_relation =
+        capture != NULL ? MUX_DIAG1_FIRST_FAULT_THIS
+                        : MUX_DIAG1_FIRST_FAULT_AFTER;
+#endif
     if (capture != NULL) {
       analog_mux_fault_fill_observation(
           capture, &observation, &post_verdict, dma1_flags, dma2_flags,
@@ -3055,6 +3262,9 @@ publish_guard_fault:
   // The first full completion proves both halves have been checked.
   if (!can_publish) {
     mux_dma_discard_staged();
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+#endif
     analog_mux_initial_ht_held_count++;
     analog_mux_initial_ht_held = true;
     analog_mux_prev_good_prepare(entry_cycle, half_flag, progressed,
@@ -3092,6 +3302,10 @@ publish_guard_fault:
     analog_fault_pending = true;
     note.outcome_fault = true;
     note.legacy_accepted = false;
+#if HMK_MUX_DMA_USB_DIAG
+    analog_diag1_pending.publish_outcome =
+        MUX_DIAG1_OUTCOME_COMMIT_FAIL;
+#endif
     ANALOG_MUX_NOTE_COMPARISON(&note);
     (void)analog_mux_isr_exit(
         entry_cycle, entry_to_first_gpio_cycles,
@@ -3099,6 +3313,9 @@ publish_guard_fault:
         analog_mux_additional_observation_attempts > 0u);
     return;
   }
+#if HMK_MUX_DMA_USB_DIAG
+  analog_diag1_pending.publish_outcome = MUX_DIAG1_OUTCOME_PUBLISHED;
+#endif
   ANALOG_MUX_NOTE_COMPARISON(&note);
   adc_initialized = true;
   analog_mux_initial_ht_held = false;

@@ -15,8 +15,10 @@
 
 #include "usb_runtime.h"
 
+#include "hardware/board_api.h"
 #include "hardware/timer_api.h"
 #include "hid.h"
+#include "mux_diag1.h"
 #include "tusb.h"
 #include "xinput.h"
 
@@ -90,17 +92,32 @@ void usb_runtime_task(void) {
 }
 
 void usb_runtime_mount(void) {
+#if HMK_MUX_DMA_USB_DIAG
+  // Diag1: record the main-loop mount notification time
+  // (distinct from bus ENUMDNE/USBRST).  Callback processing
+  // below is unchanged.
+  mux_diag1_note_transition(MUX_DIAG1_TRANSITION_MOUNT,
+                            board_cycle_count(), timer_read(), true);
+#endif
   usb_runtime_init();
   usb_runtime_resync();
 }
 
 void usb_runtime_suspend(void) {
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_note_transition(MUX_DIAG1_TRANSITION_SUSPEND,
+                            board_cycle_count(), timer_read(), true);
+#endif
   usb_runtime_state.suspend_observed = true;
   usb_runtime_state.recovery_attempted = false;
   usb_runtime_state.suspend_start_ms = timer_read();
 }
 
 void usb_runtime_resume(void) {
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_note_transition(MUX_DIAG1_TRANSITION_RESUME,
+                            board_cycle_count(), timer_read(), true);
+#endif
   usb_runtime_schedule_reconnect_if_needed();
 
   usb_runtime_state.suspend_observed = false;

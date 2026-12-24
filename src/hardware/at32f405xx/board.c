@@ -16,6 +16,7 @@
 #include "hardware/hardware.h"
 
 #include "at32f402_405.h"
+#include "mux_diag1.h"
 #include "tusb.h"
 
 // Keyboard board definitions may override these when a design needs a
@@ -269,6 +270,14 @@ void board_init(void) {
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   DWT->CYCCNT = 0;
+#if HMK_MUX_DMA_USB_DIAG
+  // Diag1 D01: record the timebase and the OTGHS clock state
+  // (enabled in board_usb_init above, never disabled in this
+  // tree).  GINTSTS/GINTMSK reads in the HS handler are gated
+  // on this; see mux_diag1_board_init().
+  mux_diag1_board_init((CRM->ahben1 & (1u << 29u)) != 0u, CRM->ahben1,
+                       CRM->apb2en, DWT->CYCCNT);
+#endif
 }
 
 void board_error_handler(void) {
@@ -319,8 +328,52 @@ uint32_t board_cycle_count(void) { return DWT->CYCCNT; }
 
 void OTGFS1_IRQHandler(void) { tud_int_handler(0); }
 
+#if HMK_MUX_DMA_USB_DIAG
+// Diag1 D01 USB sampling.  Entry sample first, then one
+// non-destructive GINTSTS and one GINTMSK read (HS only, and
+// only while the OTGHS clock is verified on; no FIFO/GRXSTSP
+// read, no cause clearing, no SOF enabling), DMA1 CH1 NVIC
+// active + SCB ICSR RETTOBASE, tud_int_handler(1) exactly
+// once as before, exit sample immediately after it returns.
+// The log publish after the exit sample and the exception
+// entry/exit are outside the measured interval.  WKUP does
+// not read GINTSTS/GINTMSK (PHY clock state while waking is
+// unverified), so its cause is recorded as not acquired.
+static void board_diag1_usb_irq(uint32_t irq_id, bool read_gint) {
+  const uint32_t entry_cycle = DWT->CYCCNT;
+  uint32_t gintsts = 0u;
+  uint32_t gintmsk = 0u;
+  bool gint_valid = false;
+  if (read_gint && mux_diag1_gint_read_enabled()) {
+    gintsts = OTG2_GLOBAL->gintsts;
+    gintmsk = OTG2_GLOBAL->gintmsk;
+    gint_valid = true;
+  }
+  const bool dma1_active =
+      (NVIC->IABR[DMA1_Channel1_IRQn / 32u] &
+       (1u << (DMA1_Channel1_IRQn % 32u))) != 0u;
+  const bool retto_base = (SCB->ICSR & SCB_ICSR_RETTOBASE_Msk) != 0u;
+  tud_int_handler(1);
+  const uint32_t exit_cycle = DWT->CYCCNT;
+  mux_diag1_usb_publish(irq_id, entry_cycle, exit_cycle, gintsts, gintmsk,
+                        gint_valid, dma1_active, retto_base, timer_read(),
+                        true);
+  mux_diag1_usb_note_log_cycles(DWT->CYCCNT - exit_cycle);
+}
+
+void OTGHS_IRQHandler(void) {
+  board_diag1_usb_irq(MUX_DIAG1_IRQ_OTGHS, true);
+}
+
+void OTGFS1_WKUP_IRQHandler(void) { tud_int_handler(0); }
+
+void OTGHS_WKUP_IRQHandler(void) {
+  board_diag1_usb_irq(MUX_DIAG1_IRQ_OTGHS_WKUP, false);
+}
+#else
 void OTGHS_IRQHandler(void) { tud_int_handler(1); }
 
 void OTGFS1_WKUP_IRQHandler(void) { tud_int_handler(0); }
 
 void OTGHS_WKUP_IRQHandler(void) { tud_int_handler(1); }
+#endif

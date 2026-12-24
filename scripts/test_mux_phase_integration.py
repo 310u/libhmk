@@ -24,12 +24,13 @@ import scan_rate_diag  # noqa: E402
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 
-def build_harness(tmp, profile=False):
+def build_harness(tmp, profile=False, diag=False):
     gcc = shutil.which("gcc") or shutil.which("cc")
     if gcc is None:
         raise unittest.SkipTest("no C compiler for the firmware harness")
     exe = os.path.join(
         tmp, "mux_phase_harness_profile" if profile
+        else "mux_phase_harness_diag" if diag
         else "mux_phase_harness")
     subprocess.run(
         [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror",
@@ -38,8 +39,10 @@ def build_harness(tmp, profile=False):
          "-DHMK_ADC_MUX_TIMER_DMA=1",
          "-DHMK_16K_EXPERIMENT_BOARD=1",
          *(["-DMUX_DMA_PHASE_PROFILE_ENABLED=1"] if profile else []),
+         *([ "-DHMK_MUX_DMA_USB_DIAG=1"] if diag else []),
          os.path.join(ROOT, "scripts", "mux_phase_harness.c"),
          os.path.join(ROOT, "src", "mux_dma.c"),
+         os.path.join(ROOT, "src", "mux_diag1.c"),
          "-o", exe],
         check=True, capture_output=True, text=True)
     return exe
@@ -98,7 +101,8 @@ class FaultyHarnessDevice(HarnessDevice):
         if op in (scan_rate_diag.MUX_OP_PHASE_PAGE,
                   scan_rate_diag.MUX_OP_PHASE_EXT_PAGE,
                   scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE,
-                  scan_rate_diag.MUX_OP_PHASE_B13_PAGE):
+                  scan_rate_diag.MUX_OP_PHASE_B13_PAGE,
+                  scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE):
             page = report[3] | (report[4] << 8)
         return (not self.failed and op == self.fail_op
                 and (self.fail_page is None or page == self.fail_page))
@@ -141,8 +145,8 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         finally:
             device.close()
 
-    def run_cli(self, scenario):
-        device = HarnessDevice(self.exe, scenario)
+    def run_cli(self, scenario, exe=None):
+        device = HarnessDevice(exe or self.exe, scenario)
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "phase.json")
@@ -160,9 +164,9 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         return device, exit_code, stdout.getvalue(), stderr.getvalue(), obj
 
     def run_cli_fault(self, scenario, fail_op, fail_page=None,
-                      kind="read", phase_json=True):
+                      kind="read", phase_json=True, exe=None):
         device = FaultyHarnessDevice(
-            self.exe, scenario, fail_op, fail_page, kind)
+            exe or self.exe, scenario, fail_op, fail_page, kind)
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "phase.json")
@@ -529,6 +533,113 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         # No further queries after the physical disconnect.
         self.assertEqual(
             device.ops.count(scan_rate_diag.MUX_OP_PHASE_B13_PAGE), 2)
+
+    def test_diag1_usb_correlation_record(self):
+        # D01 harness: one C1 ISR, USB [entry+100, entry+1798)
+        # inside T0 [entry, entry+2037): overlap 1698, host
+        # residual 339 (synthetic).  Same OP8 generation.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        diag1 = obj["diag1"]
+        self.assertEqual(diag1["status"], "ok")
+        self.assertEqual(diag1["info"]["snapshot_id"],
+                         obj["info"]["snapshot_id"])
+        self.assertEqual(diag1["info"]["reset_id"],
+                         obj["info"]["reset_id"])
+        r = diag1["record"]
+        self.assertEqual(r["diag_enabled"], 1)
+        self.assertEqual(r["allow_one_step"], 0)
+        self.assertEqual(r["allow_step0_complete"], 0)
+        self.assertEqual(r["profile_enabled"], 0)
+        self.assertEqual(r["adc_isr_count"],
+                         obj["record"]["total_comparisons"])
+        self.assertEqual(r["usb_total_count"], 1)
+        self.assertEqual(r["usb_c1_total_count"], 1)
+        self.assertEqual(r["usb_max_cycles"], 1698)
+        self.assertEqual(r["usb_c1_cause_rxflvl_count"], 1)
+        self.assertEqual(r["t0_usb_count"], 1)
+        self.assertEqual(r["t0_no_usb_count"], 0)
+        self.assertEqual(r["t0_unknown_count"], 0)
+        self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
+        self.assertEqual(r["nvic_unexpected_mask"], 0)
+        self.assertEqual(r["mount_count"], 1)
+        ev = r["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["t0_cycles"], 2037)
+        self.assertEqual(ev["usb_class"], "usb")
+        self.assertEqual(ev["usb_overlap_t0_cycles"], 1698)
+        self.assertEqual(ev["t0_residual_cycles"], 339)
+        self.assertEqual(ev["t0_residual_status"], "ok")
+        self.assertEqual(
+            device.ops.count(
+                scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE),
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
+        self.assertIn("phase_diag1", stdout)
+        self.assertIn("evidence max_t0", stdout)
+
+    def test_diag1_old_firmware_unsupported(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "old_fw", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["status"], "unsupported")
+        self.assertNotIn("record", obj["diag1"])
+        self.assertNotIn(
+            scan_rate_diag.MUX_OP_PHASE_DIAG1_SNAPSHOT, device.ops)
+
+    def test_diag1_normal_build_unsupported(self):
+        # Normal C1 harness: no Diag1 feature bit, op 16 never
+        # sent, diag1 reported unsupported (never zero).
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "step0_confirmed")
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["status"], "unsupported")
+        self.assertNotIn(
+            scan_rate_diag.MUX_OP_PHASE_DIAG1_SNAPSHOT, device.ops)
+
+    def test_reset_before_op16_keeps_b13_partial(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_before_op16", exe=exe)
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_diag1_snapshot_unavailable", stderr)
+        self.assertEqual(obj["b13"]["status"], "ok")
+        self.assertEqual(obj["diag1"]["reason"],
+                         "phase_diag1_snapshot_unavailable")
+        self.assertNotIn("record", obj["diag1"])
+        # No automatic OP8 refetch after the RESET.
+        self.assertEqual(
+            device.ops.count(scan_rate_diag.MUX_OP_PHASE_SNAPSHOT),
+            1)
+
+    def test_reset_mid_op17_partial_nonzero(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_mid_op17", exe=exe)
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_diag1_page_read_failed", stderr)
+        self.assertEqual(obj["b13"]["status"], "ok")
+        self.assertIn("info", obj["diag1"])
+        self.assertNotIn("record", obj["diag1"])
+
+    def test_hid_failure_op17_partial_json(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli_fault(
+            "diag1", scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE,
+            fail_page=10, kind="read", exe=exe)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(obj["b13"]["status"], "ok")
+        self.assertEqual(obj["diag1"]["status"], "error")
+        self.assertIn("info", obj["diag1"])
+        self.assertNotIn("record", obj["diag1"])
+        # Pages 0..10 attempted once; no resend / refetch.
+        self.assertEqual(
+            device.ops.count(
+                scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE), 11)
+        self.assertEqual(
+            device.ops.count(scan_rate_diag.MUX_OP_PHASE_SNAPSHOT),
+            1)
 
     def test_adc_sequence_regression_no_recovery(self):
         # Fix1 P0 case A generated through the common judgement

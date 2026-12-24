@@ -14,13 +14,16 @@
 // reset_before_op12, reset_mid_op13, retry_mixed,
 // adc_sequence_regression, adc_half_mismatch, retry_follow,
 // reset_before_op14, reset_mid_op15, unexpected_extra_follow,
-// profile_anomaly.
+// profile_anomaly.  Diag1 build (-DHMK_MUX_DMA_USB_DIAG=1,
+// linking src/mux_diag1.c) adds: diag1, reset_before_op16,
+// reset_mid_op17 (old_fw also clears the Diag1 feature bit).
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "mux_diag1.h"
 #include "mux_dma.h"
 
 static mux_dma_phase_config_t config;
@@ -745,6 +748,80 @@ static void scenario_profile_anomaly(void) {
 #endif
 }
 
+#if HMK_MUX_DMA_USB_DIAG
+// B1.3-Diag1 synthetic: one C1 ISR (matching the one phase
+// comparison of scenario_step0_confirmed) whose T0 window
+// [entry, entry+2037) contains one USB HS interval
+// [entry+100, entry+1798): T0 overlap 1698, host residual
+// 339 (synthetic, P01-based).  A mount transition and the
+// expected NVIC snapshot are recorded too.
+static void scenario_diag1(void) {
+  mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
+  mux_diag1_note_transition(MUX_DIAG1_TRANSITION_MOUNT, 5000u, 50u,
+                            true);
+  mux_diag1_note_c1_start(6000u, 60u, true, 2u);
+  const mux_diag1_nvic_snapshot_t snapshot = {
+      .prigroup = 3u,
+      .prio_otghs = 0u,
+      .prio_wkup = 0u,
+      .prio_dma1_ch1 = 1u,
+      .prio_dma2_ch1 = 1u,
+      .prio_systick = 15u,
+      .enable_otghs = true,
+      .enable_wkup = true,
+      .enable_dma1_ch1 = true,
+      .enable_dma2_ch1 = true,
+      .systick_tickint = true,
+      .systick_enable = true,
+      .crm_ahben1 = 0x20000000u,
+      .crm_apb2en = 0u,
+      .cycle = 6000u,
+      .ms = 60u,
+      .ms_valid = true,
+  };
+  mux_diag1_note_nvic_snapshot(&snapshot);
+  mux_diag1_usb_publish(MUX_DIAG1_IRQ_OTGHS, 100100u, 101798u,
+                        MUX_DIAG1_GINT_RXFLVL, 0xFFFFFFFFu, true,
+                        true, false, 100u, true);
+  mux_diag1_usb_note_log_cycles(42u);
+  mux_diag1_adc_input_t input;
+  memset(&input, 0, sizeof(input));
+  input.entry_cycle = 100000u;
+  input.first_t0_cycle = 102037u;
+  input.first_gpio_pre_cycle = 102057u;
+  input.exit_cycle = 106000u;
+  input.judgement_end_cycle = 102400u;
+  input.judgement_end_valid = true;
+  input.uptime_ms = 100u;
+  input.uptime_valid = true;
+  input.reset_id = 0u;
+  input.start_serial = 2u;
+  input.boundary = 56u;
+  input.half_flag = true;
+  input.legacy_count = 1u;
+  input.total_count = 1u;
+  input.attempts[0].t0_delta = 2037u;
+  input.attempts[0].t1_delta = 2183u;
+  input.attempts[0].adc_before = 49u;
+  input.attempts[0].adc_after = 49u;
+  input.attempts[0].gpio_before = 7u;
+  input.attempts[0].gpio_after = 7u;
+  input.attempts[0].odt = 1u;
+  input.attempts[0].cnt_before = 10u;
+  input.attempts[0].cnt_after = 69u;
+  input.attempts[0].valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_PUBLISHED;
+  input.early_action = MUX_DMA_EARLY_STOP_STABLE;
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_finalize(&input, &result);
+  if (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
+      result.t0_overlap_cycles != 1698u) {
+    exit(31);
+  }
+  mux_diag1_adc_note_finalize_cycles(123u);
+}
+#endif
+
 static const char *scenario_name;
 static bool reset_done;
 
@@ -772,6 +849,11 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
                       MUX_DMA_FEATURE_PHASE_RETRY |
                       MUX_DMA_FEATURE_PHASE_B13) &
                      0xFFu);
+#if HMK_MUX_DMA_USB_DIAG
+      // Diag1 feature bit 8 lives in the second byte.
+      payload[MUX_DMA_PAGE_HEADER_BYTES + 1u] &=
+          (uint8_t)~((MUX_DMA_FEATURE_PHASE_DIAG1 >> 8u) & 0xFFu);
+#endif
     }
     if (success && strcmp(scenario_name, "query_invalid") == 0 &&
         reset_done) {
@@ -879,8 +961,39 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
       mux_dma_reset_diagnostics();
       reset_done = true;
     }
+    if (success && page == MUX_DMA_PHASE_B13_AGG_PAGES - 1u &&
+        strcmp(scenario_name, "reset_before_op16") == 0) {
+      // Diagnostic RESET lands between OP15 and OP16; OP16
+      // answers 255 on the invalidated snapshot.
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
     break;
   }
+#if HMK_MUX_DMA_USB_DIAG
+  case MUX_DMA_OP_PHASE_DIAG1_SNAPSHOT:
+    if (strcmp(scenario_name, "old_fw") == 0) {
+      success = false;
+      break;
+    }
+    success = mux_diag1_command_snapshot(payload);
+    break;
+  case MUX_DMA_OP_PHASE_DIAG1_PAGE: {
+    const uint16_t page =
+        (uint16_t)(report[2] | ((uint16_t)report[3] << 8u));
+    const uint32_t id = (uint32_t)report[4] |
+                        ((uint32_t)report[5] << 8u) |
+                        ((uint32_t)report[6] << 16u) |
+                        ((uint32_t)report[7] << 24u);
+    success = mux_diag1_command_page(page, id, payload);
+    if (success && page == 0u &&
+        strcmp(scenario_name, "reset_mid_op17") == 0) {
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
+    break;
+  }
+#endif
   default:
     success = false;
     break;
@@ -929,6 +1042,13 @@ int main(int argc, char **argv) {
     scenario_unexpected_extra_follow();
   } else if (strcmp(scenario_name, "profile_anomaly") == 0) {
     scenario_profile_anomaly();
+#if HMK_MUX_DMA_USB_DIAG
+  } else if (strcmp(scenario_name, "diag1") == 0 ||
+             strcmp(scenario_name, "reset_before_op16") == 0 ||
+             strcmp(scenario_name, "reset_mid_op17") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1();
+#endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
     scenario_step0_confirmed();

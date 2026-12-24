@@ -47,7 +47,12 @@ extension (extension.status=corrupt) also exits nonzero after the v1
 record and JSON are saved; unsupported extension and EMPTY exit zero.
 
 --mux-phase reads the Phase 3-C1.2 unit B1 phase-judgement aggregate
-(command 172 ops 8/9) plus the B1.1 extension (ops 10/11): old/new
+(command 172 ops 8/9) plus the B1.1 extension (ops 10/11), the
+B1.2 retry record (ops 12/13), the B1.3 profile/retry-follow
+record (ops 14/15) and, on the D01 diagnostic build only, the
+B1.3-Diag1 USB-correlation record (ops 16/17, JSON keys
+diag1.info / diag1.record / diag1.status; unsupported firmware
+is reported as such and ops 16/17 are never sent to it): old/new
 cross counts, one-step candidates, continuity results (the normal
 record's continuity counters are ONE_STEP-only; STEP0_COMPLETE
 continuity is in the extension), adopted counts, ISR/entry timing
@@ -237,6 +242,9 @@ MUX_FEATURE_PHASE_RETRY = 1 << 6
 # B1.3 ops 14/15 (profile + retry-follow record) implemented;
 # same QUERY-gated fetch rules as the retry record.
 MUX_FEATURE_PHASE_B13 = 1 << 7
+# B1.3-Diag1 ops 16/17 (D01 USB correlation record); same
+# QUERY-gated fetch rules as the B1.3 record.
+MUX_FEATURE_PHASE_DIAG1 = 1 << 8
 
 MUX_STATE_SNAPSHOT_VALID = 1 << 0
 MUX_STATE_CLOCK_VALID = 1 << 1
@@ -1091,6 +1099,355 @@ MUX_PHASE_B13_FIELDS = (
 MUX_PHASE_B13_AGG_BYTES = len(MUX_PHASE_B13_FIELDS) * 4
 MUX_PHASE_B13_AGG_PAGE_COUNT = -(
     -MUX_PHASE_B13_AGG_BYTES // MUX_PAGE_DATA_SIZE)
+
+# Phase 3-C1.2 unit B1.3-Diag1 USB correlation record (ops
+# 16/17, D01 build only).  Fetched only when QUERY advertises
+# MUX_FEATURE_PHASE_DIAG1; old firmware without the bit is
+# unsupported, never zero counters, and op 16/17 are never
+# sent to it.  Unmeasured / not-occurred fields are null;
+# a measured zero stays 0.  Cumulative cycles are 64-bit
+# lo/hi pairs combined by the parser.  The host residual
+# (T0_raw - USB overlap in T0, same event only) is
+# analysis-only and is null -- never clamped -- when the
+# overlap exceeds T0, evidence is missing, or the
+# generation mismatched.
+MUX_OP_PHASE_DIAG1_SNAPSHOT = 16
+MUX_OP_PHASE_DIAG1_PAGE = 17
+MUX_PHASE_DIAG1_VERSION = 1
+MUX_DIAG1_USB_CLASS_NAMES = {0: "unknown", 1: "usb", 2: "no_usb"}
+MUX_DIAG1_OUTCOME_NAMES = {
+    0: "unknown", 1: "published", 2: "held", 3: "fault",
+    4: "guard_fault", 5: "commit_fail",
+}
+MUX_DIAG1_CAUSE_NAMES = (
+    "usbrst", "enumdne", "rxflvl", "oepint", "iepint", "sof",
+    "usbsusp", "wkuint", "other",
+)
+MUX_DIAG1_SEGMENT_NAMES = (
+    "t0", "first_obs", "retry_prep", "extra_obs", "tail",
+)
+MUX_DIAG1_EVIDENCE_KINDS = (
+    "first_t0_over", "max_t0", "max_t0_no_usb", "first_fault",
+    "first_retry_deadline_fail",
+)
+MUX_DIAG1_EVIDENCE_HEADER_FIELDS = (
+    "valid",
+    "adc_seq",
+    "reset_id",
+    "start_serial",
+    "entry_cycle",
+    "first_t0_cycle",
+    "first_gpio_pre_cycle",
+    "exit_cycle",
+    "t0_cycles",
+    "entry_to_gpio_cycles",
+    "isr_cycles",
+    "uptime_ms",
+    "prev_good_entry_cycle",
+    "prev_good_isr_cycles",
+    "prev_good_cnt",
+    "half_flag",
+    "boundary",
+    "legacy_count",
+    "total_count",
+    "old_fault_reason",
+    "old_detail_reason",
+    "old_fail_mask",
+    "phase_classification",
+    "phase_reject_reason",
+    "publish_outcome",
+    "first_fault_relation",
+    "usb_class",
+    "usb_overlap_t0_cycles",
+    "usb_overlap_total_cycles",
+    "unclassified_cycles",
+    "usb_event_count",
+    "usb_omitted_count",
+    "missing_count",
+    "early_action",
+    "early_cause_bits",
+    "decision_delta_cycles",
+    "extra_start_delta_cycles",
+    "valid_mask_0",
+    "valid_mask_1",
+)
+MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS = (
+    "t0_delta",
+    "t1_delta",
+    "adc_before",
+    "adc_after",
+    "gpio_before",
+    "gpio_after",
+    "odt",
+    "cnt_before",
+    "cnt_after",
+    "flags_before",
+    "flags_after",
+    "tail_valid",
+    "tail_cnt",
+    "tail_gpio",
+    "phase_classification",
+    "phase_reject_reason",
+    "valid_mask",
+)
+MUX_DIAG1_EVIDENCE_USB_FIELDS = (
+    "seq",
+    "irq_id",
+    "entry_cycle",
+    "exit_cycle",
+    "gintsts",
+    "gintmsk",
+    "pending",
+    "flags",
+    "overlap_t0_cycles",
+    "overlap_total_cycles",
+    "ms_at_exit",
+)
+# Diag1 field order (mirrors include/mux_diag1.h).
+MUX_PHASE_DIAG1_FIELDS = (
+    "version",
+    "byte_length",
+    "snapshot_id",
+    "valid_mask_0",
+    "valid_mask_1",
+    "valid_mask_2",
+    "valid_mask_3",
+    "valid_mask_4",
+    "valid_mask_5",
+    "valid_mask_6",
+    "valid_mask_7",
+    "valid_mask_8",
+    "valid_mask_9",
+    "valid_mask_10",
+    "valid_mask_11",
+    "valid_mask_12",
+    "valid_mask_13",
+    "valid_mask_14",
+    "valid_mask_15",
+    "valid_mask_16",
+    "valid_mask_17",
+    "valid_mask_18",
+    "valid_mask_19",
+    "valid_mask_20",
+    "valid_mask_21",
+    "valid_mask_22",
+    "valid_mask_23",
+    "valid_mask_24",
+    "valid_mask_25",
+    "valid_mask_26",
+    "valid_mask_27",
+    "diag_enabled",
+    "allow_one_step",
+    "allow_step0_complete",
+    "profile_enabled",
+    "reset_id",
+    "start_serial",
+    "hclk_hz",
+    "pclk1_hz",
+    "pclk2_hz",
+    "tmr2_hz",
+    "adc_hz",
+    "period_n",
+    "compare_k",
+    "requested_delay_us",
+    "c1_active",
+    "c1_start_count",
+    "c1_end_count",
+    "c1_start_cycle",
+    "c1_start_ms",
+    "c1_end_cycle",
+    "c1_end_ms",
+    "c1_end_reason",
+    "last_adc_exit_cycle",
+    "last_adc_uptime_ms",
+    "last_adc_seq",
+    "nvic_prigroup",
+    "nvic_prio_otghs",
+    "nvic_prio_wkup",
+    "nvic_prio_dma1_ch1",
+    "nvic_prio_dma2_ch1",
+    "nvic_prio_systick",
+    "nvic_enable_otghs",
+    "nvic_enable_wkup",
+    "nvic_enable_dma1_ch1",
+    "nvic_enable_dma2_ch1",
+    "nvic_systick_tickint",
+    "nvic_systick_enable",
+    "nvic_unexpected_mask",
+    "nvic_snapshot_cycle",
+    "nvic_snapshot_ms",
+    "otghs_clock_enabled",
+    "gint_read_enabled",
+    "crm_ahben1",
+    "crm_apb2en",
+    "first_mount_cycle",
+    "first_mount_ms",
+    "first_mount_before_diag_init",
+    "mount_count",
+    "suspend_count",
+    "resume_count",
+    "transition_total",
+    "transition_overwritten",
+    "transition0_type",
+    "transition0_cycle",
+    "transition0_ms",
+    "transition0_valid_flags",
+    "transition1_type",
+    "transition1_cycle",
+    "transition1_ms",
+    "transition1_valid_flags",
+    "transition2_type",
+    "transition2_cycle",
+    "transition2_ms",
+    "transition2_valid_flags",
+    "transition3_type",
+    "transition3_cycle",
+    "transition3_ms",
+    "transition3_valid_flags",
+    "transition4_type",
+    "transition4_cycle",
+    "transition4_ms",
+    "transition4_valid_flags",
+    "transition5_type",
+    "transition5_cycle",
+    "transition5_ms",
+    "transition5_valid_flags",
+    "transition6_type",
+    "transition6_cycle",
+    "transition6_ms",
+    "transition6_valid_flags",
+    "transition7_type",
+    "transition7_cycle",
+    "transition7_ms",
+    "transition7_valid_flags",
+    "usb_hs_count",
+    "usb_wkup_count",
+    "usb_total_count",
+    "usb_max_cycles",
+    "usb_max_irq_id",
+    "usb_max_pending",
+    "usb_max_gintsts",
+    "usb_cumulative_lo",
+    "usb_cumulative_hi",
+    "usb_band_1500_1900_count",
+    "usb_cause_usbrst_count",
+    "usb_cause_enumdne_count",
+    "usb_cause_rxflvl_count",
+    "usb_cause_oepint_count",
+    "usb_cause_iepint_count",
+    "usb_cause_sof_count",
+    "usb_cause_usbsusp_count",
+    "usb_cause_wkuint_count",
+    "usb_cause_other_count",
+    "usb_first_usbrst_seq",
+    "usb_first_usbrst_cycle",
+    "usb_first_usbrst_ms",
+    "usb_first_enumdne_seq",
+    "usb_first_enumdne_cycle",
+    "usb_first_enumdne_ms",
+    "usb_gint_not_acquired_count",
+    "usb_dma1_active_count",
+    "usb_retto_base_count",
+    "usb_c1_hs_count",
+    "usb_c1_wkup_count",
+    "usb_c1_total_count",
+    "usb_c1_max_cycles",
+    "usb_c1_max_irq_id",
+    "usb_c1_max_pending",
+    "usb_c1_max_gintsts",
+    "usb_c1_cumulative_lo",
+    "usb_c1_cumulative_hi",
+    "usb_c1_band_1500_1900_count",
+    "usb_c1_cause_usbrst_count",
+    "usb_c1_cause_enumdne_count",
+    "usb_c1_cause_rxflvl_count",
+    "usb_c1_cause_oepint_count",
+    "usb_c1_cause_iepint_count",
+    "usb_c1_cause_sof_count",
+    "usb_c1_cause_usbsusp_count",
+    "usb_c1_cause_wkuint_count",
+    "usb_c1_cause_other_count",
+    "usb_c1_first_usbrst_seq",
+    "usb_c1_first_usbrst_cycle",
+    "usb_c1_first_usbrst_ms",
+    "usb_c1_first_enumdne_seq",
+    "usb_c1_first_enumdne_cycle",
+    "usb_c1_first_enumdne_ms",
+    "usb_c1_gint_not_acquired_count",
+    "usb_c1_dma1_active_count",
+    "usb_c1_retto_base_count",
+    "adc_isr_count",
+    "usb_events_overlapping",
+    "adc_isr_with_usb",
+    "adc_isr_unknown",
+    "missing_event_count",
+    "incomplete_event_count",
+    "generation_mismatch_count",
+    "ring_overwrite_count",
+    "read_race_count",
+    "total_overlap_lo",
+    "total_overlap_hi",
+    "unclassified_lo",
+    "unclassified_hi",
+    "segment_t0_event_count",
+    "segment_t0_isr_count",
+    "segment_t0_overlap_lo",
+    "segment_t0_overlap_hi",
+    "segment_first_obs_event_count",
+    "segment_first_obs_isr_count",
+    "segment_first_obs_overlap_lo",
+    "segment_first_obs_overlap_hi",
+    "segment_retry_prep_event_count",
+    "segment_retry_prep_isr_count",
+    "segment_retry_prep_overlap_lo",
+    "segment_retry_prep_overlap_hi",
+    "segment_extra_obs_event_count",
+    "segment_extra_obs_isr_count",
+    "segment_extra_obs_overlap_lo",
+    "segment_extra_obs_overlap_hi",
+    "segment_tail_event_count",
+    "segment_tail_isr_count",
+    "segment_tail_overlap_lo",
+    "segment_tail_overlap_hi",
+    "t0_usb_count",
+    "t0_usb_total_lo",
+    "t0_usb_total_hi",
+    "t0_usb_max_cycles",
+    "t0_usb_over1200_count",
+    "t0_no_usb_count",
+    "t0_no_usb_total_lo",
+    "t0_no_usb_total_hi",
+    "t0_no_usb_max_cycles",
+    "t0_no_usb_over1200_count",
+    "t0_unknown_count",
+    "t0_unknown_total_lo",
+    "t0_unknown_total_hi",
+    "t0_unknown_max_cycles",
+    "t0_unknown_over1200_count",
+    "t0_over_count",
+    "usb_log_max_cycles",
+    "adc_finalize_max_cycles",
+    "adc_finalize_last_cycles",
+    "ring_latest_seq",
+    "ring_consumed_seq",
+) + tuple(
+    f"{kind}_{name}"
+    for kind in MUX_DIAG1_EVIDENCE_KINDS
+    for name in (
+        MUX_DIAG1_EVIDENCE_HEADER_FIELDS
+        + tuple(
+            f"attempt{a}_{name}" for a in range(3)
+            for name in MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS
+        )
+        + tuple(
+            f"usb{u}_{name}" for u in range(4)
+            for name in MUX_DIAG1_EVIDENCE_USB_FIELDS
+        )
+    )
+)
+MUX_PHASE_DIAG1_BYTES = len(MUX_PHASE_DIAG1_FIELDS) * 4
+MUX_PHASE_DIAG1_PAGE_COUNT = -(
+    -MUX_PHASE_DIAG1_BYTES // MUX_PAGE_DATA_SIZE)
 
 HISTOGRAM_NAMES = (
     "fast_duration",
@@ -2059,6 +2416,10 @@ def _mux_parse_response(data, op: int = MUX_OP_QUERY) -> bytes:
         if op == MUX_OP_PHASE_B13_SNAPSHOT:
             # Deferred likewise for op 14 (fetch_mux_phase_b13).
             return response
+        if op == MUX_OP_PHASE_DIAG1_SNAPSHOT:
+            # Deferred likewise for op 16 (fetch_mux_phase_diag1);
+            # op 16 is only sent after QUERY advertised Diag1.
+            return response
         if op == MUX_OP_PHASE_SNAPSHOT:
             raise ProfileError(
                 "mux_phase_unsupported",
@@ -2086,6 +2447,7 @@ def _mux_parse_response(data, op: int = MUX_OP_QUERY) -> bytes:
             MUX_OP_PHASE_EXT_PAGE: "phase_ext_page_read_failed",
             MUX_OP_PHASE_RETRY_PAGE: "phase_retry_page_read_failed",
             MUX_OP_PHASE_B13_PAGE: "phase_b13_page_read_failed",
+            MUX_OP_PHASE_DIAG1_PAGE: "phase_diag1_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -3584,6 +3946,41 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
                     b13["status"] = "error"
                 result["b13"] = b13
             errors.append(exc)
+    # B1.3-Diag1: same QUERY holder decides the D01 USB
+    # correlation record (ops 16/17).  A physical HID
+    # disconnect in any earlier fetch stops further queries.
+    if any(_is_hid_failure(exc) for exc in errors):
+        first_hid = next(exc for exc in errors
+                         if _is_hid_failure(exc))
+        result["diag1"] = {
+            "status": "error",
+            "reason": first_hid.reason,
+            "error": str(first_hid),
+            "failure": _attach_failure(first_hid),
+            "attempted": False,
+            "snapshot_id": info["snapshot_id"],
+            "snapshot_reset_id": info["reset_id"],
+        }
+    else:
+        try:
+            result["diag1"] = fetch_mux_phase_diag1(
+                device, info, timeout_ms, query_holder)
+            if result["diag1"].get("status") == "ok":
+                _mux_phase_diag1_cross_check(result)
+        except ProfileError as exc:
+            failure = _attach_failure(exc, "phase_diag1")
+            if result.get("diag1", {}).get("status") != "ok":
+                diag1 = getattr(exc, "diag1", None)
+                if not isinstance(diag1, dict):
+                    diag1 = {"status": "error"
+                             if _is_hid_failure(exc) else "corrupt",
+                             "reason": exc.reason,
+                             "error": str(exc)}
+                diag1.setdefault("failure", failure)
+                if _is_hid_failure(exc):
+                    diag1["status"] = "error"
+                result["diag1"] = diag1
+            errors.append(exc)
     if errors:
         partial = dict(result)
         partial.update(
@@ -4868,6 +5265,708 @@ def _mux_phase_b13_cross_check(result: dict):
                 )
 
 
+def parse_mux_phase_diag1_info(response: bytes, phase_info: dict) -> dict:
+    """Parse a PHASE_DIAG1_SNAPSHOT response (op 16, D01 only)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_PHASE_DIAG1_SNAPSHOT:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_PHASE_DIAG1_SNAPSHOT})",
+        )
+    if header["data_bytes"] != MUX_PHASE_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_phase_diag1_layout",
+            f"Mux DMA phase Diag1 info data is "
+            f"{header['data_bytes']} bytes "
+            f"(expected {MUX_PHASE_INFO_BYTES})",
+        )
+    version, byte_length, page_count, snapshot_id, enabled, mode = \
+        struct.unpack_from("<IIIIII", header["data"], 0)
+    if version != MUX_PHASE_DIAG1_VERSION:
+        raise ProfileError(
+            "unsupported_phase_diag1_version",
+            f"Unsupported mux DMA phase Diag1 version: {version} "
+            f"(expected {MUX_PHASE_DIAG1_VERSION})",
+        )
+    if byte_length != MUX_PHASE_DIAG1_BYTES or \
+            page_count != MUX_PHASE_DIAG1_PAGE_COUNT or \
+            header["page_count"] != MUX_PHASE_DIAG1_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_phase_diag1_layout",
+            f"Unsupported mux DMA phase Diag1 layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_PHASE_DIAG1_BYTES} bytes, "
+            f"{MUX_PHASE_DIAG1_PAGE_COUNT} pages)",
+        )
+    if snapshot_id != header["snapshot_id"] or snapshot_id == 0 or \
+            snapshot_id != phase_info["snapshot_id"]:
+        raise ProfileError(
+            "corrupt_phase_diag1_info",
+            "Mux DMA phase Diag1 snapshot_id disagrees with the "
+            f"phase snapshot ({snapshot_id} != "
+            f"{phase_info['snapshot_id']}); snapshots must not be "
+            "mixed",
+        )
+    if header["reset_id"] != phase_info["reset_id"]:
+        raise ProfileError(
+            "phase_diag1_inconsistent",
+            "Mux DMA phase Diag1 reset_id disagrees with the phase "
+            f"snapshot ({header['reset_id']} != "
+            f"{phase_info['reset_id']}); snapshots must not be "
+            "mixed",
+        )
+    if enabled != 1 or mode != phase_info["mode"]:
+        raise ProfileError(
+            "corrupt_phase_diag1_info",
+            f"Mux DMA phase Diag1 diag_enabled={enabled} "
+            f"mode={mode} is inconsistent",
+        )
+    return {
+        "version": version,
+        "byte_length": byte_length,
+        "page_count": page_count,
+        "snapshot_id": snapshot_id,
+        "diag_enabled": enabled,
+        "mode": mode,
+        "reset_id": header["reset_id"],
+    }
+
+
+def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
+    """Parse and consistency-check the reassembled Diag1 table.
+
+    Unmeasured / not-occurred fields stay None (valid masks);
+    a measured zero stays 0.  64-bit cumulative pairs are
+    combined into derived ``*_cycles`` values.  Per-evidence
+    host residuals are same-event only and are None -- never
+    clamped -- when the USB overlap exceeds T0, evidence is
+    missing, or the class is unknown.
+    """
+    if len(data) != MUX_PHASE_DIAG1_BYTES:
+        raise ProfileError(
+            "corrupt_phase_diag1_record",
+            f"Mux DMA phase Diag1 aggregate is {len(data)} bytes "
+            f"(expected {MUX_PHASE_DIAG1_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_PHASE_DIAG1_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_PHASE_DIAG1_FIELDS, values))
+    if raw["version"] != MUX_PHASE_DIAG1_VERSION:
+        raise ProfileError(
+            "unsupported_phase_diag1_version",
+            f"Unsupported mux DMA phase Diag1 version: "
+            f"{raw['version']} (expected "
+            f"{MUX_PHASE_DIAG1_VERSION})",
+        )
+    if raw["byte_length"] != MUX_PHASE_DIAG1_BYTES or \
+            raw["snapshot_id"] != info["snapshot_id"]:
+        raise ProfileError(
+            "corrupt_phase_diag1_record",
+            "Mux DMA phase Diag1 body disagrees with its info",
+        )
+    masks = [raw[f"valid_mask_{i}"] for i in range(28)]
+    fields = {}
+    for index, name in enumerate(MUX_PHASE_DIAG1_FIELDS):
+        observed = masks[index // 32] & (1 << (index % 32))
+        fields[name] = raw[name] if observed else None
+
+    def corrupt(message):
+        raise ProfileError("corrupt_phase_diag1_record", message)
+
+    required = (
+        "diag_enabled", "allow_one_step", "allow_step0_complete",
+        "profile_enabled", "reset_id", "start_serial", "c1_active",
+        "c1_start_count", "c1_end_count", "otghs_clock_enabled",
+        "gint_read_enabled", "mount_count", "suspend_count",
+        "resume_count", "transition_total", "transition_overwritten",
+        "adc_isr_count", "usb_events_overlapping",
+        "adc_isr_with_usb", "adc_isr_unknown", "missing_event_count",
+        "incomplete_event_count", "generation_mismatch_count",
+        "ring_overwrite_count", "read_race_count", "t0_over_count",
+        "usb_log_max_cycles", "ring_latest_seq", "ring_consumed_seq",
+    )
+    for name in required:
+        if fields[name] is None:
+            corrupt(f"Mux DMA phase Diag1 {name} is unmeasured")
+    if fields["diag_enabled"] != 1 or fields["allow_one_step"] != 0 \
+            or fields["allow_step0_complete"] != 0 \
+            or fields["profile_enabled"] != 0:
+        corrupt("Mux DMA phase Diag1 diag/allow/profile flags are "
+                "inconsistent (D01 is comparison-only, profile "
+                "OFF, both allow flags 0)")
+    if fields["reset_id"] != info["reset_id"]:
+        corrupt("Mux DMA phase Diag1 reset_id disagrees with info")
+    if fields["transition_overwritten"] != max(
+            0, fields["transition_total"] - 8):
+        corrupt("Mux DMA phase Diag1 transition overwrite count "
+                "is inconsistent")
+    for i in range(8):
+        kind = fields[f"transition{i}_type"]
+        if kind is not None and kind not in (0, 1, 2):
+            corrupt(f"Mux DMA phase Diag1 transition{i} type "
+                    f"{kind} is unknown")
+    if fields["c1_end_reason"] is not None and \
+            fields["c1_end_reason"] not in (1, 2, 3):
+        corrupt("Mux DMA phase Diag1 c1_end_reason is unknown")
+
+    def combine(lo_name, hi_name, out_name):
+        lo, hi = fields[lo_name], fields[hi_name]
+        if lo is None or hi is None:
+            corrupt(f"Mux DMA phase Diag1 {out_name} is "
+                    "unmeasured")
+        fields[out_name] = lo | (hi << 32)
+
+    for prefix in ("usb", "usb_c1"):
+        for suffix in ("hs_count", "wkup_count", "total_count",
+                       "band_1500_1900_count",
+                       "gint_not_acquired_count",
+                       "dma1_active_count", "retto_base_count"):
+            if fields[f"{prefix}_{suffix}"] is None:
+                corrupt(f"Mux DMA phase Diag1 {prefix}_{suffix} "
+                        "is unmeasured")
+        if fields[f"{prefix}_total_count"] != \
+                fields[f"{prefix}_hs_count"] + \
+                fields[f"{prefix}_wkup_count"]:
+            corrupt(f"Mux DMA phase Diag1 {prefix} total is not "
+                    "HS + WKUP")
+        if fields[f"{prefix}_band_1500_1900_count"] > \
+                fields[f"{prefix}_total_count"]:
+            corrupt(f"Mux DMA phase Diag1 {prefix} band count "
+                    "exceeds total")
+        for cause in MUX_DIAG1_CAUSE_NAMES:
+            count = fields[f"{prefix}_cause_{cause}_count"]
+            if count is None or count > fields[f"{prefix}_total_count"]:
+                corrupt(f"Mux DMA phase Diag1 {prefix} cause "
+                        f"{cause} count is inconsistent")
+        combine(f"{prefix}_cumulative_lo", f"{prefix}_cumulative_hi",
+                f"{prefix}_cumulative_cycles")
+        if fields[f"{prefix}_total_count"] == 0:
+            if fields[f"{prefix}_max_cycles"] is not None:
+                corrupt(f"Mux DMA phase Diag1 {prefix} maximum "
+                        "measured without any USB IRQ")
+            if fields[f"{prefix}_cumulative_cycles"] != 0:
+                corrupt(f"Mux DMA phase Diag1 {prefix} cumulative "
+                        "nonzero without any USB IRQ")
+        elif fields[f"{prefix}_max_cycles"] is None or \
+                fields[f"{prefix}_cumulative_cycles"] < \
+                fields[f"{prefix}_max_cycles"]:
+            corrupt(f"Mux DMA phase Diag1 {prefix} cumulative / "
+                    "maximum is inconsistent")
+    for suffix in ("hs_count", "wkup_count", "total_count",
+                   "band_1500_1900_count", "gint_not_acquired_count",
+                   "dma1_active_count", "retto_base_count",
+                   "cumulative_cycles"):
+        if fields[f"usb_c1_{suffix}"] > fields[f"usb_{suffix}"]:
+            corrupt(f"Mux DMA phase Diag1 during-C1 {suffix} "
+                    "exceeds the overall total")
+    for cause in MUX_DIAG1_CAUSE_NAMES:
+        if fields[f"usb_c1_cause_{cause}_count"] > \
+                fields[f"usb_cause_{cause}_count"]:
+            corrupt(f"Mux DMA phase Diag1 during-C1 cause {cause} "
+                    "exceeds the overall total")
+
+    combine("total_overlap_lo", "total_overlap_hi",
+            "total_overlap_cycles")
+    combine("unclassified_lo", "unclassified_hi",
+            "unclassified_cycles")
+    complete = fields["adc_isr_count"] - fields["adc_isr_unknown"]
+    if complete < 0:
+        corrupt("Mux DMA phase Diag1 unknown ISRs exceed ADC ISRs")
+    if fields["adc_isr_with_usb"] > complete or \
+            fields["usb_events_overlapping"] < \
+            fields["adc_isr_with_usb"]:
+        corrupt("Mux DMA phase Diag1 overlapping USB / ADC ISR "
+                "counts are inconsistent")
+    for segment in MUX_DIAG1_SEGMENT_NAMES:
+        events = fields[f"segment_{segment}_event_count"]
+        isrs = fields[f"segment_{segment}_isr_count"]
+        if events is None or isrs is None or isrs > complete \
+                or events < isrs:
+            corrupt(f"Mux DMA phase Diag1 segment {segment} "
+                    "counts are inconsistent")
+        combine(f"segment_{segment}_overlap_lo",
+                f"segment_{segment}_overlap_hi",
+                f"segment_{segment}_overlap_cycles")
+    groups = ("usb", "no_usb", "unknown")
+    group_counts = []
+    group_overs = []
+    for group in groups:
+        count = fields[f"t0_{group}_count"]
+        over = fields[f"t0_{group}_over1200_count"]
+        if count is None or over is None or over > count:
+            corrupt(f"Mux DMA phase Diag1 T0 group {group} is "
+                    "inconsistent")
+        combine(f"t0_{group}_total_lo", f"t0_{group}_total_hi",
+                f"t0_{group}_total_cycles")
+        maximum = fields[f"t0_{group}_max_cycles"]
+        if count == 0:
+            if maximum is not None or \
+                    fields[f"t0_{group}_total_cycles"] != 0:
+                corrupt(f"Mux DMA phase Diag1 T0 group {group} "
+                        "measured without any ISR")
+        elif maximum is None or \
+                fields[f"t0_{group}_total_cycles"] < maximum:
+            corrupt(f"Mux DMA phase Diag1 T0 group {group} "
+                    "total / maximum is inconsistent")
+        group_counts.append(count)
+        group_overs.append(over)
+    if sum(group_counts) != fields["adc_isr_count"]:
+        corrupt("Mux DMA phase Diag1 T0 yes+no+unknown does not "
+                "equal the ADC ISR count")
+    if sum(group_overs) != fields["t0_over_count"]:
+        corrupt("Mux DMA phase Diag1 T0 over-threshold groups "
+                "do not sum to t0_over_count")
+    if fields["adc_isr_unknown"] != fields["t0_unknown_count"]:
+        corrupt("Mux DMA phase Diag1 unknown ISR count disagrees "
+                "with the T0 unknown group")
+    if fields["segment_t0_isr_count"] != fields["t0_usb_count"]:
+        corrupt("Mux DMA phase Diag1 T0-segment ISR count "
+                "disagrees with the T0 USB group")
+
+    # Evidence blocks: absent stays None; present blocks apply
+    # their internal header/attempt valid masks so unobtained
+    # subfields read as null, never zero.
+    attempt_valid_bits = (
+        ("t0_delta", 0), ("t1_delta", 1), ("adc_before", 2),
+        ("adc_after", 2), ("gpio_before", 3), ("gpio_after", 3),
+        ("odt", 4), ("cnt_before", 5), ("cnt_after", 5),
+        ("flags_before", 6), ("flags_after", 6),
+        ("tail_cnt", 7), ("tail_gpio", 7),
+        ("phase_classification", 8), ("phase_reject_reason", 8),
+    )
+    evidence = {}
+    for kind in MUX_DIAG1_EVIDENCE_KINDS:
+        if fields[f"{kind}_valid"] is None:
+            evidence[kind] = None
+            continue
+        if fields[f"{kind}_valid"] != 1:
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} valid "
+                    "flag is not 1")
+        mask0 = fields[f"{kind}_valid_mask_0"] or 0
+        mask1 = fields[f"{kind}_valid_mask_1"] or 0
+        for index, name in enumerate(
+                MUX_DIAG1_EVIDENCE_HEADER_FIELDS):
+            if name in ("valid_mask_0", "valid_mask_1"):
+                continue
+            present = (mask0 >> index) & 1 if index < 32 else \
+                (mask1 >> (index - 32)) & 1
+            if not present:
+                fields[f"{kind}_{name}"] = None
+        for a in range(3):
+            mask = fields[f"{kind}_attempt{a}_valid_mask"]
+            if mask is None:
+                continue
+            for name, bit in attempt_valid_bits:
+                if not mask & (1 << bit):
+                    fields[f"{kind}_attempt{a}_{name}"] = None
+            if not mask & (1 << 7):
+                fields[f"{kind}_attempt{a}_tail_valid"] = None
+        get = lambda name, k=kind: fields[f"{k}_{name}"]
+        if get("usb_class") not in (0, 1, 2) or \
+                get("boundary") not in (56, 112) or \
+                get("publish_outcome") not in (1, 2, 3, 4, 5) or \
+                get("legacy_count") is None or \
+                get("total_count") is None or \
+                not 0 <= get("legacy_count") <= get("total_count") \
+                or get("total_count") > 3 or \
+                get("t0_cycles") is None or \
+                get("usb_overlap_t0_cycles") is None or \
+                get("missing_count") is None:
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
+                    "inconsistent")
+        if get("missing_count") > 0 and get("usb_class") != 0:
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} has "
+                    "missing events but a definite USB class")
+        if get("usb_class") == 2 and \
+                get("usb_overlap_t0_cycles") != 0:
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
+                    "no-USB but has T0 overlap")
+        if get("usb_class") == 1 and \
+                get("usb_overlap_t0_cycles") == 0:
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} is "
+                    "USB but has zero T0 overlap")
+        if get("usb_event_count") is None or \
+                get("usb_omitted_count") is None or \
+                get("usb_omitted_count") > get("usb_event_count"):
+            corrupt(f"Mux DMA phase Diag1 evidence {kind} USB "
+                    "event counts are inconsistent")
+        t0_raw = get("t0_cycles")
+        overlap = get("usb_overlap_t0_cycles")
+        if get("usb_class") == 0 or get("missing_count") > 0:
+            residual, residual_status = None, "unknown"
+        elif overlap > t0_raw:
+            # Invalid, never clamped to zero.
+            residual, residual_status = None, "overlap_exceeds_t0"
+        else:
+            residual, residual_status = t0_raw - overlap, "ok"
+        evidence[kind] = {
+            "adc_seq": get("adc_seq"),
+            "t0_cycles": t0_raw,
+            "usb_class": MUX_DIAG1_USB_CLASS_NAMES[get("usb_class")],
+            "usb_overlap_t0_cycles": overlap,
+            "t0_residual_cycles": residual,
+            "t0_residual_status": residual_status,
+            "usb_event_count": get("usb_event_count"),
+            "usb_omitted_count": get("usb_omitted_count"),
+            "missing_count": get("missing_count"),
+            "publish_outcome": MUX_DIAG1_OUTCOME_NAMES.get(
+                get("publish_outcome"), get("publish_outcome")),
+            "legacy_count": get("legacy_count"),
+            "total_count": get("total_count"),
+        }
+    if evidence["first_t0_over"] is not None and \
+            evidence["first_t0_over"]["t0_cycles"] <= 1200:
+        corrupt("Mux DMA phase Diag1 first T0-over evidence is "
+                "not over the 1200-cycle threshold")
+    group_maxima = [fields[f"t0_{g}_max_cycles"] for g in groups
+                    if fields[f"t0_{g}_max_cycles"] is not None]
+    if evidence["max_t0"] is not None and group_maxima and \
+            evidence["max_t0"]["t0_cycles"] != max(group_maxima):
+        corrupt("Mux DMA phase Diag1 max T0 evidence disagrees "
+                "with the T0 group maxima")
+    if evidence["max_t0_no_usb"] is not None and \
+            evidence["max_t0_no_usb"]["t0_cycles"] != \
+            fields["t0_no_usb_max_cycles"]:
+        corrupt("Mux DMA phase Diag1 max T0 no-USB evidence "
+                "disagrees with the no-USB group maximum")
+    fields["diag1_evidence"] = evidence
+    return fields
+
+
+def fetch_mux_phase_diag1(device, phase_info: dict,
+                          timeout_ms: int = 1000,
+                          query_holder: dict | None = None) -> dict:
+    """Fetch the Diag1 USB correlation record (ops 16/17, D01).
+
+    Same support/generation rules as the B1.3 record: one
+    read-only QUERY (reused via ``query_holder``) decides
+    support; no Diag1 feature bit means old firmware ->
+    unsupported, never zero counters, and ops 16/17 are never
+    sent to it.  Op 16 serves only the record committed by
+    the op-8 freeze; it creates no new generation.  Failures
+    raise ProfileError with a ``diag1`` dict attached so the
+    caller keeps the partial JSON and exits nonzero; no
+    automatic RESET or op-8 refetch is attempted.
+    """
+    base = {
+        "snapshot_id": phase_info["snapshot_id"],
+        "snapshot_reset_id": phase_info["reset_id"],
+    }
+    holder = query_holder if query_holder is not None else {}
+    control = holder.get("control")
+    if control is None and "error" in holder:
+        error = _wrap_query_failure(
+            "phase_diag1_query_failed",
+            "Mux DMA phase Diag1 support QUERY already failed "
+            f"({holder['error'].reason}): {holder['error']}; "
+            "cannot tell old firmware from a reset-invalidated "
+            "snapshot, so the Diag1 record is reported "
+            "unmeasured",
+            holder["error"], phase_info)
+        error.diag1 = {"status": "error", "reason": error.reason,
+                       "error": str(error),
+                       "failure": error.failure, **base}
+        raise error
+    if control is None:
+        try:
+            control = _phase_control(
+                device, MUX_OP_QUERY, timeout_ms,
+                snapshot_id=phase_info["snapshot_id"],
+                reset_id=phase_info["reset_id"])
+        except ProfileError as exc:
+            error = _wrap_query_failure(
+                "phase_diag1_query_failed",
+                "Mux DMA phase Diag1 support QUERY failed "
+                f"({exc.reason}): {exc}; cannot tell old "
+                "firmware from a reset-invalidated snapshot, so "
+                "the Diag1 record is reported unmeasured",
+                exc, phase_info)
+            error.diag1 = {"status": "error",
+                           "reason": error.reason,
+                           "error": str(error),
+                           "failure": error.failure, **base}
+            raise error from exc
+        holder["control"] = control
+    if control["reset_id"] != phase_info["reset_id"]:
+        error = ProfileError(
+            "phase_snapshot_invalidated_by_reset",
+            "Mux DMA phase snapshot was invalidated by a "
+            "diagnostic RESET before the Diag1 readout "
+            f"(snapshot reset_id {phase_info['reset_id']}, "
+            f"current reset_id {control['reset_id']}); the "
+            "obtained records are kept and no Diag1 counters "
+            "were treated as zero",
+        )
+        error.diag1 = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    if not control["features"] & MUX_FEATURE_PHASE_DIAG1:
+        return {
+            "status": "unsupported",
+            "reason": "mux_phase_diag1_unsupported",
+            "error": "firmware does not support the Diag1 USB "
+                     "correlation aggregate (QUERY shows no "
+                     "phase-Diag1 feature and an unchanged "
+                     "reset_id); no Diag1 counters were treated "
+                     "as zero",
+            **base,
+            "current_reset_id": control["reset_id"],
+        }
+    try:
+        _phase_send(device, MUX_OP_PHASE_DIAG1_SNAPSHOT,
+                    bytes([MUX_OP_PHASE_DIAG1_SNAPSHOT]),
+                    snapshot_id=phase_info["snapshot_id"],
+                    reset_id=phase_info["reset_id"])
+        response = _phase_read(
+            device, MUX_OP_PHASE_DIAG1_SNAPSHOT, timeout_ms,
+            snapshot_id=phase_info["snapshot_id"],
+            reset_id=phase_info["reset_id"])
+    except ProfileError as exc:
+        if not hasattr(exc, "diag1"):
+            exc.diag1 = {"status": "error"
+                         if _is_hid_failure(exc) else "corrupt",
+                         "reason": exc.reason, "error": str(exc),
+                         "failure": _attach_failure(exc, "op16"),
+                         **base}
+        raise
+    if response[0] == COMMAND_UNKNOWN:
+        error = ProfileError(
+            "phase_diag1_snapshot_unavailable",
+            "Mux DMA phase Diag1 op "
+            f"{MUX_OP_PHASE_DIAG1_SNAPSHOT} answered "
+            f"{COMMAND_UNKNOWN} although the firmware "
+            "advertises the Diag1 record and reset_id "
+            f"{phase_info['reset_id']} is unchanged; the "
+            "committed Diag1 snapshot is unavailable (not "
+            "attributed to old firmware)",
+        )
+        error.diag1 = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    try:
+        info = parse_mux_phase_diag1_info(response, phase_info)
+        pages = []
+        for page_index in range(MUX_PHASE_DIAG1_PAGE_COUNT):
+            payload = struct.pack(
+                "<BHI", MUX_OP_PHASE_DIAG1_PAGE, page_index,
+                info["snapshot_id"],
+            )
+            _phase_send(device, MUX_OP_PHASE_DIAG1_PAGE, payload,
+                        page=page_index,
+                        snapshot_id=info["snapshot_id"],
+                        reset_id=info["reset_id"])
+            header = parse_mux_header(
+                _phase_read(device, MUX_OP_PHASE_DIAG1_PAGE,
+                            timeout_ms, page=page_index,
+                            snapshot_id=info["snapshot_id"],
+                            reset_id=info["reset_id"])
+            )
+            if header["op"] != MUX_OP_PHASE_DIAG1_PAGE:
+                raise ProfileError(
+                    "op_mismatch",
+                    f"Mux DMA op mismatch: got {header['op']} "
+                    f"(expected {MUX_OP_PHASE_DIAG1_PAGE})",
+                )
+            if header["reset_id"] != info["reset_id"]:
+                raise ProfileError(
+                    "phase_diag1_reset_id_mismatch",
+                    f"Mux DMA phase Diag1 page {page_index} "
+                    f"belongs to reset_id {header['reset_id']} "
+                    f"(expected {info['reset_id']}); pages from "
+                    "different snapshots must not be mixed",
+                )
+            if header["snapshot_id"] != info["snapshot_id"]:
+                raise ProfileError(
+                    "phase_diag1_snapshot_id_mismatch",
+                    f"Mux DMA phase Diag1 page {page_index} "
+                    f"belongs to snapshot "
+                    f"{header['snapshot_id']} (expected "
+                    f"{info['snapshot_id']}); pages from "
+                    "different snapshots must not be mixed",
+                )
+            if header["page_count"] != MUX_PHASE_DIAG1_PAGE_COUNT \
+                    or header["page_index"] != page_index:
+                raise ProfileError(
+                    "page_missing",
+                    f"Mux DMA phase Diag1 page missing/out of "
+                    f"order: requested {page_index}, got "
+                    f"{header['page_index']} of "
+                    f"{header['page_count']}",
+                )
+            expected_bytes = min(
+                MUX_PAGE_DATA_SIZE,
+                MUX_PHASE_DIAG1_BYTES
+                - page_index * MUX_PAGE_DATA_SIZE,
+            )
+            if header["data_bytes"] != expected_bytes:
+                raise ProfileError(
+                    "page_short",
+                    f"Mux DMA phase Diag1 page {page_index} has "
+                    f"{header['data_bytes']} data bytes "
+                    f"(expected {expected_bytes})",
+                )
+            pages.append(header["data"])
+        record = parse_mux_phase_diag1_record(
+            b"".join(pages), info)
+    except ProfileError as exc:
+        if not hasattr(exc, "diag1"):
+            exc.diag1 = {"status": "error"
+                         if _is_hid_failure(exc) else "corrupt",
+                         "reason": exc.reason, "error": str(exc),
+                         "failure": _attach_failure(exc, "op17"),
+                         **base}
+            if "info" in locals():
+                exc.diag1["info"] = info
+        raise
+    return {"status": "ok", "info": info, "record": record}
+
+
+def _mux_phase_diag1_cross_check(result: dict):
+    """Diag1 record must be the same generation as the rest."""
+    info = result["info"]
+    record = result["record"]
+    diag1_info = result["diag1"]["info"]
+    diag1 = result["diag1"]["record"]
+    if diag1_info["snapshot_id"] != info["snapshot_id"] or \
+            diag1_info["reset_id"] != info["reset_id"] or \
+            diag1["allow_one_step"] != info["allow_one_step"]:
+        raise ProfileError(
+            "phase_diag1_inconsistent",
+            "Mux DMA phase Diag1 snapshot/reset/allow disagrees "
+            "with the normal record; records from different "
+            "generations must not be mixed",
+        )
+    total = record.get("total_comparisons")
+    if total is not None and diag1["adc_isr_count"] != total:
+        raise ProfileError(
+            "phase_diag1_inconsistent",
+            "Mux DMA phase Diag1 adc_isr_count="
+            f"{diag1['adc_isr_count']} but normal "
+            f"total_comparisons={total} under snapshot_id "
+            f"{info['snapshot_id']}; records from different "
+            "generations must not be mixed",
+        )
+    current_serial = record.get("current_start_serial")
+    if current_serial is not None and \
+            diag1["start_serial"] != current_serial:
+        raise ProfileError(
+            "phase_diag1_inconsistent",
+            "Mux DMA phase Diag1 start_serial="
+            f"{diag1['start_serial']} but normal "
+            f"current_start_serial={current_serial} under "
+            f"snapshot_id {info['snapshot_id']}",
+        )
+    b13 = result.get("b13") or {}
+    if b13.get("status") == "ok" and \
+            b13["record"].get("profile_enabled") != 0:
+        raise ProfileError(
+            "phase_diag1_inconsistent",
+            "Mux DMA phase Diag1 (profile OFF) disagrees with "
+            "the B1.3 profile_enabled flag under snapshot_id "
+            f"{info['snapshot_id']}",
+        )
+
+
+def _print_mux_phase_diag1(result: dict):
+    diag1 = result.get("diag1") or {"status": "unsupported"}
+    if diag1["status"] != "ok":
+        reason = diag1.get("reason")
+        print(f"  phase_diag1: {diag1['status']}"
+              + (f" ({reason})" if reason else "")
+              + " (Diag1 USB correlation not measured)")
+        if diag1.get("error"):
+            print(f"  phase_diag1 error: {diag1['error']}")
+        return
+    r = diag1["record"]
+    print(
+        f"  phase_diag1 c1_active={r['c1_active']} "
+        f"c1_start={r['c1_start_count']} c1_end={r['c1_end_count']} "
+        f"end_reason={r['c1_end_reason']} "
+        f"nvic_prigroup={r['nvic_prigroup']} "
+        f"prio otghs/wkup/dma1/dma2/systick="
+        f"{r['nvic_prio_otghs']}/{r['nvic_prio_wkup']}/"
+        f"{r['nvic_prio_dma1_ch1']}/{r['nvic_prio_dma2_ch1']}/"
+        f"{r['nvic_prio_systick']} "
+        f"unexpected_mask={r['nvic_unexpected_mask']} "
+        f"gint_read_enabled={r['gint_read_enabled']}"
+    )
+    print(
+        f"  usb overall hs={r['usb_hs_count']} "
+        f"wkup={r['usb_wkup_count']} total={r['usb_total_count']} "
+        f"max={r['usb_max_cycles']} "
+        f"cumulative={r['usb_cumulative_cycles']} "
+        f"band1500_1900={r['usb_band_1500_1900_count']} "
+        f"gint_not_acquired={r['usb_gint_not_acquired_count']} "
+        f"dma1_active={r['usb_dma1_active_count']}"
+    )
+    print(
+        f"  usb during_c1 hs={r['usb_c1_hs_count']} "
+        f"wkup={r['usb_c1_wkup_count']} "
+        f"total={r['usb_c1_total_count']} "
+        f"max={r['usb_c1_max_cycles']} "
+        f"cumulative={r['usb_c1_cumulative_cycles']} "
+        f"band1500_1900={r['usb_c1_band_1500_1900_count']}"
+    )
+    causes = " ".join(
+        f"{cause}={r[f'usb_c1_cause_{cause}_count']}"
+        for cause in MUX_DIAG1_CAUSE_NAMES)
+    print(f"  usb during_c1 causes: {causes}")
+    print(
+        f"  adc_isr={r['adc_isr_count']} "
+        f"with_usb={r['adc_isr_with_usb']} "
+        f"unknown={r['adc_isr_unknown']} "
+        f"missing={r['missing_event_count']} "
+        f"generation_mismatch={r['generation_mismatch_count']} "
+        f"total_overlap={r['total_overlap_cycles']} "
+        f"unclassified={r['unclassified_cycles']}"
+    )
+    for segment in MUX_DIAG1_SEGMENT_NAMES:
+        print(
+            f"  segment {segment}: "
+            f"events={r[f'segment_{segment}_event_count']} "
+            f"isrs={r[f'segment_{segment}_isr_count']} "
+            f"overlap={r[f'segment_{segment}_overlap_cycles']}"
+        )
+    for group in ("usb", "no_usb", "unknown"):
+        print(
+            f"  t0 {group}: count={r[f't0_{group}_count']} "
+            f"total={r[f't0_{group}_total_cycles']} "
+            f"max={r[f't0_{group}_max_cycles']} "
+            f"over1200={r[f't0_{group}_over1200_count']}"
+        )
+    print(
+        f"  diag overhead usb_log_max={r['usb_log_max_cycles']} "
+        f"adc_finalize_max={r['adc_finalize_max_cycles']} "
+        f"adc_finalize_last={r['adc_finalize_last_cycles']}"
+    )
+    for kind in MUX_DIAG1_EVIDENCE_KINDS:
+        ev = r["diag1_evidence"][kind]
+        if ev is None:
+            print(f"  evidence {kind}: none")
+        else:
+            print(
+                f"  evidence {kind}: adc_seq={ev['adc_seq']} "
+                f"t0={ev['t0_cycles']} class={ev['usb_class']} "
+                f"overlap_t0={ev['usb_overlap_t0_cycles']} "
+                f"residual={ev['t0_residual_cycles']} "
+                f"({ev['t0_residual_status']}) "
+                f"usb_events={ev['usb_event_count']} "
+                f"omitted={ev['usb_omitted_count']} "
+                f"missing={ev['missing_count']} "
+                f"outcome={ev['publish_outcome']} "
+                f"attempts={ev['legacy_count']}/"
+                f"{ev['total_count']}"
+            )
+
+
 def _mux_phase_block_text(fields: dict, prefix: str) -> str:
     if not fields[f"{prefix}_valid"]:
         return "none"
@@ -4993,6 +6092,7 @@ def print_mux_phase(result: dict):
             print(f"  phase_ext error: {ext['error']}")
         _print_mux_phase_retry(result)
         _print_mux_phase_b13(result)
+        _print_mux_phase_diag1(result)
         return
     e = ext["record"]
     print(
@@ -5033,6 +6133,7 @@ def print_mux_phase(result: dict):
     print(f"  first_step0: {_mux_phase_block_text(e, 'first_step0')}")
     _print_mux_phase_retry(result)
     _print_mux_phase_b13(result)
+    _print_mux_phase_diag1(result)
 
 
 def _mux_phase_retry_evidence_text(fields: dict, prefix: str) -> str:

@@ -51,6 +51,25 @@
 #error "MUX_DMA_PHASE_PROFILE_ENABLED requires the C1 mux timer DMA build"
 #endif
 
+// Phase 3-C1.2 unit B1.3-Diag1 (D01): USB-interrupt correlation
+// diagnostic.  Default OFF; only the dedicated
+// _hw_dma_mux_diag1 env sets it to 1, inheriting the normal C1
+// comparison build with the T0-T11 profile OFF.  Normal C1, C0,
+// C1-P, onestep and other boards carry no USB sampling, no
+// aggregation and no diagnostic buffers from this unit.
+#ifndef HMK_MUX_DMA_USB_DIAG
+#define HMK_MUX_DMA_USB_DIAG 0
+#endif
+#if HMK_MUX_DMA_USB_DIAG && !HMK_ADC_MUX_TIMER_DMA
+#error "HMK_MUX_DMA_USB_DIAG requires the C1 mux timer DMA build"
+#endif
+#if HMK_MUX_DMA_USB_DIAG && MUX_DMA_PHASE_PROFILE_ENABLED
+#error "Diag1 D01 keeps the T0-T11 profile OFF"
+#endif
+#if HMK_MUX_DMA_USB_DIAG && HMK_MUX_DMA_ALLOW_ONE_STEP
+#error "Diag1 D01 is a comparison build (allow flags stay 0)"
+#endif
+
 #define HMK_MUX_DMA_ENABLED (HMK_ADC_CLOCK_AUDIT || HMK_ADC_MUX_TIMER_DMA)
 
 #if HMK_ADC_MUX_TIMER_DMA && HMK_ADC_CLOCK_AUDIT
@@ -146,6 +165,16 @@
 // unsupported (never as zero counters).
 #define MUX_DMA_OP_PHASE_B13_SNAPSHOT 14u
 #define MUX_DMA_OP_PHASE_B13_PAGE 15u
+// Phase 3-C1.2 unit B1.3-Diag1: USB correlation record.  Ops
+// 16/17 were unused (verified against the op table above: 0-15
+// assigned, feature bits 0-7 assigned); ops 0-15 and every
+// earlier record layout are unchanged.  Only the D01 build
+// implements them; other firmware answers COMMAND_UNKNOWN
+// (255) to op 16, which the CLI reports as unsupported.  The
+// CLI must not send op 16/17 unless QUERY advertises
+// MUX_DMA_FEATURE_PHASE_DIAG1.
+#define MUX_DMA_OP_PHASE_DIAG1_SNAPSHOT 16u
+#define MUX_DMA_OP_PHASE_DIAG1_PAGE 17u
 #define MUX_DMA_FEATURE_SUPPORTED (1u << 0)
 #define MUX_DMA_FEATURE_SNAPSHOT (1u << 1)
 #define MUX_DMA_FEATURE_RESET (1u << 2)
@@ -167,6 +196,10 @@
 // segment profile itself was compiled in is a record field
 // (profile_enabled), not a feature bit.
 #define MUX_DMA_FEATURE_PHASE_B13 (1u << 7)
+// Ops 16/17 (Diag1 USB correlation record) are implemented.
+// Advertised only by the D01 build (HMK_MUX_DMA_USB_DIAG=1);
+// the feature word is u32 so bit 8 fits without a layout change.
+#define MUX_DMA_FEATURE_PHASE_DIAG1 (1u << 8)
 
 // Snapshot field indices (u32 LE each).  Frozen with the CLI.
 enum {

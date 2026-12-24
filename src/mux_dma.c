@@ -14,6 +14,7 @@
  */
 
 #include "mux_dma.h"
+#include "mux_diag1.h"
 
 #include <string.h>
 
@@ -1329,6 +1330,12 @@ void mux_dma_reset_diagnostics(void) {
   state->phase_follow_classified = false;
   state->phase_follow_first_pair_open = false;
   mux_dma_phase_agg_end();
+#if HMK_MUX_DMA_USB_DIAG
+  // Diag1: the committed OP16/17 record does not survive
+  // RESET either, and the next ADC ISR is a generation break
+  // (unknown, never no-USB).  Counters/evidence survive.
+  mux_diag1_note_reset();
+#endif
   // error/fallback/recovery counts, the latched fault reason and the
   // C1.1 first-fault record (plus its secondary counter) are the
   // since-boot history and deliberately survive.  The unit B phase
@@ -3104,6 +3111,9 @@ static uint32_t mux_dma_features(void) {
 #if HMK_ADC_MUX_TIMER_DMA
   features |= MUX_DMA_FEATURE_MUX_DMA;
 #endif
+#if HMK_MUX_DMA_USB_DIAG
+  features |= MUX_DMA_FEATURE_PHASE_DIAG1;
+#endif
   return features;
 }
 
@@ -3919,6 +3929,9 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
   state->phase_ext_snapshot_id = 0u;
   state->phase_retry_snapshot_id = 0u;
   state->phase_b13_snapshot_id = 0u;
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_invalidate_snapshot();
+#endif
   uint32_t snapshot_id = ++state->phase_snapshot_counter;
   if (snapshot_id == 0u) {
     snapshot_id = ++state->phase_snapshot_counter;
@@ -3935,6 +3948,19 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
     if ((seq_before & 1u) != 0u) {
       continue;
     }
+#if HMK_MUX_DMA_USB_DIAG
+    // Diag1 has two more writers (USB handlers, ADC finalize)
+    // with their own sequence counters; the same generation
+    // freeze requires all three sequences even and unchanged.
+    // No writer ever touches another writer's counter, and
+    // USB never waits for this reader.
+    uint32_t diag_adc_seq_before = 0u;
+    uint32_t diag_usb_seq_before = 0u;
+    if (!mux_diag1_snapshot_seqs(&diag_adc_seq_before,
+                                 &diag_usb_seq_before)) {
+      continue;
+    }
+#endif
     reset_id = state->reset_id;
     mux_dma_phase_assemble_normal(state, snapshot_id,
                                   current_start_serial,
@@ -3945,9 +3971,36 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
     mux_dma_phase_assemble_ext(state, snapshot_id);
     mux_dma_phase_assemble_retry(state, snapshot_id);
     mux_dma_phase_assemble_b13(state, snapshot_id);
+#if HMK_MUX_DMA_USB_DIAG
+    {
+      const mux_diag1_config_t diag_config = {
+          .hclk_hz = state->audit.hclk_hz,
+          .pclk1_hz = state->audit.pclk1_hz,
+          .pclk2_hz = state->audit.pclk2_hz,
+          .tmr2_hz = state->audit.tmr2_hz,
+          .adc_hz = state->audit.adc_hz,
+          .period_n = state->audit.tmr_period_n,
+          .compare_k = state->audit.tmr_compare_k,
+          .requested_delay_us = state->audit.requested_delay_us,
+          .clock_valid = state->audit.clock_valid,
+      };
+      mux_diag1_assemble(snapshot_id, reset_id, current_start_serial,
+                         &diag_config);
+    }
+#endif
     const uint32_t seq_after = __atomic_load_n(
         (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
     consistent = seq_after == seq_before;
+#if HMK_MUX_DMA_USB_DIAG
+    if (consistent) {
+      uint32_t diag_adc_seq_after = 0u;
+      uint32_t diag_usb_seq_after = 0u;
+      consistent = mux_diag1_snapshot_seqs(&diag_adc_seq_after,
+                                           &diag_usb_seq_after) &&
+                   diag_adc_seq_after == diag_adc_seq_before &&
+                   diag_usb_seq_after == diag_usb_seq_before;
+    }
+#endif
   }
   if (!consistent) {
     // Explicit failure; both records stay invalid and ops 9-11
@@ -3959,6 +4012,9 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
   state->phase_ext_snapshot_id = snapshot_id;
   state->phase_retry_snapshot_id = snapshot_id;
   state->phase_b13_snapshot_id = snapshot_id;
+#if HMK_MUX_DMA_USB_DIAG
+  mux_diag1_publish_snapshot(snapshot_id);
+#endif
   state->phase_snapshot_reset_id = reset_id;
   state->phase_snapshot_valid = true;
   memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
