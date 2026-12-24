@@ -10,7 +10,8 @@
 //
 // Scenarios: none, step0_confirmed, step0_unknown, step0_mismatch,
 // one_step_confirmed, mixed, reset_after_op9, reset_mid_op11,
-// op10_unavailable, old_fw, query_fail, query_invalid.
+// op10_unavailable, old_fw, query_fail, query_invalid,
+// reset_before_op12, reset_mid_op13, retry_mixed.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -117,6 +118,17 @@ static void scenario_step0_confirmed(void) {
           MUX_DMA_PHASE_CONTINUITY_CONFIRMED) {
     exit(12);
   }
+  // B1.2: pre-extra evaluation on the frozen legacy attempt only
+  // (ADC 106->105 unstable), recovered by the extra attempt.
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t pre_selection;
+  mux_dma_phase_select(&context, attempts, &pre_selection);
+  context.attempt_count = 2u;
+  if (pre_selection.accepted ||
+      pre_selection.reject_reason !=
+          MUX_DMA_PHASE_REJECT_ADC_UNSTABLE) {
+    exit(17);
+  }
   const mux_dma_phase_note_t note = {
       .legacy_known = true,
       .legacy_accepted = true,
@@ -130,6 +142,17 @@ static void scenario_step0_confirmed(void) {
       .additional_observation_cycles = 400u,
       .additional_observation_recovered = true,
       .comparison_retry_enabled = true,
+      .pre_selection = &pre_selection,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .early_primary_cause = MUX_DMA_EARLY_CAUSE_ADC_CHANGE,
+      .early_cause_bits = MUX_DMA_EARLY_BIT_ADC_CHANGE |
+                          MUX_DMA_EARLY_BIT_STABLE,
+      .entry_to_t0_cycles = 300u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 186u,
+      .extra_start_delta_cycles = 400u,
   };
   mux_dma_phase_note_comparison(&note);
   const mux_dma_publish_route_t route = mux_dma_publish_route_decide(
@@ -170,6 +193,14 @@ static void scenario_step0_unknown(void) {
       .additional_observation_cycles = 300u,
       .additional_observation_recovered = false,
       .comparison_retry_enabled = true,
+      .pre_selection = &selection,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .entry_to_t0_cycles = UINT32_MAX,
+      .t0_to_first_gpio_cycles = UINT32_MAX,
+      .first_t1_to_decision_cycles = UINT32_MAX,
+      .decision_delta_cycles = UINT32_MAX,
+      .extra_start_delta_cycles = UINT32_MAX,
   };
   mux_dma_phase_note_comparison(&note);
 }
@@ -202,6 +233,14 @@ static void scenario_step0_mismatch(void) {
       .selection = &selection,
       .entry_cycle = 17000u,
       .comparison_retry_enabled = true,
+      .pre_selection = &selection,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .entry_to_t0_cycles = UINT32_MAX,
+      .t0_to_first_gpio_cycles = UINT32_MAX,
+      .first_t1_to_decision_cycles = UINT32_MAX,
+      .decision_delta_cycles = UINT32_MAX,
+      .extra_start_delta_cycles = UINT32_MAX,
   };
   mux_dma_phase_note_comparison(&note);
 }
@@ -230,8 +269,94 @@ static void scenario_one_step_confirmed(void) {
       .selection = &selection,
       .entry_cycle = 17000u,
       .comparison_retry_enabled = true,
+      .pre_selection = &selection,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .entry_to_t0_cycles = UINT32_MAX,
+      .t0_to_first_gpio_cycles = UINT32_MAX,
+      .first_t1_to_decision_cycles = UINT32_MAX,
+      .decision_delta_cycles = UINT32_MAX,
+      .extra_start_delta_cycles = UINT32_MAX,
   };
   mux_dma_phase_note_comparison(&note);
+}
+
+// B1.2: STEP0 recovery + CNT-wrap recovery + skipped-at-cap, so
+// the Python identity checks see nonzero requested/executed/
+// recovered/skipped in one generation.
+static void scenario_retry_mixed(void) {
+  scenario_step0_confirmed();
+  // CNT wrap 1930->20 recovered by a stable normal extra attempt.
+  setup(false);
+  set_attempt(0u, 1000u, 1128u, 106u, 8u, 0u, 1930u, 20u);
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t pre;
+  mux_dma_phase_select(&context, attempts, &pre);
+  set_attempt(1u, 1200u, 1328u, 106u, 8u, 0u, 200u, 260u);
+  mux_dma_phase_selection_t post;
+  mux_dma_phase_select(&context, attempts, &post);
+  if (pre.accepted || !post.accepted) {
+    exit(18);
+  }
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  const mux_dma_phase_note_t note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 900u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 300u,
+      .additional_observation_recovered = true,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .early_primary_cause = MUX_DMA_EARLY_CAUSE_CNT_WRAP,
+      .early_cause_bits =
+          MUX_DMA_EARLY_BIT_CNT_WRAP | MUX_DMA_EARLY_BIT_STABLE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 168u,
+      .extra_start_delta_cycles = 200u,
+  };
+  mux_dma_phase_note_comparison(&note);
+  // Legacy loop used all 3 attempts unstable: skipped at the cap.
+  setup(false);
+  for (uint32_t i = 0u; i < 3u; i++) {
+    set_attempt(i, 1000u + i * 200u, 1128u + i * 200u, 107u - i, 8u,
+                0u, 100u + i * 100u, 160u + i * 100u);
+    attempts[i].adc_after = 106u - i;
+  }
+  mux_dma_phase_select(&context, attempts, &pre);
+  post = pre;
+  const mux_dma_phase_note_t skipped = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 900u,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 3u,
+      .early_action = MUX_DMA_EARLY_CAP,
+      .early_primary_cause = MUX_DMA_EARLY_CAUSE_ADC_CHANGE,
+      .early_cause_bits = MUX_DMA_EARLY_BIT_ADC_CHANGE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 568u,
+      .extra_start_delta_cycles = UINT32_MAX,
+  };
+  mux_dma_phase_note_comparison(&skipped);
 }
 
 static const char *scenario_name;
@@ -254,9 +379,11 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
     }
     success = mux_dma_command_query(payload);
     if (success && strcmp(scenario_name, "old_fw") == 0) {
-      // Simulate pre-Fix2 firmware: no PHASE_EXT feature bit.
+      // Simulate old firmware: no PHASE_EXT / PHASE_RETRY bits.
       payload[MUX_DMA_PAGE_HEADER_BYTES] &=
-          (uint8_t)~(MUX_DMA_FEATURE_PHASE_EXT & 0xFFu);
+          (uint8_t)~((MUX_DMA_FEATURE_PHASE_EXT |
+                      MUX_DMA_FEATURE_PHASE_RETRY) &
+                     0xFFu);
     }
     if (success && strcmp(scenario_name, "query_invalid") == 0 &&
         reset_done) {
@@ -305,6 +432,34 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
       mux_dma_reset_diagnostics();
       reset_done = true;
     }
+    if (success && page == MUX_DMA_PHASE_EXT_AGG_PAGES - 1u &&
+        strcmp(scenario_name, "reset_before_op12") == 0) {
+      // Diagnostic RESET lands between OP11 and the retry QUERY.
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
+    break;
+  }
+  case MUX_DMA_OP_PHASE_RETRY_SNAPSHOT:
+    if (strcmp(scenario_name, "op10_unavailable") == 0) {
+      success = false;
+      break;
+    }
+    success = mux_dma_command_phase_retry_snapshot(payload);
+    break;
+  case MUX_DMA_OP_PHASE_RETRY_PAGE: {
+    const uint16_t page =
+        (uint16_t)(report[2] | ((uint16_t)report[3] << 8u));
+    const uint32_t id = (uint32_t)report[4] |
+                        ((uint32_t)report[5] << 8u) |
+                        ((uint32_t)report[6] << 16u) |
+                        ((uint32_t)report[7] << 24u);
+    success = mux_dma_command_phase_retry_page(page, id, payload);
+    if (success && page == 0u &&
+        strcmp(scenario_name, "reset_mid_op13") == 0) {
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
     break;
   }
   default:
@@ -331,7 +486,9 @@ int main(int argc, char **argv) {
              strcmp(scenario_name, "op10_unavailable") == 0 ||
              strcmp(scenario_name, "old_fw") == 0 ||
              strcmp(scenario_name, "query_fail") == 0 ||
-             strcmp(scenario_name, "query_invalid") == 0) {
+             strcmp(scenario_name, "query_invalid") == 0 ||
+             strcmp(scenario_name, "reset_before_op12") == 0 ||
+             strcmp(scenario_name, "reset_mid_op13") == 0) {
     scenario_step0_confirmed();
   } else if (strcmp(scenario_name, "step0_unknown") == 0) {
     scenario_step0_unknown();
@@ -339,6 +496,8 @@ int main(int argc, char **argv) {
     scenario_step0_mismatch();
   } else if (strcmp(scenario_name, "one_step_confirmed") == 0) {
     scenario_one_step_confirmed();
+  } else if (strcmp(scenario_name, "retry_mixed") == 0) {
+    scenario_retry_mixed();
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
     scenario_step0_confirmed();

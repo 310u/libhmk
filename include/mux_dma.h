@@ -121,6 +121,13 @@
 // ops answers COMMAND_UNKNOWN (255) to op 10.
 #define MUX_DMA_OP_PHASE_EXT_SNAPSHOT 10u
 #define MUX_DMA_OP_PHASE_EXT_PAGE 11u
+// Phase 3-C1.2 unit B1.2: early re-observation retry record.
+// Ops 12/13 were unused; ops 0-11 and the 596/296-byte aggregates
+// are unchanged.  A firmware without these ops answers
+// COMMAND_UNKNOWN (255) to op 12, which the CLI reports as
+// unsupported (never as zero counters).
+#define MUX_DMA_OP_PHASE_RETRY_SNAPSHOT 12u
+#define MUX_DMA_OP_PHASE_RETRY_PAGE 13u
 #define MUX_DMA_FEATURE_SUPPORTED (1u << 0)
 #define MUX_DMA_FEATURE_SNAPSHOT (1u << 1)
 #define MUX_DMA_FEATURE_RESET (1u << 2)
@@ -130,6 +137,11 @@
 // tell a reset-invalidated snapshot apart from old firmware that
 // answers 255 to op 10 because it has no extension at all.
 #define MUX_DMA_FEATURE_PHASE_EXT (1u << 5)
+// Ops 12/13 (B1.2 retry record) are implemented.  The CLI checks
+// this bit with a read-only QUERY after ops 8-11 and only then
+// fetches the retry record; old firmware without the bit is
+// reported as unsupported, never as zero counters.
+#define MUX_DMA_FEATURE_PHASE_RETRY (1u << 6)
 
 // Snapshot field indices (u32 LE each).  Frozen with the CLI.
 enum {
@@ -1106,6 +1118,200 @@ enum {
   ((MUX_DMA_PHASE_EXT_AGG_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /              \
    MUX_DMA_PAGE_DATA_BYTES)
 
+
+// --- B1.2 early re-observation ------------------------------------------
+// In the C1 comparison build (HMK_MUX_DMA_ALLOW_ONE_STEP=0) the extra
+// comparison observation runs immediately after the legacy loop stops,
+// before context build / packing / judgement, so the decision costs as
+// little of the one-step budget as possible.  The legacy judgement,
+// publish permission, prev-good and first-fault capture keep using the
+// frozen legacy attempt list only; a comparison recovery never changes
+// publish permission.  Total attempts (legacy + extra) stay <= 3 and
+// the first t0 is the only deadline origin (elapsed <=
+// one_step_max_cycles, i.e. 1943 ok / 1944 not recovered at N=1944).
+
+// Early-decision actions, in skipped-main-cause priority order:
+// global anomaly, not re-observable, prior stable value, attempt cap,
+// deadline before start; otherwise re-observe.
+enum {
+  MUX_DMA_EARLY_REOBSERVE = 0,
+  MUX_DMA_EARLY_FORBIDDEN_GLOBAL,
+  MUX_DMA_EARLY_NOT_REOBSERVABLE,
+  MUX_DMA_EARLY_STOP_STABLE,
+  MUX_DMA_EARLY_CAP,
+  MUX_DMA_EARLY_DEADLINE_BEFORE_START,
+};
+
+// Primary re-observation cause (single), priority ADC change, then
+// GPIO change, then CNT wrap.  Cause bits may combine.
+enum {
+  MUX_DMA_EARLY_CAUSE_NONE = 0,
+  MUX_DMA_EARLY_CAUSE_ADC_CHANGE,
+  MUX_DMA_EARLY_CAUSE_GPIO_CHANGE,
+  MUX_DMA_EARLY_CAUSE_CNT_WRAP,
+};
+
+#define MUX_DMA_EARLY_BIT_ADC_CHANGE (1u << 0)
+#define MUX_DMA_EARLY_BIT_GPIO_CHANGE (1u << 1)
+#define MUX_DMA_EARLY_BIT_CNT_WRAP (1u << 2)
+#define MUX_DMA_EARLY_BIT_ADC_INCREASE (1u << 3)
+#define MUX_DMA_EARLY_BIT_GPIO_INCREASE (1u << 4)
+#define MUX_DMA_EARLY_BIT_CNT_OUT_OF_RANGE (1u << 5)
+#define MUX_DMA_EARLY_BIT_HALF_CROSSING (1u << 6)
+#define MUX_DMA_EARLY_BIT_RANGE (1u << 7)
+#define MUX_DMA_EARLY_BIT_GLOBAL (1u << 8)
+#define MUX_DMA_EARLY_BIT_STABLE (1u << 9)
+#define MUX_DMA_EARLY_BIT_TIME_LIMIT (1u << 10)
+
+// Inputs are the raw attempts exactly as read (ext attempt unit:
+// entry-relative t0/t1 deltas plus ADC/GPIO/CNT before/after and ODT)
+// and the packed flags_after per attempt.  The ISR and the host tests
+// call this same function; counter-only writes cannot verify order.
+typedef struct {
+  const mux_dma_phase_config_t *config;
+  uint32_t boundary; // 56 (HT) or 112 (TC)
+  uint32_t attempt_count; // 0..3
+  const mux_dma_ext_attempt_t *attempts;
+  const uint32_t *flags_after; // MUX_DMA_EXT_FLAG_* per attempt
+  bool half_flag;
+  bool full_flag;
+  bool expected_half;
+  bool progressed; // DMA2 HDT evidence at entry
+  bool dma1_error;
+  bool dma2_error;
+  bool fault_pending;
+  bool route_stopped_or_reconfigured;
+  bool start_serial_changed;
+  uint32_t first_t0_cycle; // deadline origin, never updated
+  uint32_t now_cycle;      // decision time
+} mux_dma_early_input_t;
+
+typedef struct {
+  uint32_t action;        // MUX_DMA_EARLY_*
+  uint32_t primary_cause; // MUX_DMA_EARLY_CAUSE_*
+  uint32_t cause_bits;    // MUX_DMA_EARLY_BIT_*
+  uint32_t detail_reason; // MUX_DMA_PHASE_REJECT_* for the main cause
+  uint32_t stable_attempt; // first stable attempt, UINT32_MAX if none
+  bool deadline_exceeded_during; // some attempt t1 past the deadline
+} mux_dma_early_decision_t;
+
+// Decide whether one more comparison observation may be taken.  This
+// only gates the extra read; it never simplifies or replaces the
+// final phase judgement (mux_dma_phase_select).  All anomalies are
+// collected (no ADC-first early return masking simultaneous GPIO /
+// CNT / flag anomalies); global and not-re-observable conditions
+// outrank a re-observation cause, and the first stable attempt stops
+// the extra observation even when another attempt was unstable.
+void mux_dma_early_decide(const mux_dma_early_input_t *input,
+                          mux_dma_early_decision_t *decision);
+
+// Retry statistics main causes (skipped / unresolved), exclusive.
+enum {
+  MUX_DMA_RETRY_MAIN_NONE = 0,
+  MUX_DMA_RETRY_MAIN_GLOBAL,
+  MUX_DMA_RETRY_MAIN_NOT_REOBSERVABLE,
+  MUX_DMA_RETRY_MAIN_STABLE,
+  MUX_DMA_RETRY_MAIN_CAP,
+  MUX_DMA_RETRY_MAIN_DEADLINE_BEFORE_START,
+  MUX_DMA_RETRY_MAIN_DEADLINE_DURING,
+  MUX_DMA_RETRY_MAIN_DEADLINE_NEXT_START,
+  MUX_DMA_RETRY_MAIN_STABLE_REJECT,
+  MUX_DMA_RETRY_MAIN_OTHER,
+};
+
+// B1.2 retry record (ops 12/13), versioned separately from the
+// frozen 596/296-byte tables.  First-evidence blocks (first skipped /
+// first unresolved / first recovered) each hold 47 fields:
+//   valid, half_flag, start_serial, legacy_count, phase_count,
+//   pre_reject_reason, post_reject_reason, post_classification,
+//   main_cause, cause_bits, decision_delta_cycles (first decision
+//   minus first t0), extra_start_delta_cycles (first extra t0 minus
+//   first t0, UINT32_MAX when no extra), final_t1_delta_cycles,
+//   valid_mask, then 3 attempts x 11 fields (t0_delta, t1_delta
+//   relative to first t0, adc_before, adc_after, gpio_before,
+//   gpio_after, cnt_before, cnt_after, odt, flags_before,
+//   flags_after).  Attempt slots at/after phase_count are invalid
+//   (valid_mask bit clear) and read as null.
+#define MUX_DMA_PHASE_RETRY_AGG_VERSION 1u
+#define MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS 47u
+#define MUX_DMA_PHASE_RETRY_EVIDENCE_ATTEMPT_FIELDS 11u
+enum {
+  MUX_DMA_PR_VERSION = 0,
+  MUX_DMA_PR_BYTE_LENGTH,
+  MUX_DMA_PR_SNAPSHOT_ID,
+  MUX_DMA_PR_VALID_MASK_0,
+  MUX_DMA_PR_VALID_MASK_1,
+  MUX_DMA_PR_VALID_MASK_2,
+  MUX_DMA_PR_VALID_MASK_3,
+  MUX_DMA_PR_VALID_MASK_4,
+  MUX_DMA_PR_VALID_MASK_5,
+  MUX_DMA_PR_VALID_MASK_6,
+  MUX_DMA_PR_VALID_MASK_7,
+  MUX_DMA_PR_VALID_MASK_8,
+  MUX_DMA_PR_ALLOW_ONE_STEP,
+  MUX_DMA_PR_ALLOW_STEP0_COMPLETE,
+  MUX_DMA_PR_COMPARISON_RETRY_ENABLED,
+  MUX_DMA_PR_PRE_OLD_ONLY,
+  MUX_DMA_PR_POST_OLD_ONLY,
+  MUX_DMA_PR_PRE_OLD_ONLY_REJECT_COUNTS,
+  MUX_DMA_PR_POST_OLD_ONLY_REJECT_COUNTS =
+      MUX_DMA_PR_PRE_OLD_ONLY_REJECT_COUNTS + MUX_DMA_PHASE_REJECT_COUNT,
+  MUX_DMA_PR_REQUESTED =
+      MUX_DMA_PR_POST_OLD_ONLY_REJECT_COUNTS + MUX_DMA_PHASE_REJECT_COUNT,
+  MUX_DMA_PR_EXECUTED,
+  MUX_DMA_PR_ATTEMPTS,
+  MUX_DMA_PR_SKIPPED_GLOBAL,
+  MUX_DMA_PR_SKIPPED_NOT_REOBSERVABLE,
+  MUX_DMA_PR_SKIPPED_STABLE,
+  MUX_DMA_PR_SKIPPED_CAP,
+  MUX_DMA_PR_SKIPPED_DEADLINE_BEFORE_START,
+  MUX_DMA_PR_SKIPPED_OTHER,
+  MUX_DMA_PR_SKIPPED_OTHER_DETAIL,
+  MUX_DMA_PR_RECOVERED,
+  MUX_DMA_PR_UNRESOLVED,
+  MUX_DMA_PR_UNRESOLVED_GLOBAL,
+  MUX_DMA_PR_UNRESOLVED_DEADLINE_DURING,
+  MUX_DMA_PR_UNRESOLVED_DEADLINE_NEXT_START,
+  MUX_DMA_PR_UNRESOLVED_STABLE_REJECT,
+  MUX_DMA_PR_UNRESOLVED_CAP,
+  MUX_DMA_PR_UNRESOLVED_OTHER,
+  MUX_DMA_PR_UNEXPECTED_EXTRA,
+  MUX_DMA_PR_RECOVERED_NORMAL,
+  MUX_DMA_PR_RECOVERED_STEP0,
+  MUX_DMA_PR_RECOVERED_ONE_STEP,
+  MUX_DMA_PR_IDENTITIES_OK,
+  MUX_DMA_PR_ENTRY_TO_T0_MAX_CYCLES,
+  MUX_DMA_PR_T0_TO_FIRST_GPIO_MAX_CYCLES,
+  MUX_DMA_PR_FIRST_T1_TO_DECISION_MAX_CYCLES,
+  MUX_DMA_PR_FIRST_T0_TO_FINAL_T1_MAX_CYCLES,
+  MUX_DMA_PR_RETRY_ISR_COUNT,
+  MUX_DMA_PR_RETRY_ISR_MAX_CYCLES,
+  // entry -> first GPIO > 1200 cycles by route (normal publish,
+  // initial HT held, first fault, secondary fault); re-observation
+  // presence is a separate axis (retry_isr_count).
+  MUX_DMA_PR_ENTRY_GPIO_OVER1200_ROUTE,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_CYCLES =
+      MUX_DMA_PR_ENTRY_GPIO_OVER1200_ROUTE + 4u,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_ROUTE,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_INTERVAL_CYCLES,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_CMD_ID,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_CMD_OP,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_CMD_PAGE,
+  MUX_DMA_PR_ENTRY_GPIO_MAX_EXAMPLE_CMD_IN_PROGRESS,
+  MUX_DMA_PR_FIRST_SKIPPED_BLOCK,
+  MUX_DMA_PR_FIRST_UNRESOLVED_BLOCK =
+      MUX_DMA_PR_FIRST_SKIPPED_BLOCK + MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS,
+  MUX_DMA_PR_FIRST_RECOVERED_BLOCK =
+      MUX_DMA_PR_FIRST_UNRESOLVED_BLOCK +
+      MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS,
+  MUX_DMA_PR_FIELDS = MUX_DMA_PR_FIRST_RECOVERED_BLOCK +
+                      MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS,
+};
+#define MUX_DMA_PHASE_RETRY_AGG_BYTES (MUX_DMA_PR_FIELDS * 4u)
+#define MUX_DMA_PHASE_RETRY_AGG_PAGES                                          \
+  ((MUX_DMA_PHASE_RETRY_AGG_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /             \
+   MUX_DMA_PAGE_DATA_BYTES)
+
 typedef struct {
   bool legacy_known;    // false on the B2 success path (no double judge)
   bool legacy_accepted; // final legacy outcome (incl. post-copy guard)
@@ -1121,6 +1327,22 @@ typedef struct {
   uint32_t additional_observation_cycles;
   bool additional_observation_recovered;
   bool comparison_retry_enabled;
+  // B1.2: pre-extra selection (legacy attempts only, same previous
+  // state as the post-extra selection) and the early-observation
+  // outcome.  legacy_count freezes the legacy attempt list inside
+  // attempts[0..context->attempt_count).  Timing deltas are cycle
+  // differences; UINT32_MAX marks an unobtained value.
+  const mux_dma_phase_selection_t *pre_selection;
+  uint32_t legacy_count;
+  uint32_t early_action;        // final MUX_DMA_EARLY_* decision
+  uint32_t early_primary_cause; // MUX_DMA_EARLY_CAUSE_*
+  uint32_t early_cause_bits;    // MUX_DMA_EARLY_BIT_*
+  uint32_t early_detail_reason; // MUX_DMA_PHASE_REJECT_*
+  uint32_t entry_to_t0_cycles;
+  uint32_t t0_to_first_gpio_cycles;
+  uint32_t first_t1_to_decision_cycles;
+  uint32_t decision_delta_cycles;   // first decision minus first t0
+  uint32_t extra_start_delta_cycles; // first extra t0 minus first t0
 } mux_dma_phase_note_t;
 
 // Record one interrupt's comparison.  Called exactly once per mux DMA
@@ -1129,9 +1351,14 @@ void mux_dma_phase_note_comparison(const mux_dma_phase_note_t *note);
 // ISR timing maxima (every mux ISR exit, fault paths included) and
 // entry-interval distribution (interval from the previous mux ISR
 // entry; bucket from mux_dma_phase_interval_bucket()).
+// route is the underlying ISR route (NORMAL_PUBLISH / INITIAL_HT_HELD
+// / FIRST_FAULT / SECONDARY_FAULT); comparison_retry is the separate
+// re-observation axis.  The extension path counters keep their B1.1
+// meaning (retry ISRs collapse into COMPARISON_RETRY there), while
+// the retry record counts entry->GPIO > 1200 per route.
 void mux_dma_phase_note_isr_time(uint32_t elapsed_cycles,
                                  uint32_t entry_to_first_gpio_cycles,
-                                 uint32_t path);
+                                 uint32_t route, bool comparison_retry);
 // Entry -> first GPIO fixed bucket: <=200/400/600/800/1200/>1200.
 uint32_t mux_dma_phase_entry_gpio_bucket(uint32_t cycles);
 // True when a comparison-side re-observation may still start: total
@@ -1162,6 +1389,14 @@ bool mux_dma_command_phase_ext_snapshot(uint8_t *payload);
 bool mux_dma_command_phase_ext_page(uint16_t page_index,
                                     uint32_t expected_snapshot_id,
                                     uint8_t *payload);
+// Ops 12/13: B1.2 retry header/page for the record committed by
+// op 8 (same atomic finalize window as the normal and extension
+// records).  Op 12 never re-aggregates; before any successful op 8
+// (or after a diagnostic RESET) it returns false.
+bool mux_dma_command_phase_retry_snapshot(uint8_t *payload);
+bool mux_dma_command_phase_retry_page(uint16_t page_index,
+                                      uint32_t expected_snapshot_id,
+                                      uint8_t *payload);
 
 // --- Publication transaction (B2) -------------------------------------------
 // Staging holds exactly the completed half (56 halfwords).  The caller
@@ -1484,6 +1719,58 @@ typedef struct {
   uint32_t phase_first_fault_block[MUX_DMA_PHASE_BLOCK_FIELDS];
   bool phase_last_reject_valid;
   uint32_t phase_last_reject_block[MUX_DMA_PHASE_BLOCK_FIELDS];
+  // B1.2 retry counters + first-evidence blocks (since boot, like
+  // the other aggregates; RESET only invalidates the committed
+  // snapshot, never the counters).
+  uint32_t phase_retry_snapshot_id;
+  uint32_t phase_retry_agg_fields[MUX_DMA_PR_FIELDS];
+  uint32_t phase_pre_old_only;
+  uint32_t phase_post_old_only;
+  uint32_t phase_pre_old_only_reject_counts[MUX_DMA_PHASE_REJECT_COUNT];
+  uint32_t phase_post_old_only_reject_counts[MUX_DMA_PHASE_REJECT_COUNT];
+  uint32_t phase_retry_requested;
+  uint32_t phase_retry_executed;
+  uint32_t phase_retry_attempts;
+  uint32_t phase_retry_skipped_global;
+  uint32_t phase_retry_skipped_not_reobservable;
+  uint32_t phase_retry_skipped_stable;
+  uint32_t phase_retry_skipped_cap;
+  uint32_t phase_retry_skipped_deadline_before_start;
+  uint32_t phase_retry_skipped_other;
+  uint32_t phase_retry_skipped_other_detail;
+  bool phase_retry_skipped_other_detail_valid;
+  uint32_t phase_retry_recovered;
+  uint32_t phase_retry_unresolved;
+  uint32_t phase_retry_unresolved_global;
+  uint32_t phase_retry_unresolved_deadline_during;
+  uint32_t phase_retry_unresolved_deadline_next_start;
+  uint32_t phase_retry_unresolved_stable_reject;
+  uint32_t phase_retry_unresolved_cap;
+  uint32_t phase_retry_unresolved_other;
+  uint32_t phase_retry_unexpected_extra;
+  uint32_t phase_retry_recovered_normal;
+  uint32_t phase_retry_recovered_step0;
+  uint32_t phase_retry_recovered_one_step;
+  uint32_t phase_retry_entry_to_t0_max_cycles;
+  uint32_t phase_retry_t0_to_first_gpio_max_cycles;
+  uint32_t phase_retry_first_t1_to_decision_max_cycles;
+  uint32_t phase_retry_first_t0_to_final_t1_max_cycles;
+  uint32_t phase_retry_isr_count;
+  uint32_t phase_retry_isr_max_cycles;
+  uint32_t phase_entry_gpio_over1200_route[4];
+  uint32_t phase_entry_gpio_max_example_cycles;
+  uint32_t phase_entry_gpio_max_example_route;
+  uint32_t phase_entry_gpio_max_example_interval_cycles;
+  uint32_t phase_entry_gpio_max_example_cmd_id;
+  uint32_t phase_entry_gpio_max_example_cmd_op;
+  uint32_t phase_entry_gpio_max_example_cmd_page;
+  uint32_t phase_entry_gpio_max_example_cmd_in_progress;
+  bool phase_first_skipped_valid;
+  uint32_t phase_first_skipped_block[MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS];
+  bool phase_first_unresolved_valid;
+  uint32_t phase_first_unresolved_block[MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS];
+  bool phase_first_recovered_valid;
+  uint32_t phase_first_recovered_block[MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS];
 } mux_dma_state_t;
 
 extern mux_dma_state_t mux_dma_state;

@@ -237,5 +237,89 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             self.assertNotIn("record", obj["ext"])
 
 
+    def test_retry_record_step0_recovery(self):
+        # B1.2: the Fix2 synthetic is an ADC-unstable legacy
+        # attempt recovered by the early extra attempt into a
+        # confirmed STEP0; retry identities hold end to end.
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "step0_confirmed")
+        self.assertEqual(exit_code, 0, stderr)
+        retry = obj["retry"]
+        self.assertEqual(retry["status"], "ok")
+        self.assertEqual(retry["info"]["snapshot_id"],
+                         obj["info"]["snapshot_id"])
+        self.assertEqual(retry["info"]["reset_id"],
+                         obj["info"]["reset_id"])
+        r = retry["record"]
+        self.assertEqual(r["requested"], 1)
+        self.assertEqual(r["executed"], 1)
+        self.assertEqual(r["attempts"], 1)
+        self.assertEqual(r["recovered"], 1)
+        self.assertEqual(r["recovered_step0"], 1)
+        self.assertEqual(r["recovered_normal"], 0)
+        self.assertEqual(r["unresolved"], 0)
+        self.assertEqual(r["unexpected_extra"], 0)
+        self.assertEqual(r["pre_old_only"], 1)
+        self.assertEqual(r["post_old_only"], 0)
+        self.assertEqual(r["post_old_only"],
+                         obj["record"]["old_only_accept"])
+        self.assertEqual(r["identities_ok"], 1)
+        self.assertEqual(r["execution_rate"], 1.0)
+        self.assertEqual(r["recovery_rate"], 1.0)
+        self.assertEqual(r["first_recovered_valid"], 1)
+        self.assertEqual(r["first_recovered_legacy_count"], 1)
+        self.assertEqual(r["first_recovered_phase_count"], 2)
+        self.assertIn("phase_retry", stdout)
+
+    def test_retry_mixed_identities(self):
+        _, result = self.fetch("retry_mixed")
+        r = result["retry"]["record"]
+        self.assertEqual(r["requested"], 3)
+        self.assertEqual(r["executed"], 2)
+        self.assertEqual(r["attempts"], 2)
+        self.assertEqual(r["recovered"], 2)
+        self.assertEqual(r["recovered_step0"], 1)
+        self.assertEqual(r["recovered_normal"], 1)
+        self.assertEqual(r["skipped_cap"], 1)
+        self.assertEqual(r["unresolved"], 0)
+        self.assertEqual(r["identities_ok"], 1)
+        self.assertEqual(r["first_skipped_valid"], 1)
+        self.assertEqual(
+            result["ext"]["record"]
+            ["additional_observation_executed"],
+            r["executed"] + r["unexpected_extra"])
+
+    def test_retry_old_firmware_unsupported(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli("old_fw")
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["retry"]["status"], "unsupported")
+        self.assertNotIn("record", obj["retry"])
+        # One QUERY total decides both ext and retry support.
+        self.assertEqual(device.ops.count(scan_rate_diag.MUX_OP_QUERY), 1)
+        self.assertNotIn(
+            scan_rate_diag.MUX_OP_PHASE_RETRY_SNAPSHOT, device.ops)
+
+    def test_reset_before_op12_keeps_ext_partial(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_before_op12")
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_snapshot_invalidated_by_reset", stderr)
+        self.assertEqual(obj["ext"]["status"], "ok")
+        self.assertEqual(obj["retry"]["reason"],
+                         "phase_snapshot_invalidated_by_reset")
+        self.assertNotIn("record", obj["retry"])
+        self.assertEqual(obj["record"]["total_comparisons"], 1)
+
+    def test_reset_mid_op13_partial_nonzero(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_mid_op13")
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_retry_page_read_failed", stderr)
+        self.assertEqual(obj["ext"]["status"], "ok")
+        self.assertIn("info", obj["retry"])
+        self.assertNotIn("record", obj["retry"])
+        self.assertEqual(obj["record"]["total_comparisons"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

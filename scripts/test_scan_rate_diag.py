@@ -3124,6 +3124,91 @@ def mux_phase_ext_record_bytes(**overrides):
     )
 
 
+def mux_phase_retry_record_bytes(**overrides):
+    """Synthetic B1.2 retry aggregate, identity-consistent."""
+    fields = {name: 0 for name in scan_rate_diag.MUX_PHASE_RETRY_FIELDS}
+    fields.update(
+        version=1,
+        byte_length=scan_rate_diag.MUX_PHASE_RETRY_AGG_BYTES,
+        snapshot_id=5,
+        allow_one_step=0,
+        allow_step0_complete=0,
+        comparison_retry_enabled=1,
+        pre_old_only=1,
+        post_old_only=0,
+        pre_old_only_reject_adc_unstable=1,
+        requested=3,
+        executed=2,
+        attempts=2,
+        skipped_cap=1,
+        recovered=1,
+        unresolved=1,
+        unresolved_cap=1,
+        unexpected_extra=0,
+        recovered_normal=1,
+        identities_ok=1,
+        entry_to_t0_max_cycles=400,
+        t0_to_first_gpio_max_cycles=64,
+        first_t1_to_decision_max_cycles=40,
+        first_t0_to_final_t1_max_cycles=900,
+        retry_isr_count=2,
+        retry_isr_max_cycles=3000,
+        entry_gpio_over1200_first_fault=1,
+        entry_gpio_max_example_cycles=1907,
+        entry_gpio_max_example_route=2,
+        entry_gpio_max_example_interval_cycles=15552,
+        entry_gpio_max_example_cmd_id=172,
+        entry_gpio_max_example_cmd_op=8,
+    )
+    for prefix, main_cause in (("first_skipped", 4),
+                               ("first_unresolved", 4),
+                               ("first_recovered", 0)):
+        fields.update({
+            f"{prefix}_valid": 1,
+            f"{prefix}_half_flag": 0,
+            f"{prefix}_start_serial": 2,
+            f"{prefix}_legacy_count": 1,
+            f"{prefix}_phase_count": 2,
+            f"{prefix}_pre_reject_reason": 1,
+            f"{prefix}_post_reject_reason": 0,
+            f"{prefix}_post_classification": 2,
+            f"{prefix}_main_cause": main_cause,
+            f"{prefix}_cause_bits": 1,
+            f"{prefix}_decision_delta_cycles": 168,
+            f"{prefix}_extra_start_delta_cycles": 200,
+            f"{prefix}_final_t1_delta_cycles": 328,
+            f"{prefix}_valid_mask": 0x7FFF,
+            f"{prefix}_attempt0_adc_before": 107,
+            f"{prefix}_attempt0_adc_after": 106,
+            f"{prefix}_attempt0_gpio_before": 8,
+            f"{prefix}_attempt0_gpio_after": 8,
+            f"{prefix}_attempt0_cnt_before": 100,
+            f"{prefix}_attempt0_cnt_after": 160,
+            f"{prefix}_attempt1_t0_delta": 200,
+            f"{prefix}_attempt1_t1_delta": 328,
+            f"{prefix}_attempt1_adc_before": 106,
+            f"{prefix}_attempt1_adc_after": 106,
+            f"{prefix}_attempt1_gpio_before": 8,
+            f"{prefix}_attempt1_gpio_after": 8,
+            f"{prefix}_attempt1_cnt_before": 200,
+            f"{prefix}_attempt1_cnt_after": 260,
+        })
+    fields.update(overrides)
+    unobserved = {"skipped_other_detail",
+                  "entry_gpio_max_example_cmd_page"}
+    masks = [0] * 9
+    for index, name in enumerate(scan_rate_diag.MUX_PHASE_RETRY_FIELDS):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    for i in range(9):
+        fields[f"valid_mask_{i}"] = masks[i]
+    return struct.pack(
+        "<" + "I" * len(scan_rate_diag.MUX_PHASE_RETRY_FIELDS),
+        *[fields[name] & 0xFFFFFFFF
+          for name in scan_rate_diag.MUX_PHASE_RETRY_FIELDS],
+    )
+
+
 class FakeMuxPhaseDevice:
     """Scripted phase-aggregate device (ops 8/9, B1.1 ext 10/11)."""
 
@@ -3131,7 +3216,8 @@ class FakeMuxPhaseDevice:
                  corrupt_page=None, ext="unsupported",
                  ext_record=None, ext_corrupt_page=None,
                  query_features=0x1F, query_reset_id=2,
-                 query_response=None):
+                 query_response=None, retry="unsupported",
+                 retry_record=None, retry_corrupt_page=None):
         self.record = (record if record is not None
                        else mux_phase_record_bytes())
         self.unsupported = unsupported
@@ -3146,6 +3232,10 @@ class FakeMuxPhaseDevice:
         self.query_features = query_features
         self.query_reset_id = query_reset_id
         self.query_response = query_response
+        self.retry = retry
+        self.retry_record = (retry_record if retry_record is not None
+                             else mux_phase_retry_record_bytes())
+        self.retry_corrupt_page = retry_corrupt_page
         self.ops = []
         self.queue = []
 
@@ -3213,6 +3303,35 @@ class FakeMuxPhaseDevice:
                 page_count=scan_rate_diag.MUX_PHASE_EXT_AGG_PAGE_COUNT,
                 snapshot_id=header_id, reset_id=2,
                 data_bytes=len(data)))
+        elif op == 12:
+            if self.retry != "ok":
+                self.queue.append(bytes([255]) + bytes(63))
+            else:
+                data = struct.pack(
+                    "<IIIIII", 1,
+                    scan_rate_diag.MUX_PHASE_RETRY_AGG_BYTES,
+                    scan_rate_diag.MUX_PHASE_RETRY_AGG_PAGE_COUNT,
+                    5, 1, 1,
+                )
+                self.queue.append(mux_response(
+                    op, data, page_index=0,
+                    page_count=
+                    scan_rate_diag.MUX_PHASE_RETRY_AGG_PAGE_COUNT,
+                    snapshot_id=5, reset_id=2))
+        elif op == 13:
+            page_index, expected_id = struct.unpack_from(
+                "<HI", payload, 1)
+            assert expected_id == 5
+            header_id = expected_id
+            if self.retry_corrupt_page == page_index:
+                header_id = expected_id + 9
+            start = page_index * 47
+            data = self.retry_record[start:start + 47]
+            self.queue.append(mux_response(
+                op, data, page_index=page_index,
+                page_count=scan_rate_diag.MUX_PHASE_RETRY_AGG_PAGE_COUNT,
+                snapshot_id=header_id, reset_id=2,
+                data_bytes=len(data)))
         else:
             raise AssertionError(f"unexpected op {op}")
         return len(report)
@@ -3242,6 +3361,11 @@ class ScanMuxPhaseTest(unittest.TestCase):
         self.assertEqual(result["ext"]["reason"],
                          "mux_phase_ext_unsupported")
         self.assertNotIn("record", result["ext"])
+        # The same QUERY decides retry support: unsupported, and
+        # op 12 is never sent to old firmware.
+        self.assertEqual(result["retry"]["status"], "unsupported")
+        self.assertNotIn("record", result["retry"])
+        self.assertNotIn(12, device.ops)
         record = result["record"]
         self.assertEqual(record["total_comparisons"], 479079)
         self.assertEqual(record["one_step_phase_candidates"], 1)
@@ -3374,7 +3498,10 @@ class ScanMuxPhaseTest(unittest.TestCase):
         self.assertEqual(
             device.ops,
             [8] + [9] * scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT
-            + [10] + [11] * scan_rate_diag.MUX_PHASE_EXT_AGG_PAGE_COUNT)
+            + [10] + [11] * scan_rate_diag.MUX_PHASE_EXT_AGG_PAGE_COUNT
+            + [0])  # retry support QUERY; old fw -> unsupported
+        self.assertEqual(result["retry"]["status"], "unsupported")
+        self.assertNotIn("record", result["retry"])
         ext = result["ext"]
         self.assertEqual(ext["status"], "ok")
         record = ext["record"]
@@ -3543,6 +3670,15 @@ int main(void) {
     if (!mux_dma_command_phase_ext_page(page, id, payload)) return 4;
     emit();
   }
+  if (!mux_dma_command_query(payload)) return 5;
+  emit();
+  if (!mux_dma_command_phase_retry_snapshot(payload)) return 6;
+  emit();
+  for (uint16_t page = 0; page < MUX_DMA_PHASE_RETRY_AGG_PAGES;
+       page++) {
+    if (!mux_dma_command_phase_retry_page(page, id, payload)) return 7;
+    emit();
+  }
   return 0;
 }
 """
@@ -3590,6 +3726,12 @@ int main(void) {
                          result["ext"]["info"]["snapshot_id"])
         self.assertEqual(result["info"]["reset_id"],
                          result["ext"]["info"]["reset_id"])
+        # B1.2: the same committed generation serves the retry
+        # record after the support QUERY.
+        self.assertEqual(result["retry"]["status"], "ok")
+        self.assertEqual(result["info"]["snapshot_id"],
+                         result["retry"]["info"]["snapshot_id"])
+        self.assertEqual(result["retry"]["record"]["identities_ok"], 1)
 
     def test_phase_ext_op10_255_branches(self):
         # Fix2 P1 table: only same-reset + no feature bit is the
@@ -3647,6 +3789,144 @@ int main(void) {
         with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
             scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(ctx.exception.reason, "corrupt_phase_record")
+
+    def test_phase_retry_fetch_print_and_json(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY)
+        device = FakeMuxPhaseDevice(ext="ok", retry="ok",
+                                    query_features=features)
+        result = scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(
+            device.ops,
+            [8] + [9] * scan_rate_diag.MUX_PHASE_AGG_PAGE_COUNT
+            + [10] + [11] * scan_rate_diag.MUX_PHASE_EXT_AGG_PAGE_COUNT
+            + [0, 12]
+            + [13] * scan_rate_diag.MUX_PHASE_RETRY_AGG_PAGE_COUNT)
+        retry = result["retry"]
+        self.assertEqual(retry["status"], "ok")
+        self.assertEqual(retry["info"]["snapshot_id"], 5)
+        record = retry["record"]
+        self.assertEqual(record["requested"], 3)
+        self.assertEqual(record["executed"], 2)
+        self.assertEqual(record["recovered"], 1)
+        self.assertEqual(record["skipped_cap"], 1)
+        self.assertEqual(record["identities_ok"], 1)
+        self.assertAlmostEqual(record["execution_rate"], 2 / 3)
+        self.assertAlmostEqual(record["recovery_rate"], 0.5)
+        self.assertEqual(record["post_old_only_ppm"], 0.0)
+        self.assertIsNone(record["skipped_other_detail"])
+        self.assertEqual(record["first_recovered_valid"], 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "phase.json")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = scan_rate_diag.run_mux_phase_mode(
+                    FakeMuxPhaseDevice(ext="ok", retry="ok",
+                                       query_features=features),
+                    self.phase_args(phase_json=path))
+            self.assertEqual(exit_code, 0)
+            self.assertIn("phase_retry", stdout.getvalue())
+            self.assertIn("requested=3", stdout.getvalue())
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(obj["retry"]["record"]["requested"], 3)
+
+    def test_phase_retry_field_table_matches_firmware_header(self):
+        import re
+        header = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "include",
+            "mux_dma.h")
+        with open(header, encoding="utf-8") as f:
+            text = f.read()
+        enum_text = text[text.index("MUX_DMA_PR_VERSION = 0"):]
+        names = ["VERSION"]
+        previous = ""
+        for line in enum_text.splitlines()[1:]:
+            match = re.match(r"\s+MUX_DMA_PR_([A-Z0-9_]+)", line)
+            if match and not previous.rstrip().endswith(("=", "+")):
+                names.append(match.group(1))
+                if match.group(1) == "FIELDS":
+                    break
+            previous = line
+        self.assertEqual(names[-1], "FIELDS")
+        expanded = []
+        for name in names[:-1]:
+            lower = name.lower()
+            if lower == "pre_old_only_reject_counts":
+                expanded.extend(
+                    "pre_old_only_reject_"
+                    + scan_rate_diag.MUX_PHASE_REJECT_REASON_NAMES[i]
+                    .lower()
+                    for i in range(
+                        len(scan_rate_diag
+                            .MUX_PHASE_REJECT_REASON_NAMES)))
+            elif lower == "post_old_only_reject_counts":
+                expanded.extend(
+                    "post_old_only_reject_"
+                    + scan_rate_diag.MUX_PHASE_REJECT_REASON_NAMES[i]
+                    .lower()
+                    for i in range(
+                        len(scan_rate_diag
+                            .MUX_PHASE_REJECT_REASON_NAMES)))
+            elif lower == "entry_gpio_over1200_route":
+                expanded.extend(
+                    f"entry_gpio_over1200_{n}"
+                    for n in scan_rate_diag.MUX_PHASE_PATH_NAMES[:4])
+            elif lower in ("first_skipped_block",
+                           "first_unresolved_block",
+                           "first_recovered_block"):
+                prefix = lower[:-len("_block")]
+                expanded.extend(
+                    f"{prefix}_{field}"
+                    for field in
+                    scan_rate_diag.MUX_PHASE_RETRY_EVIDENCE_FIELDS)
+            else:
+                expanded.append(lower)
+        self.assertEqual(expanded,
+                         list(scan_rate_diag.MUX_PHASE_RETRY_FIELDS))
+
+    def test_phase_retry_failures_partial_and_nonzero(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY)
+        cases = (
+            # RESET between op 11 and the retry QUERY.
+            (dict(ext="ok", retry="ok", query_features=features,
+                  query_reset_id=3),
+             "phase_snapshot_invalidated_by_reset"),
+            # Supporting firmware but op 12 unavailable.
+            (dict(ext="ok", retry="unavailable",
+                  query_features=features),
+             "phase_retry_snapshot_unavailable"),
+            # Identity violation in the retry record.
+            (dict(ext="ok", retry="ok", query_features=features,
+                  retry_record=mux_phase_retry_record_bytes(
+                      requested=9)),
+             "corrupt_phase_retry_record"),
+            # Page ID mismatch mid-op-13.
+            (dict(ext="ok", retry="ok", query_features=features,
+                  retry_corrupt_page=1),
+             "phase_retry_snapshot_id_mismatch"),
+        )
+        for kwargs, reason in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "phase.json")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = scan_rate_diag.run_mux_phase_mode(
+                        FakeMuxPhaseDevice(**kwargs),
+                        self.phase_args(phase_json=path))
+                with open(path, encoding="utf-8") as f:
+                    import json
+                    obj = json.load(f)
+            self.assertEqual(exit_code, 1, reason)
+            self.assertIn(reason, stderr.getvalue())
+            # Obtained normal/ext data kept; retry explicit.
+            self.assertEqual(obj["record"]["total_comparisons"],
+                             479079)
+            self.assertEqual(obj["ext"]["status"], "ok")
+            self.assertEqual(obj["retry"]["reason"], reason)
+            self.assertNotIn("record", obj["retry"])
 
     def test_phase_cli_combination_rejected(self):
         for argv in (
