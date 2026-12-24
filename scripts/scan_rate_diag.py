@@ -998,7 +998,17 @@ MUX_PHASE_RETRY_AGG_PAGE_COUNT = -(
 # Segment fields are measured only in the detailed-profile build
 # (profile_enabled=1); in the normal comparison build they stay
 # null.  Derived averages/rates are computed here at fetch time,
-# never in the ISR.
+# never in the ISR.  B1.3 Fix1 F1: segments are exclusive
+# intervals (T2 legacy end->decision sampling, T3 decision
+# sampling->extra start or decision end, T5 early-processing
+# end->comparison data built, T11 residual to the profile
+# total); a normal at-max-ISR sample sums exactly to
+# profile_max_isr_total_cycles.  Over-accounted samples are
+# excluded by the firmware and counted in
+# profile_anomaly_count, encoded in the spare valid_mask_3 bits
+# 15..31 (bit 15 = encoding present, bits 16..31 = saturating
+# count) so the OP14/15 layout is unchanged; firmware without
+# the encoding reads as None, never zero.
 MUX_OP_PHASE_B13_SNAPSHOT = 14
 MUX_OP_PHASE_B13_PAGE = 15
 MUX_PHASE_B13_AGG_VERSION = 1
@@ -4589,6 +4599,11 @@ def parse_mux_phase_b13_record(data: bytes, info: dict) -> dict:
         fields[f"segment_{segment}_cumulative_cycles"] = cumulative
         fields[f"segment_{segment}_average_cycles"] = (
             cumulative / count if count else None)
+    # Fix1 F1 anomaly count from the spare valid_mask_3 bits.
+    if fields["profile_enabled"] and masks[3] & (1 << 15):
+        fields["profile_anomaly_count"] = (masks[3] >> 16) & 0xFFFF
+    else:
+        fields["profile_anomaly_count"] = None
     if fields["profile_enabled"] and \
             fields["profile_isr_count"]:
         if fields["profile_max_isr_total_cycles"] is None:
@@ -4598,10 +4613,11 @@ def parse_mux_phase_b13_record(data: bytes, info: dict) -> dict:
             fields[f"segment_{segment}_at_max_isr_cycles"]
             for segment in MUX_PROFILE_SEGMENT_NAMES
         ]
-        if sum(v for v in at_max if v is not None) > \
+        if sum(v for v in at_max if v is not None) != \
                 fields["profile_max_isr_total_cycles"]:
-            corrupt("Mux DMA phase B1.3 at-max-ISR segments sum "
-                    "above the maximum ISR total")
+            corrupt("Mux DMA phase B1.3 at-max-ISR segments do "
+                    "not sum to the maximum ISR total "
+                    "(segment overlap or missing segment)")
     # First follow-fault pair block: internal valid_mask marks
     # obtained fields; the rest read as null.
     if fields.get("first_follow_fault_valid") is not None:
@@ -4825,16 +4841,31 @@ def _mux_phase_b13_cross_check(result: dict):
         )
     retry = result.get("retry") or {}
     if retry.get("status") == "ok":
+        # Fix1 F4: the firmware arms retry-follow for every
+        # executed extra observation, including unexpected_extra
+        # (which stays an investigation target, never merged
+        # into executed), so the bound is executed +
+        # unexpected_extra.  Unmeasured values (None) are never
+        # treated as zero: the check is then unobservable and
+        # skipped, without weakening required-field corruption
+        # checks elsewhere.  Equality is not required (RESET /
+        # serial change / no next ISR can lower the follow
+        # count).
         executed = retry["record"].get("executed")
-        if executed is not None and \
-                b13["retry_follow_count"] > executed:
-            raise ProfileError(
-                "phase_b13_inconsistent",
-                "Mux DMA phase B1.3 retry_follow_count="
-                f"{b13['retry_follow_count']} exceeds retry "
-                f"executed={executed} under snapshot_id "
-                f"{info['snapshot_id']}",
-            )
+        unexpected_extra = retry["record"].get("unexpected_extra")
+        follow_count = b13.get("retry_follow_count")
+        if executed is not None and unexpected_extra is not None \
+                and follow_count is not None:
+            actual_extra = executed + unexpected_extra
+            if follow_count > actual_extra:
+                raise ProfileError(
+                    "phase_b13_inconsistent",
+                    "Mux DMA phase B1.3 retry_follow_count="
+                    f"{follow_count} exceeds retry "
+                    f"executed={executed} + "
+                    f"unexpected_extra={unexpected_extra} under "
+                    f"snapshot_id {info['snapshot_id']}",
+                )
 
 
 def _mux_phase_block_text(fields: dict, prefix: str) -> str:
@@ -5155,7 +5186,8 @@ def _print_mux_phase_b13(result: dict):
             f"extra_attempt_max_cycles="
             f"{r['extra_attempt_max_cycles']} "
             f"extra_attempt_total_count="
-            f"{r['extra_attempt_total_count']}"
+            f"{r['extra_attempt_total_count']} "
+            f"profile_anomaly_count={r.get('profile_anomaly_count')}"
         )
         for segment in MUX_PROFILE_SEGMENT_NAMES:
             count = r[f"segment_{segment}_count"]

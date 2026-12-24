@@ -1110,9 +1110,16 @@ enum {
    MUX_DMA_PAGE_DATA_BYTES)
 #define MUX_DMA_PHASE_INFO_BYTES 24u
 
-// ISR path categories for per-path timing (B1.1).  Normal publish
-// includes the prev-good update and comparison aggregation; the
-// measurement range is entry -> note_isr_time call on each path.
+// ISR path categories for per-path timing (B1.1).  B1.3 Fix1
+// defines the measured ISR time on every route identically:
+// isr_elapsed_cycles is entry -> exit sampling, taken after the
+// judgement/publish/fault work, comparison aggregation, previous
+// state preparation and (profile build) segment aggregation.
+// Only the minimal ISR-time statistics update
+// (mux_dma_phase_note_isr_time), storing that sampled value into
+// prev-good, and the CPU interrupt return remain outside it.
+// profile_total_cycles is the separate entry -> just-before-
+// profile-aggregation range used for segment accounting.
 enum {
   MUX_DMA_PHASE_PATH_NORMAL_PUBLISH = 0,
   MUX_DMA_PHASE_PATH_INITIAL_HT_HELD,
@@ -1497,14 +1504,35 @@ bool mux_dma_command_phase_retry_page(uint16_t page_index,
                                       uint8_t *payload);
 
 // --- B1.3 ISR segment profile + retry-follow (ops 14/15) -----------
-// Segment ids in actual ISR order; segments never overlap and are
-// never double-counted.  T3/T4/T8 only execute on re-observation
-// interrupts, T10 only when staging/publish runs; per-segment
-// counts say how often each ran.  Independent segment maxima must
-// not be summed into one ISR time: the at_max_isr fields carry the
-// segment values of the single longest profiled ISR instead.
-// Cumulative cycles are 64-bit (lo/hi field pair) so they cannot
-// wrap inside a measurement window.
+// Segment ids in actual ISR order.  B1.3 Fix1 F1 defines the
+// segments as exclusive intervals on one timeline (no overlap,
+// no double counting on any route):
+//   T0  entry -> first observation start
+//   T1  first observation start -> last legacy t1
+//   T2  last legacy t1 -> first early-decision sampling
+//   T3  each early-decision sampling -> extra observation start,
+//       or -> early-decision end when no extra attempt starts
+//       (stable / not re-observable / global / cap / deadline);
+//       summed over decisions.  This is the decision latency
+//       before an extra start, not the whole retry delay.
+//   T4  each extra observation start -> its t1, summed
+//   T5  early re-observation processing end -> comparison data
+//       (context/packing/observation) built; the processing-end
+//       sample is taken when the early loop exits (the deadline
+//       gate sample itself on a deadline break, the legacy t1 in
+//       builds without the early loop), never the final t1, so
+//       T2/T3 time cannot reappear inside T5
+//   T6  legacy evaluate, T7 pre select, T8 post select extra work
+//   T9  diagnostics aggregation (note_comparison)
+//   T10 staging copy + publish guard, and the commit store
+//   T11 residual: profile_total - sum(valid T0..T10)
+// Per-segment counts say how often each ran.  Independent
+// segment maxima must not be summed into one ISR time: the
+// at_max_isr fields carry the segment values of the single
+// longest profiled ISR instead, and for a normal sample they
+// sum exactly to profile_max_isr_total_cycles.  Cumulative
+// cycles are 64-bit (lo/hi field pair) so they cannot wrap
+// inside a measurement window.
 enum {
   MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS = 0,
   MUX_DMA_PROFILE_T1_LEGACY_OBS,
@@ -1524,14 +1552,42 @@ enum {
 typedef struct {
   uint32_t segments[MUX_DMA_PROFILE_SEGMENT_COUNT];
   uint32_t segment_valid_mask; // bit per executed segment
-  uint32_t total_cycles;       // entry -> profile note
+  // profile_total_cycles: entry -> just before profile
+  // aggregation (NOT the ISR exit time; see path comment above).
+  uint32_t total_cycles;
   uint32_t extra_attempt_max_cycles; // UINT32_MAX = no extra attempt
   uint32_t extra_attempt_count;
+  // B1.3 Fix1 F1: accounted_cycles is the sum of the valid
+  // T0..T10 segments.  over_accounted marks accounted > total:
+  // such a sample is an accounting anomaly, is excluded from
+  // every segment aggregate and is counted separately instead of
+  // silently clamping T11 to zero.
+  uint32_t accounted_cycles;
+  bool over_accounted;
 } mux_dma_phase_profile_sample_t;
+
+// Common profile-boundary finalisation shared by the ISR and the
+// host tests (mock-clock timelines feed the same function):
+// computes accounted = sum(valid T0..T10), sets
+// T11 = profile_total_cycles - accounted and total_cycles, and
+// returns false with over_accounted set when accounted exceeds
+// the total (T11 is then invalid, never a clamped zero presented
+// as a normal residual).
+bool mux_dma_phase_profile_finalize(
+    mux_dma_phase_profile_sample_t *sample,
+    uint32_t profile_total_cycles);
+// ISR exit elapsed from two cycle-counter samples (unsigned
+// difference, wrap-safe) and the period-budget judgement on that
+// exit time: >= 8 * 1944 = 15552 cycles is an overrun, 15551 is
+// within budget.  The profile total alone never decides this.
+uint32_t mux_dma_phase_isr_elapsed_cycles(uint32_t entry_cycle,
+                                          uint32_t exit_cycle);
+bool mux_dma_phase_isr_over_period(uint32_t isr_elapsed_cycles);
 
 // Aggregate one profiled ISR.  Only called from the ISR in the
 // MUX_DMA_PHASE_PROFILE_ENABLED build; the aggregation itself is
-// always compiled so host tests cover it.
+// always compiled so host tests cover it.  Over-accounted
+// samples only bump the anomaly counter.
 void mux_dma_phase_note_profile(
     const mux_dma_phase_profile_sample_t *sample);
 
@@ -1591,6 +1647,16 @@ enum {
   MUX_DMA_PB_FIELDS = MUX_DMA_PB_FIRST_FOLLOW_FAULT_BLOCK +
                       MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS,
 };
+// B1.3 Fix1 F1 anomaly count without a layout change: the
+// record has 111 fields, so valid_mask_3 bits 15..31 are spare.
+// Bit 15 marks the encoding present (Fix1 firmware; older B1.3
+// firmware leaves it clear and the count reads as unmeasured),
+// bits 16..31 carry the over-accounted sample count, saturating
+// at 65535.  OP14/15 ids, version, byte length and every field
+// offset are unchanged.
+#define MUX_DMA_PB_PROFILE_ANOMALY_PRESENT_BIT (1u << 15)
+#define MUX_DMA_PB_PROFILE_ANOMALY_COUNT_SHIFT 16u
+#define MUX_DMA_PB_PROFILE_ANOMALY_COUNT_MAX 0xFFFFu
 #define MUX_DMA_PHASE_B13_AGG_BYTES (MUX_DMA_PB_FIELDS * 4u)
 #define MUX_DMA_PHASE_B13_AGG_PAGES                                            \
   ((MUX_DMA_PHASE_B13_AGG_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /              \
@@ -1986,7 +2052,11 @@ typedef struct {
   uint64_t phase_profile_segment_cumulative[MUX_DMA_PROFILE_SEGMENT_COUNT];
   uint32_t phase_profile_at_max_isr[MUX_DMA_PROFILE_SEGMENT_COUNT];
   uint32_t phase_profile_max_isr_total_cycles;
+  // Valid (non-anomalous) profiled ISRs included in the segment
+  // aggregates; over-accounted samples are excluded and counted
+  // in phase_profile_anomaly_count instead (Fix1 F1).
   uint32_t phase_profile_isr_count;
+  uint32_t phase_profile_anomaly_count;
   uint32_t phase_profile_extra_attempt_max_cycles;
   uint32_t phase_profile_extra_attempt_total_count;
   uint32_t phase_retry_follow_count;

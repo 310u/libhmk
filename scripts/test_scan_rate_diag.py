@@ -3283,11 +3283,17 @@ def mux_phase_b13_record_bytes(profile=True, **overrides):
                         "profile_isr_count",
                         "extra_attempt_max_cycles",
                         "extra_attempt_total_count"))
+    # Fix1 F1 anomaly encoding lives in spare valid_mask_3 bits,
+    # not in a field; default is Fix1 firmware with count 0.
+    anomaly = overrides.pop("profile_anomaly_count", 0 if profile
+                            else None)
     fields.update(overrides)
     masks = [0] * 4
     for index, name in enumerate(scan_rate_diag.MUX_PHASE_B13_FIELDS):
         if name not in unobserved:
             masks[index // 32] |= 1 << (index % 32)
+    if anomaly is not None:
+        masks[3] |= (1 << 15) | (min(anomaly, 0xFFFF) << 16)
     for i in range(4):
         fields[f"valid_mask_{i}"] = masks[i]
     return struct.pack(
@@ -4126,6 +4132,64 @@ int main(void) {
         self.assertIsNone(record["segment_t0_entry_to_first_obs_count"])
         self.assertIsNone(record["profile_isr_count"])
         self.assertEqual(record["retry_follow_count"], 2)
+
+    def test_phase_b13fix1_follow_bound_and_anomaly(self):
+        # F4 table: follow <= executed + unexpected_extra.
+        cases = (
+            (0, 0, 0, True), (1, 0, 0, True), (1, 0, 1, True),
+            (0, 1, 1, True), (1, 1, 2, True), (10, 2, 11, True),
+            (0, 0, 1, False), (0, 1, 2, False), (1, 1, 3, False),
+            (10, 2, 13, False),
+        )
+        for executed, unexpected, follow, ok in cases:
+            result = {
+                "info": {"snapshot_id": 5, "reset_id": 2,
+                         "allow_one_step": 0},
+                "b13": {"info": {"snapshot_id": 5, "reset_id": 2},
+                        "record": {"allow_one_step": 0,
+                                   "retry_follow_count": follow}},
+                "retry": {"status": "ok",
+                          "record": {"executed": executed,
+                                     "unexpected_extra": unexpected}},
+            }
+            if ok:
+                scan_rate_diag._mux_phase_b13_cross_check(result)
+            else:
+                with self.assertRaises(
+                        scan_rate_diag.ProfileError) as ctx:
+                    scan_rate_diag._mux_phase_b13_cross_check(result)
+                self.assertEqual(ctx.exception.reason,
+                                 "phase_b13_inconsistent")
+                self.assertIn("snapshot_id 5", str(ctx.exception))
+        # Unmeasured values are never zero: check is unobservable.
+        result["retry"]["record"] = {"executed": None,
+                                     "unexpected_extra": 1}
+        result["b13"]["record"]["retry_follow_count"] = 99
+        scan_rate_diag._mux_phase_b13_cross_check(result)
+        result["retry"]["record"] = {"executed": 0,
+                                     "unexpected_extra": None}
+        scan_rate_diag._mux_phase_b13_cross_check(result)
+
+        # F1 anomaly count decoding; old encoding absent -> None.
+        info = {"snapshot_id": 5, "profile_enabled": 1}
+        record = scan_rate_diag.parse_mux_phase_b13_record(
+            mux_phase_b13_record_bytes(profile_anomaly_count=3), info)
+        self.assertEqual(record["profile_anomaly_count"], 3)
+        record = scan_rate_diag.parse_mux_phase_b13_record(
+            mux_phase_b13_record_bytes(profile_anomaly_count=None),
+            info)
+        self.assertIsNone(record["profile_anomaly_count"])
+        # At-max segments must sum exactly to the profile total:
+        # overlap (sum above) and missing segment (sum below)
+        # are both corruption, not silently accepted.
+        for total in (7000, 9000):
+            with self.assertRaises(
+                    scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.parse_mux_phase_b13_record(
+                    mux_phase_b13_record_bytes(
+                        profile_max_isr_total_cycles=total), info)
+            self.assertEqual(ctx.exception.reason,
+                             "corrupt_phase_b13_record")
 
     def test_phase_b13_field_table_matches_firmware_header(self):
         import re

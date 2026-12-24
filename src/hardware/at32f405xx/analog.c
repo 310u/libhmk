@@ -2091,17 +2091,22 @@ static void analog_mux_fault_fill_observation(
       (capture->adc_ctrl2_at_judgement & (1u << 20u)) != 0u ? 1u : 0u;
 }
 
-// Previous-good frame update shared by the held and published paths.
-static void analog_mux_prev_good_update(uint32_t entry_cycle,
-                                        uint32_t elapsed, bool half_flag,
-                                        bool progressed,
-                                        uint32_t adc_remaining,
-                                        uint32_t gpio_normalized,
-                                        uint32_t pins, uint32_t timer_count,
-                                        uint32_t attempt_count) {
+// Previous-good frame preparation shared by the held and
+// published paths (B1.3 Fix1 F2): everything except the ISR time
+// is prepared before profile aggregation; the exit-sampled
+// isr_elapsed_cycles is stored afterwards by
+// analog_mux_prev_good_set_isr_cycles, so prev_good_isr_cycles
+// uses the same exit definition as every other ISR-time record.
+static void analog_mux_prev_good_prepare(uint32_t entry_cycle,
+                                         bool half_flag, bool progressed,
+                                         uint32_t adc_remaining,
+                                         uint32_t gpio_normalized,
+                                         uint32_t pins,
+                                         uint32_t timer_count,
+                                         uint32_t attempt_count) {
   analog_prev_good_valid = true;
   analog_prev_good_entry_cycle = entry_cycle;
-  analog_prev_good_isr_cycles = elapsed;
+  analog_prev_good_isr_cycles = 0u;
   analog_prev_good_flags =
       MUX_DMA_PREV_GOOD_VALID |
       (half_flag ? MUX_DMA_PREV_GOOD_HALF : 0u) |
@@ -2123,6 +2128,9 @@ static void analog_mux_prev_good_update(uint32_t entry_cycle,
   analog_prev_good_start_serial = analog_mux_start_serial;
 }
 
+static void analog_mux_prev_good_set_isr_cycles(uint32_t elapsed) {
+  analog_prev_good_isr_cycles = elapsed;
+}
 
 // Unit B phase scratch.  Static RAM, DMA1 ISR only (same priority as
 // DMA2, no re-entry), so the ISR stack frame stays bounded.
@@ -2272,21 +2280,17 @@ static uint32_t analog_mux_publish_guard(uint32_t start_serial_entry,
 
 // B1.3 detailed ISR profile (MUX_DMA_PHASE_PROFILE_ENABLED only;
 // the normal comparison build carries no timestamp cost here).
-// Segments follow the actual ISR order and never overlap:
-//   T0 entry -> first observation start (t0 delta)
-//   T1 legacy observation (first t0 -> last legacy t1)
-//   T2 legacy end -> first early-decision sampling
-//   T3 decision sampling -> extra start, summed over extra attempts
-//   T4 extra observation, summed (per-attempt max kept separately)
-//   T5 final observation end -> context/packing/observation built
-//      (the no-extra final decision falls in here)
-//   T6 legacy evaluate
-//   T7 pre-extra select (the single B2 select in that build)
-//   T8 post-extra select additional work (extra attempts only)
-//   T9 diagnostics aggregation (note_comparison)
-//   T10 staging copy + first publish guard + commit store
-//   T11 residual: total (entry -> profile note) minus T0..T10,
-//      computed at finish so nothing is double-counted
+// B1.3 Fix1 F1: segments are exclusive intervals on one timeline
+// (full definitions in mux_dma.h): T0 entry->first t0, T1 legacy
+// observation, T2 legacy end->first decision sampling, T3 each
+// decision sampling->extra start or decision end, T4 extra
+// observations, T5 early-processing end->comparison data built
+// (never from the final t1, so T2/T3 cannot overlap T5 when no
+// extra attempt runs), T6 legacy evaluate, T7 pre select, T8
+// post select extra work, T9 diagnostics aggregation, T10
+// staging/guard/commit, T11 residual to profile_total_cycles
+// (entry -> just before profile aggregation).  Over-accounted
+// samples are anomalies: excluded and counted, T11 not clamped.
 #if MUX_DMA_PHASE_PROFILE_ENABLED
 static mux_dma_phase_profile_sample_t analog_mux_profile_sample;
 static uint32_t analog_mux_profile_mark;
@@ -2296,6 +2300,8 @@ static void analog_mux_profile_begin(void) {
   analog_mux_profile_sample.extra_attempt_count = 0u;
   analog_mux_profile_sample.extra_attempt_max_cycles = UINT32_MAX;
   analog_mux_profile_sample.total_cycles = 0u;
+  analog_mux_profile_sample.accounted_cycles = 0u;
+  analog_mux_profile_sample.over_accounted = false;
   for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
     analog_mux_profile_sample.segments[i] = 0u;
   }
@@ -2316,18 +2322,10 @@ static void analog_mux_profile_add(uint32_t segment, uint32_t cycles) {
 }
 
 static void analog_mux_profile_finish(uint32_t entry_cycle) {
-  const uint32_t total = board_cycle_count() - entry_cycle;
-  uint32_t accounted = 0u;
-  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
-    if (i != MUX_DMA_PROFILE_T11_OTHER &&
-        (analog_mux_profile_sample.segment_valid_mask &
-         (1u << i)) != 0u) {
-      accounted += analog_mux_profile_sample.segments[i];
-    }
-  }
-  analog_mux_profile_set(MUX_DMA_PROFILE_T11_OTHER,
-                         total > accounted ? total - accounted : 0u);
-  analog_mux_profile_sample.total_cycles = total;
+  // profile_total_cycles ends here, just before aggregation.
+  const uint32_t profile_total = board_cycle_count() - entry_cycle;
+  (void)mux_dma_phase_profile_finalize(&analog_mux_profile_sample,
+                                       profile_total);
   mux_dma_phase_note_profile(&analog_mux_profile_sample);
 }
 
@@ -2368,6 +2366,28 @@ static void analog_mux_profile_finish(uint32_t entry_cycle) {
 #define ANALOG_MUX_NOTE_COMPARISON(note) mux_dma_phase_note_comparison(note)
 #define ANALOG_MUX_PROFILE_FINISH(entry_cycle) ((void)0)
 #endif
+
+// B1.3 Fix1 F2: the single ISR exit measurement for every route
+// (normal publish, retry normal publish, initial HT held, first
+// fault, secondary fault, publish-guard fault, commit failure).
+// Callers finish judgement/publish/fault work, comparison
+// aggregation and previous-state preparation first; this then
+// aggregates the profile (profile build), samples the exit time
+// and only then updates the ISR-time statistics.  Returns
+// isr_elapsed_cycles for prev-good / max-ISR storage.  Outside
+// the sampled range remain that statistics update, storing the
+// returned value, and the CPU interrupt return.
+static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
+                                    uint32_t entry_to_first_gpio_cycles,
+                                    uint32_t route,
+                                    bool comparison_retry) {
+  ANALOG_MUX_PROFILE_FINISH(entry_cycle);
+  const uint32_t elapsed = mux_dma_phase_isr_elapsed_cycles(
+      entry_cycle, board_cycle_count());
+  mux_dma_phase_note_isr_time(elapsed, entry_to_first_gpio_cycles,
+                              route, comparison_retry);
+  return elapsed;
+}
 
 static void analog_mux_dma_isr(void) {
   const uint32_t entry_cycle = board_cycle_count();
@@ -2502,6 +2522,15 @@ static void analog_mux_dma_isr(void) {
       MUX_DMA_PROFILE_T1_LEGACY_OBS,
       analog_mux_ext_scratch[legacy_count - 1u].t1_delta -
           analog_mux_ext_scratch[0].t0_delta);
+  // B1.3 Fix1 F1: T5 starts at the early-processing end, never
+  // at the final observation t1.  Builds without the early loop
+  // (B2) keep the legacy t1 as that boundary (no extra sampling,
+  // no uninitialised value); the comparison build overwrites it
+  // when its early loop exits, on every exit reason.  Only the
+  // profile build samples/uses it, so the normal build gains no
+  // timestamp cost.
+  uint32_t observation_processing_end_cycle =
+      entry_cycle + analog_mux_ext_scratch[legacy_count - 1u].t1_delta;
 #if !HMK_MUX_DMA_ALLOW_ONE_STEP
   // B1.2 P0: early re-observation, immediately after the legacy loop
   // stops and before entry-interval aggregation, context build,
@@ -2556,9 +2585,21 @@ static void analog_mux_dma_isr(void) {
       early_detail_reason = early_decision.detail_reason;
       if (early_decision.action != MUX_DMA_EARLY_REOBSERVE ||
           total_count >= 3u) {
+        // Stable / not re-observable / global / cap: T3 runs to
+        // the decision end, which is also the T5 boundary.
+#if MUX_DMA_PHASE_PROFILE_ENABLED
+        observation_processing_end_cycle = board_cycle_count();
+        ANALOG_MUX_PROFILE_ADD(
+            MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
+            observation_processing_end_cycle - decision_cycle);
+#endif
         break;
       }
       const uint32_t index = total_count;
+      // B1.3 Fix1 F3: prepare the attempt slot before sampling,
+      // so nothing but the deadline gate stands between the
+      // start sample and the first ADC read.
+      mux_dma_ext_attempt_t *extra = &analog_mux_ext_scratch[index];
       // Fix1 P1: re-sample immediately before the first ADC read
       // of this extra attempt and gate on that same sample (it
       // becomes extra->t0_delta; no second clock read).  The
@@ -2576,15 +2617,20 @@ static void analog_mux_dma_isr(void) {
         early_action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
         early_detail_reason = MUX_DMA_PHASE_REJECT_TIME_LIMIT;
         early_cause_bits |= MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START;
+#if MUX_DMA_PHASE_PROFILE_ENABLED
+        // Decision end = the gate sample; T4 stays unacquired
+        // for the unstarted attempt and the slot stays inactive.
+        observation_processing_end_cycle = extra_start_cycle;
+        ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
+                               extra_start_cycle - decision_cycle);
+#endif
         break;
       }
-      ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
-                             extra_start_cycle - decision_cycle);
-      mux_dma_ext_attempt_t *extra = &analog_mux_ext_scratch[index];
-      extra->t0_delta = extra_start_cycle - entry_cycle;
-      if (analog_mux_additional_observation_attempts == 0u) {
-        extra_start_delta_cycles = extra_start_cycle - first_t0_cycle;
-      }
+      // Deadline passed: read immediately.  No profile
+      // aggregation, counter update, struct initialisation or
+      // extra sampling between the gate and this ADC read
+      // (B1.3 Fix1 F3); T3/T4 aggregation happens after the
+      // observation below, from the retained start sample.
       extra->adc_before = dma_data_number_get(DMA1_CHANNEL1);
       extra->cnt_before = TMR2->cval;
       extra->gpio_before = dma_data_number_get(DMA2_CHANNEL1);
@@ -2604,8 +2650,16 @@ static void analog_mux_dma_isr(void) {
         attempt_tail_gpio[index] = dma_data_number_get(DMA2_CHANNEL1);
         attempt_tail_valid[index] = true;
       }
+      // Observation complete (t1, DMA flags, tail): now finalise
+      // the attempt timing and aggregate T3/T4.
+      extra->t0_delta = extra_start_cycle - entry_cycle;
+      if (analog_mux_additional_observation_attempts == 0u) {
+        extra_start_delta_cycles = extra_start_cycle - first_t0_cycle;
+      }
       total_count = index + 1u;
       analog_mux_additional_observation_attempts++;
+      ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
+                             extra_start_cycle - decision_cycle);
       ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T4_EXTRA_OBS,
                              extra->t1_delta - extra->t0_delta);
       ANALOG_MUX_PROFILE_EXTRA_ATTEMPT(extra->t1_delta - extra->t0_delta);
@@ -2697,10 +2751,10 @@ static void analog_mux_dma_isr(void) {
       (gpio_fdt ? MUX_DMA_FLAGBIT_TC : 0u) |
       (gpio_error_at_judgement ? MUX_DMA_FLAGBIT_DTERR : 0u);
 
-  ANALOG_MUX_PROFILE_SET(
-      MUX_DMA_PROFILE_T5_BUILD,
-      board_cycle_count() -
-          (entry_cycle + analog_mux_ext_scratch[total_count - 1u].t1_delta));
+  ANALOG_MUX_PROFILE_SET(MUX_DMA_PROFILE_T5_BUILD,
+                         board_cycle_count() -
+                             observation_processing_end_cycle);
+  (void)observation_processing_end_cycle;
   // Whole-interrupt premises that can only be checked after the
   // attempts: route still running, start_serial unchanged.
   analog_mux_phase_context.attempt_count = legacy_count;
@@ -2881,9 +2935,8 @@ static void analog_mux_dma_isr(void) {
 #endif
     analog_dma_error_count++;
     analog_fault_pending = true;
-    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
-    mux_dma_phase_note_isr_time(
-        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+    (void)analog_mux_isr_exit(
+        entry_cycle, entry_to_first_gpio_cycles,
         fault_pending_entry ? MUX_DMA_PHASE_PATH_SECONDARY_FAULT
                             : MUX_DMA_PHASE_PATH_FIRST_FAULT,
         analog_mux_additional_observation_attempts > 0u);
@@ -2969,9 +3022,8 @@ publish_guard_fault:
     mux_dma_note_fault(fault);
     analog_dma_error_count++;
     analog_fault_pending = true;
-    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
-    mux_dma_phase_note_isr_time(
-        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+    (void)analog_mux_isr_exit(
+        entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
         analog_mux_additional_observation_attempts > 0u);
     return;
@@ -3005,18 +3057,15 @@ publish_guard_fault:
     mux_dma_discard_staged();
     analog_mux_initial_ht_held_count++;
     analog_mux_initial_ht_held = true;
-    analog_mux_prev_good_update(entry_cycle,
-                                board_cycle_count() - entry_cycle,
-                                half_flag, progressed,
-                                publish_adc_remaining,
-                                publish_gpio_normalized, pins, timer_count,
-                                attempt_count);
+    analog_mux_prev_good_prepare(entry_cycle, half_flag, progressed,
+                                 publish_adc_remaining,
+                                 publish_gpio_normalized, pins,
+                                 timer_count, attempt_count);
     ANALOG_MUX_NOTE_COMPARISON(&note);
-    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
-    mux_dma_phase_note_isr_time(
-        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+    analog_mux_prev_good_set_isr_cycles(analog_mux_isr_exit(
+        entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_INITIAL_HT_HELD,
-        analog_mux_additional_observation_attempts > 0u);
+        analog_mux_additional_observation_attempts > 0u));
     return;
   }
   // Actual publish ground, distinct from the comparison
@@ -3044,9 +3093,8 @@ publish_guard_fault:
     note.outcome_fault = true;
     note.legacy_accepted = false;
     ANALOG_MUX_NOTE_COMPARISON(&note);
-    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
-    mux_dma_phase_note_isr_time(
-        board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
+    (void)analog_mux_isr_exit(
+        entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
         analog_mux_additional_observation_attempts > 0u);
     return;
@@ -3054,20 +3102,21 @@ publish_guard_fault:
   ANALOG_MUX_NOTE_COMPARISON(&note);
   adc_initialized = true;
   analog_mux_initial_ht_held = false;
-  const uint32_t elapsed = board_cycle_count() - entry_cycle;
+  // Previous-state preparation before profile aggregation/exit
+  // sampling (Fix1 F2); only storing the exit time remains after.
+  analog_mux_prev_good_prepare(entry_cycle, half_flag, progressed,
+                               publish_adc_remaining,
+                               publish_gpio_normalized, pins, timer_count,
+                               attempt_count);
+  analog_mux_prev_phase_update(half_flag);
+  const uint32_t elapsed = analog_mux_isr_exit(
+      entry_cycle, entry_to_first_gpio_cycles,
+      MUX_DMA_PHASE_PATH_NORMAL_PUBLISH,
+      analog_mux_additional_observation_attempts > 0u);
   if (elapsed > mux_dma_state.max_isr_cycles) {
     mux_dma_state.max_isr_cycles = elapsed;
   }
-  ANALOG_MUX_PROFILE_FINISH(entry_cycle);
-  mux_dma_phase_note_isr_time(
-      elapsed, entry_to_first_gpio_cycles,
-      MUX_DMA_PHASE_PATH_NORMAL_PUBLISH,
-      analog_mux_additional_observation_attempts > 0u);
-  analog_mux_prev_good_update(entry_cycle, elapsed, half_flag,
-                              progressed, publish_adc_remaining,
-                              publish_gpio_normalized, pins, timer_count,
-                              attempt_count);
-  analog_mux_prev_phase_update(half_flag);
+  analog_mux_prev_good_set_isr_cycles(elapsed);
 }
 
 void DMA2_Channel1_IRQHandler(void) {

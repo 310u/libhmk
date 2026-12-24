@@ -13,7 +13,8 @@
 // op10_unavailable, old_fw, query_fail, query_invalid,
 // reset_before_op12, reset_mid_op13, retry_mixed,
 // adc_sequence_regression, adc_half_mismatch, retry_follow,
-// reset_before_op14, reset_mid_op15.
+// reset_before_op14, reset_mid_op15, unexpected_extra_follow,
+// profile_anomaly.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -631,16 +632,115 @@ static void scenario_retry_follow(void) {
   // One profile sample so the segment fields are exercised when
   // the harness is built with the profile flag; in the normal
   // harness build profile_enabled stays 0 and they read null.
+  // Segments T0..T10 sum to 6600; finalize derives T11 = 1200
+  // for the 7800 profile total (Fix1 F1 exclusive accounting).
 #if MUX_DMA_PHASE_PROFILE_ENABLED
   mux_dma_phase_profile_sample_t sample;
   memset(&sample, 0, sizeof(sample));
-  sample.segment_valid_mask = (1u << MUX_DMA_PROFILE_SEGMENT_COUNT) - 1u;
-  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T11_OTHER) - 1u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_T11_OTHER; i++) {
     sample.segments[i] = 100u * (i + 1u);
   }
   sample.extra_attempt_count = 1u;
   sample.extra_attempt_max_cycles = 500u;
-  sample.total_cycles = 7800u;
+  if (!mux_dma_phase_profile_finalize(&sample, 7800u)) {
+    exit(28);
+  }
+  mux_dma_phase_note_profile(&sample);
+#endif
+}
+
+// B1.3 Fix1 F4: pre judgement accepted (not requested) but an
+// extra attempt ran, so executed=0, unexpected_extra=1 and the
+// next ISR is still a retry follow (follow_count=1).  Generated
+// through the common note aggregation, never by setting counters.
+static void scenario_unexpected_extra_follow(void) {
+  setup(false);
+  set_attempt(0u, 1000u, 1128u, 106u, 8u, 0u, 200u, 260u);
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t pre;
+  mux_dma_phase_select(&context, attempts, &pre);
+  if (!pre.accepted) {
+    exit(29);
+  }
+  set_attempt(1u, 1200u, 1328u, 106u, 8u, 0u, 300u, 360u);
+  mux_dma_phase_selection_t post;
+  mux_dma_phase_select(&context, attempts, &post);
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  const mux_dma_phase_note_t retry_note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 900u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 128u,
+      .additional_observation_recovered = false,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .early_cause_bits = MUX_DMA_EARLY_BIT_STABLE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 168u,
+      .extra_start_delta_cycles = 200u,
+  };
+  mux_dma_phase_note_comparison(&retry_note);
+  mux_dma_phase_note_isr_time(9000u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, true);
+  setup(true);
+  set_attempt(0u, 20000u, 20128u, 49u, 8u, 0u, 1751u, 1807u);
+  context.attempt_count = 1u;
+  mux_dma_phase_select(&context, attempts, &post);
+  pre = post;
+  const mux_dma_phase_note_t follow_note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 19900u,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 168u,
+      .extra_start_delta_cycles = UINT32_MAX,
+  };
+  mux_dma_phase_note_comparison(&follow_note);
+  mux_dma_phase_note_isr_time(8000u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, false);
+}
+
+// B1.3 Fix1 F1: one valid profile sample plus one synthetic
+// over-accounted sample (old T2/T5 overlap shape).  The anomaly
+// must be excluded from segment aggregates and counted.
+static void scenario_profile_anomaly(void) {
+  scenario_retry_follow();
+#if MUX_DMA_PHASE_PROFILE_ENABLED
+  mux_dma_phase_profile_sample_t sample;
+  memset(&sample, 0, sizeof(sample));
+  sample.extra_attempt_max_cycles = UINT32_MAX;
+  sample.segments[MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION] = 390u;
+  sample.segments[MUX_DMA_PROFILE_T5_BUILD] = 2190u;
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION) |
+      (1u << MUX_DMA_PROFILE_T5_BUILD);
+  if (mux_dma_phase_profile_finalize(&sample, 2500u)) {
+    exit(30);
+  }
   mux_dma_phase_note_profile(&sample);
 #endif
 }
@@ -825,6 +925,10 @@ int main(int argc, char **argv) {
              strcmp(scenario_name, "reset_before_op14") == 0 ||
              strcmp(scenario_name, "reset_mid_op15") == 0) {
     scenario_retry_follow();
+  } else if (strcmp(scenario_name, "unexpected_extra_follow") == 0) {
+    scenario_unexpected_extra_follow();
+  } else if (strcmp(scenario_name, "profile_anomaly") == 0) {
+    scenario_profile_anomaly();
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
     scenario_step0_confirmed();

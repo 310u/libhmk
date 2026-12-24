@@ -4325,6 +4325,263 @@ static void test_b13_profile_aggregation(void) {
   }
 }
 
+// --- B1.3 Fix1 F1/F2/F3/F4 ----------------------------------------------
+
+// Mock-clock timeline through the same boundary finalisation the
+// ISR uses: segments are exclusive intervals, T5 starts at the
+// early-processing end (never the final t1), T11 is the residual.
+static void test_b13fix1_profile_boundaries(void) {
+  // Doc example, legacy 1 / extra 0: entry 0, first obs 200..310,
+  // decision sampling 700, decision end 1400, build done 2500.
+  // Old code gave T5 = 2500-310 = 2190 (T2 counted twice).
+  mux_dma_phase_profile_sample_t sample;
+  memset(&sample, 0, sizeof(sample));
+  sample.extra_attempt_max_cycles = UINT32_MAX;
+  sample.segments[MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS] = 200u;
+  sample.segments[MUX_DMA_PROFILE_T1_LEGACY_OBS] = 110u;
+  sample.segments[MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION] = 390u;
+  sample.segments[MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA] = 700u;
+  sample.segments[MUX_DMA_PROFILE_T5_BUILD] = 1100u;
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS) |
+      (1u << MUX_DMA_PROFILE_T1_LEGACY_OBS) |
+      (1u << MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION) |
+      (1u << MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA) |
+      (1u << MUX_DMA_PROFILE_T5_BUILD);
+  TEST_ASSERT_TRUE(mux_dma_phase_profile_finalize(&sample, 2500u));
+  TEST_ASSERT_FALSE(sample.over_accounted);
+  TEST_ASSERT_EQUAL_UINT32(2500u, sample.accounted_cycles);
+  TEST_ASSERT_EQUAL_UINT32(0u,
+                           sample.segments[MUX_DMA_PROFILE_T11_OTHER]);
+
+  // Legacy 2 / extra 0 and legacy 3 / extra 0, legacy 1 / extra 1,
+  // legacy 1 / extra 2, legacy 2 / extra 1: T3/T4 accumulate
+  // without overlap and the valid segments sum to the total.
+  const struct {
+    uint32_t t1, t3, t4, total;
+    bool extra;
+  } cases[] = {
+      {300u, 500u, 0u, 4000u, false},   // legacy 2, extra 0
+      {500u, 500u, 0u, 4200u, false},   // legacy 3, extra 0
+      {110u, 600u, 184u, 4500u, true},  // legacy 1, extra 1
+      {110u, 900u, 368u, 5000u, true},  // legacy 1, extra 2
+      {300u, 600u, 184u, 4700u, true},  // legacy 2, extra 1
+  };
+  for (uint32_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    memset(&sample, 0, sizeof(sample));
+    sample.extra_attempt_max_cycles = UINT32_MAX;
+    sample.segments[MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS] = 200u;
+    sample.segments[MUX_DMA_PROFILE_T1_LEGACY_OBS] = cases[c].t1;
+    sample.segments[MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION] = 390u;
+    sample.segments[MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA] = cases[c].t3;
+    sample.segments[MUX_DMA_PROFILE_T5_BUILD] = 1100u;
+    sample.segment_valid_mask =
+        (1u << MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS) |
+        (1u << MUX_DMA_PROFILE_T1_LEGACY_OBS) |
+        (1u << MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION) |
+        (1u << MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA) |
+        (1u << MUX_DMA_PROFILE_T5_BUILD);
+    if (cases[c].extra) {
+      sample.segments[MUX_DMA_PROFILE_T4_EXTRA_OBS] = cases[c].t4;
+      sample.segment_valid_mask |= 1u << MUX_DMA_PROFILE_T4_EXTRA_OBS;
+    }
+    TEST_ASSERT_TRUE(
+        mux_dma_phase_profile_finalize(&sample, cases[c].total));
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+      if ((sample.segment_valid_mask & (1u << i)) != 0u) {
+        sum += sample.segments[i];
+      }
+    }
+    TEST_ASSERT_EQUAL_UINT32(cases[c].total, sum);
+  }
+
+  // Deadline break: T3 ends at the gate sample, T4 unacquired.
+  memset(&sample, 0, sizeof(sample));
+  sample.extra_attempt_max_cycles = UINT32_MAX;
+  sample.segments[MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS] = 100u;
+  sample.segments[MUX_DMA_PROFILE_T1_LEGACY_OBS] = 128u;
+  sample.segments[MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION] = 200u;
+  sample.segments[MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA] = 1516u;
+  sample.segments[MUX_DMA_PROFILE_T5_BUILD] = 900u;
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS) |
+      (1u << MUX_DMA_PROFILE_T1_LEGACY_OBS) |
+      (1u << MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION) |
+      (1u << MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA) |
+      (1u << MUX_DMA_PROFILE_T5_BUILD);
+  TEST_ASSERT_TRUE(mux_dma_phase_profile_finalize(&sample, 4000u));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, sample.segment_valid_mask &
+              (1u << MUX_DMA_PROFILE_T4_EXTRA_OBS));
+
+  // DMA-anomaly early end: only executed segments are valid.
+  memset(&sample, 0, sizeof(sample));
+  sample.extra_attempt_max_cycles = UINT32_MAX;
+  sample.segments[MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS] = 100u;
+  sample.segments[MUX_DMA_PROFILE_T1_LEGACY_OBS] = 128u;
+  sample.segments[MUX_DMA_PROFILE_T9_DIAGNOSTICS] = 800u;
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS) |
+      (1u << MUX_DMA_PROFILE_T1_LEGACY_OBS) |
+      (1u << MUX_DMA_PROFILE_T9_DIAGNOSTICS);
+  TEST_ASSERT_TRUE(mux_dma_phase_profile_finalize(&sample, 3000u));
+  TEST_ASSERT_EQUAL_UINT32(1972u,
+                           sample.segments[MUX_DMA_PROFILE_T11_OTHER]);
+
+  // Cycle-counter wrap: unsigned differences stay exact.
+  TEST_ASSERT_EQUAL_UINT32(
+      2500u, mux_dma_phase_isr_elapsed_cycles(0xFFFFFF00u,
+                                              0xFFFFFF00u + 2500u));
+
+  // Synthetic over-accounting: detectable, T11 invalid, sample
+  // excluded from aggregates and counted as an anomaly.
+  memset(&sample, 0, sizeof(sample));
+  sample.extra_attempt_max_cycles = UINT32_MAX;
+  sample.segments[MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION] = 390u;
+  sample.segments[MUX_DMA_PROFILE_T5_BUILD] = 2190u; // old overlap
+  sample.segment_valid_mask =
+      (1u << MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION) |
+      (1u << MUX_DMA_PROFILE_T5_BUILD);
+  TEST_ASSERT_FALSE(mux_dma_phase_profile_finalize(&sample, 2500u));
+  TEST_ASSERT_TRUE(sample.over_accounted);
+  TEST_ASSERT_EQUAL_UINT32(2580u, sample.accounted_cycles);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, sample.segment_valid_mask & (1u << MUX_DMA_PROFILE_T11_OTHER));
+  mux_dma_phase_note_profile(&sample);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_profile_anomaly_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_profile_isr_count);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, mux_dma_state.phase_profile_segment_count
+              [MUX_DMA_PROFILE_T5_BUILD]);
+  // A directly supplied over-accounted sample is caught too.
+  sample.over_accounted = false;
+  sample.total_cycles = 2500u;
+  mux_dma_phase_note_profile(&sample);
+  TEST_ASSERT_EQUAL_UINT32(2u, mux_dma_state.phase_profile_anomaly_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_dma_state.phase_profile_isr_count);
+}
+
+// F2: exit-time budget judgement (profile total never decides),
+// route counters update once, retry/follow prev ISR = exit time.
+static void test_b13fix1_isr_exit_time(void) {
+  const struct {
+    uint32_t before_aggregation;
+    uint32_t aggregation;
+    bool over;
+  } cases[] = {
+      {13000u, 1000u, false}, {15000u, 551u, false},
+      {15000u, 552u, true},   {15000u, 1000u, true},
+      {16000u, 1000u, true},
+  };
+  for (uint32_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    const uint32_t exit_elapsed =
+        cases[c].before_aggregation + cases[c].aggregation;
+    TEST_ASSERT_EQUAL(cases[c].over,
+                      mux_dma_phase_isr_over_period(exit_elapsed));
+  }
+  TEST_ASSERT_FALSE(mux_dma_phase_isr_over_period(15550u));
+  TEST_ASSERT_FALSE(mux_dma_phase_isr_over_period(15551u));
+  TEST_ASSERT_TRUE(mux_dma_phase_isr_over_period(15552u));
+  TEST_ASSERT_TRUE(mux_dma_phase_isr_over_period(15553u));
+  // Wrap-safe exit elapsed.
+  TEST_ASSERT_EQUAL_UINT32(
+      15552u, mux_dma_phase_isr_elapsed_cycles(0xFFFFFF00u,
+                                               0xFFFFFF00u + 15552u));
+
+  // Each route counts once; over-period uses the exit value on
+  // normal, held and fault routes alike.
+  mux_dma_phase_note_isr_time(15551u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, false);
+  mux_dma_phase_note_isr_time(15552u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, true);
+  mux_dma_phase_note_isr_time(16000u, 300u,
+                              MUX_DMA_PHASE_PATH_INITIAL_HT_HELD, false);
+  mux_dma_phase_note_isr_time(17000u, 300u,
+                              MUX_DMA_PHASE_PATH_FIRST_FAULT, false);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_dma_state.phase_path_counts
+              [MUX_DMA_PHASE_PATH_NORMAL_PUBLISH]);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, mux_dma_state.phase_path_over_period
+              [MUX_DMA_PHASE_PATH_NORMAL_PUBLISH]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_dma_state.phase_path_over_period
+              [MUX_DMA_PHASE_PATH_COMPARISON_RETRY]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_dma_state.phase_path_over_period
+              [MUX_DMA_PHASE_PATH_INITIAL_HT_HELD]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_dma_state.phase_path_over_period
+              [MUX_DMA_PHASE_PATH_FIRST_FAULT]);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_dma_state.phase_retry_isr_count);
+  TEST_ASSERT_EQUAL_UINT32(15552u,
+                           mux_dma_state.phase_retry_isr_max_cycles);
+  TEST_ASSERT_EQUAL_UINT32(17000u, mux_dma_state.phase_max_isr_cycles);
+}
+
+// F3 start gate boundaries (the ISR gate itself; profile ON/OFF
+// share this exact function and sample, aggregation moved after
+// the observation in analog.c).
+static void test_b13fix1_start_gate(void) {
+  test_phase_setup(false);
+  const uint32_t first_t0 = 0xFFFFFF00u;
+  TEST_ASSERT_FALSE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, first_t0, first_t0 + 1944u));
+  TEST_ASSERT_TRUE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, first_t0, first_t0 + 1943u));
+  TEST_ASSERT_TRUE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, first_t0, first_t0 + 1700u));
+  TEST_ASSERT_FALSE(mux_dma_phase_additional_observation_allowed(
+      &test_phase_config, first_t0, first_t0 + 1945u));
+}
+
+// F4 firmware side: unexpected_extra still arms retry-follow, so
+// follow_count can equal executed(0) + unexpected_extra(1).
+static void test_b13fix1_unexpected_extra_follow(void) {
+  static uint32_t normal[MUX_DMA_FP_FIELDS];
+  static uint32_t retry[MUX_DMA_PR_FIELDS];
+  static uint32_t b13[MUX_DMA_PB_FIELDS];
+  mux_dma_phase_selection_t pre;
+  mux_dma_phase_selection_t post;
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+
+  // Stable legacy attempt (pre accepted: not requested) but an
+  // extra attempt ran -> unexpected_extra, follow armed.
+  test_phase_setup(false);
+  test_phase_set_attempt(0u, 1000u, 1128u, 106u, 8u, 0u, 200u, 260u);
+  test_phase_context.attempt_count = 1u;
+  mux_dma_phase_select(&test_phase_context, test_phase_attempts, &pre);
+  TEST_ASSERT_TRUE(pre.accepted);
+  test_phase_set_attempt(1u, 1200u, 1328u, 106u, 8u, 0u, 300u, 360u);
+  test_phase_context.attempt_count = 2u;
+  mux_dma_phase_select(&test_phase_context, test_phase_attempts, &post);
+  test_b12_note(true, false, &pre, &post, 1u, 1u,
+                MUX_DMA_EARLY_STOP_STABLE, MUX_DMA_EARLY_BIT_STABLE);
+  mux_dma_phase_note_isr_time(9000u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, true);
+  // Follow ISR, same serial.
+  test_phase_setup(true);
+  test_phase_set_attempt(0u, 20000u, 20128u, 49u, 8u, 0u, 1751u, 1807u);
+  test_phase_context.attempt_count = 1u;
+  mux_dma_phase_select(&test_phase_context, test_phase_attempts, &post);
+  pre = post;
+  test_b12_note(true, false, &pre, &post, 1u, 0u,
+                MUX_DMA_EARLY_STOP_STABLE, MUX_DMA_EARLY_BIT_STABLE);
+  mux_dma_phase_note_isr_time(8000u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, false);
+
+  const uint32_t id = test_phase_snapshot_fields(normal);
+  TEST_ASSERT_TRUE(test_phase_retry_fields(retry, id));
+  TEST_ASSERT_TRUE(test_phase_b13_fields(b13, id));
+  TEST_ASSERT_EQUAL_UINT32(0u, retry[MUX_DMA_PR_REQUESTED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, retry[MUX_DMA_PR_EXECUTED]);
+  TEST_ASSERT_EQUAL_UINT32(1u, retry[MUX_DMA_PR_UNEXPECTED_EXTRA]);
+  TEST_ASSERT_EQUAL_UINT32(1u, b13[MUX_DMA_PB_RETRY_FOLLOW_COUNT]);
+}
+
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_scr_masks);
@@ -4385,5 +4642,9 @@ int main(void) {
   RUN_TEST(test_b13_equivalence);
   RUN_TEST(test_b13_retry_follow);
   RUN_TEST(test_b13_profile_aggregation);
+  RUN_TEST(test_b13fix1_profile_boundaries);
+  RUN_TEST(test_b13fix1_isr_exit_time);
+  RUN_TEST(test_b13fix1_start_gate);
+  RUN_TEST(test_b13fix1_unexpected_extra_follow);
   return UNITY_END();
 }

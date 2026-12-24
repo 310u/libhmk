@@ -2193,13 +2193,67 @@ static void mux_dma_phase_note_follow(mux_dma_state_t *state,
   }
 }
 
+bool mux_dma_phase_profile_finalize(
+    mux_dma_phase_profile_sample_t *sample,
+    uint32_t profile_total_cycles) {
+  if (sample == NULL) {
+    return false;
+  }
+  uint64_t accounted = 0u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_T11_OTHER; i++) {
+    if ((sample->segment_valid_mask & (1u << i)) != 0u) {
+      accounted += sample->segments[i];
+    }
+  }
+  sample->accounted_cycles =
+      accounted > UINT32_MAX ? UINT32_MAX : (uint32_t)accounted;
+  sample->total_cycles = profile_total_cycles;
+  sample->over_accounted = accounted > profile_total_cycles;
+  if (sample->over_accounted) {
+    // Detectable anomaly, never a clamped residual: T11 stays
+    // invalid and note_profile excludes the whole sample.
+    sample->segment_valid_mask &= ~(1u << MUX_DMA_PROFILE_T11_OTHER);
+    sample->segments[MUX_DMA_PROFILE_T11_OTHER] = 0u;
+    return false;
+  }
+  sample->segments[MUX_DMA_PROFILE_T11_OTHER] =
+      profile_total_cycles - (uint32_t)accounted;
+  sample->segment_valid_mask |= 1u << MUX_DMA_PROFILE_T11_OTHER;
+  return true;
+}
+
+uint32_t mux_dma_phase_isr_elapsed_cycles(uint32_t entry_cycle,
+                                          uint32_t exit_cycle) {
+  return exit_cycle - entry_cycle;
+}
+
+bool mux_dma_phase_isr_over_period(uint32_t isr_elapsed_cycles) {
+  // One frame period at the proven configuration (8 * 1944).
+  return isr_elapsed_cycles >=
+         MUX_DMA_STEPS * MUX_DMA_PHASE_PROVEN_PERIOD_N;
+}
+
 void mux_dma_phase_note_profile(
     const mux_dma_phase_profile_sample_t *sample) {
   if (sample == NULL) {
     return;
   }
+  // Re-derive the accounting here as well so a directly supplied
+  // over-accounted sample (host tests, future callers) is caught
+  // even without a prior finalize.
+  uint64_t accounted = 0u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_T11_OTHER; i++) {
+    if ((sample->segment_valid_mask & (1u << i)) != 0u) {
+      accounted += sample->segments[i];
+    }
+  }
   mux_dma_state_t *state = &mux_dma_state;
   mux_dma_phase_agg_begin();
+  if (sample->over_accounted || accounted > sample->total_cycles) {
+    state->phase_profile_anomaly_count++;
+    mux_dma_phase_agg_end();
+    return;
+  }
   state->phase_profile_isr_count++;
   for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
     if ((sample->segment_valid_mask & (1u << i)) == 0u) {
@@ -2400,9 +2454,9 @@ void mux_dma_phase_note_isr_time(uint32_t elapsed_cycles,
     if (elapsed_cycles > mux_dma_state.phase_path_max_cycles[path]) {
       mux_dma_state.phase_path_max_cycles[path] = elapsed_cycles;
     }
-    // One frame period at the proven configuration (8 * 1944).
-    if (elapsed_cycles >=
-        MUX_DMA_STEPS * MUX_DMA_PHASE_PROVEN_PERIOD_N) {
+    // Period budget on the ISR exit time (Fix1 F2), never on
+    // the profile total alone.
+    if (mux_dma_phase_isr_over_period(elapsed_cycles)) {
       mux_dma_state.phase_path_over_period[path]++;
     }
   }
@@ -3768,9 +3822,16 @@ static void mux_dma_phase_assemble_b13(mux_dma_state_t *state,
   MUX_DMA_PB_SET(MUX_DMA_PB_COMPARISON_RETRY_ENABLED,
                  HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
   // Segment fields only when the profile was compiled in and at
-  // least one ISR was profiled; otherwise they stay unmeasured
-  // (valid-mask clear), never zero-filled measurements.  A segment
-  // that never executed keeps its fields unmeasured too.
+  // least one valid ISR was profiled; otherwise they stay
+  // unmeasured (valid-mask clear), never zero-filled
+  // measurements.  A segment that never executed keeps its
+  // fields unmeasured too.  profile_isr_count itself is a
+  // measured counter in the profile build even when it is 0
+  // (e.g. every sample so far was an accounting anomaly).
+  if (MUX_DMA_PHASE_PROFILE_ENABLED) {
+    MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_ISR_COUNT,
+                   state->phase_profile_isr_count);
+  }
   if (MUX_DMA_PHASE_PROFILE_ENABLED &&
       state->phase_profile_isr_count > 0u) {
     for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
@@ -3791,8 +3852,6 @@ static void mux_dma_phase_assemble_b13(mux_dma_state_t *state,
     }
     MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_MAX_ISR_TOTAL_CYCLES,
                    state->phase_profile_max_isr_total_cycles);
-    MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_ISR_COUNT,
-                   state->phase_profile_isr_count);
     if (state->phase_profile_extra_attempt_total_count > 0u) {
       MUX_DMA_PB_SET(MUX_DMA_PB_EXTRA_ATTEMPT_MAX_CYCLES,
                      state->phase_profile_extra_attempt_max_cycles);
@@ -3827,6 +3886,18 @@ static void mux_dma_phase_assemble_b13(mux_dma_state_t *state,
   for (uint32_t i = 0u; i < 4u; i++) {
     MUX_DMA_PB_SET(MUX_DMA_PB_VALID_MASK_0 + i,
                    fields[MUX_DMA_PB_VALID_MASK_0 + i]);
+  }
+  if (MUX_DMA_PHASE_PROFILE_ENABLED) {
+    // Fix1 F1 anomaly count in the spare valid_mask_3 bits
+    // (layout unchanged; see mux_dma.h).  Saturating encoding.
+    const uint32_t anomaly =
+        state->phase_profile_anomaly_count >
+                MUX_DMA_PB_PROFILE_ANOMALY_COUNT_MAX
+            ? MUX_DMA_PB_PROFILE_ANOMALY_COUNT_MAX
+            : state->phase_profile_anomaly_count;
+    fields[MUX_DMA_PB_VALID_MASK_3] |=
+        MUX_DMA_PB_PROFILE_ANOMALY_PRESENT_BIT |
+        (anomaly << MUX_DMA_PB_PROFILE_ANOMALY_COUNT_SHIFT);
   }
 #undef MUX_DMA_PB_SET
 }
