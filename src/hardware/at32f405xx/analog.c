@@ -2136,7 +2136,12 @@ static void analog_mux_phase_context_build(
     bool dma1_error, bool dma2_error, bool fault_pending_entry,
     uint32_t start_serial_entry) {
   mux_dma_phase_context_t *context = &analog_mux_phase_context;
-  memset(context, 0, sizeof(*context));
+  // B1.3: fieldwise initialisation (no memset); every field is
+  // assigned here or overwritten by the ISR before selection.
+  context->attempt_count = 0u;
+  context->route_stopped_or_reconfigured = false;
+  context->start_serial_changed = false;
+  context->additional_observation_possible = false;
   context->config = &analog_mux_phase_config;
   context->half_flag = half_flag;
   context->full_flag = full_flag;
@@ -2264,8 +2269,109 @@ static uint32_t analog_mux_publish_guard(uint32_t start_serial_entry,
 // adc_before, attempt cnt = cnt_after, max 3 attempts, same break
 // condition) and alone controls publication; the new judgement is
 // recorded in the extension only.
+
+// B1.3 detailed ISR profile (MUX_DMA_PHASE_PROFILE_ENABLED only;
+// the normal comparison build carries no timestamp cost here).
+// Segments follow the actual ISR order and never overlap:
+//   T0 entry -> first observation start (t0 delta)
+//   T1 legacy observation (first t0 -> last legacy t1)
+//   T2 legacy end -> first early-decision sampling
+//   T3 decision sampling -> extra start, summed over extra attempts
+//   T4 extra observation, summed (per-attempt max kept separately)
+//   T5 final observation end -> context/packing/observation built
+//      (the no-extra final decision falls in here)
+//   T6 legacy evaluate
+//   T7 pre-extra select (the single B2 select in that build)
+//   T8 post-extra select additional work (extra attempts only)
+//   T9 diagnostics aggregation (note_comparison)
+//   T10 staging copy + first publish guard + commit store
+//   T11 residual: total (entry -> profile note) minus T0..T10,
+//      computed at finish so nothing is double-counted
+#if MUX_DMA_PHASE_PROFILE_ENABLED
+static mux_dma_phase_profile_sample_t analog_mux_profile_sample;
+static uint32_t analog_mux_profile_mark;
+
+static void analog_mux_profile_begin(void) {
+  analog_mux_profile_sample.segment_valid_mask = 0u;
+  analog_mux_profile_sample.extra_attempt_count = 0u;
+  analog_mux_profile_sample.extra_attempt_max_cycles = UINT32_MAX;
+  analog_mux_profile_sample.total_cycles = 0u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+    analog_mux_profile_sample.segments[i] = 0u;
+  }
+}
+
+static void analog_mux_profile_set(uint32_t segment, uint32_t cycles) {
+  analog_mux_profile_sample.segments[segment] = cycles;
+  analog_mux_profile_sample.segment_valid_mask |= 1u << segment;
+}
+
+static void analog_mux_profile_add(uint32_t segment, uint32_t cycles) {
+  if ((analog_mux_profile_sample.segment_valid_mask &
+       (1u << segment)) != 0u) {
+    analog_mux_profile_sample.segments[segment] += cycles;
+  } else {
+    analog_mux_profile_set(segment, cycles);
+  }
+}
+
+static void analog_mux_profile_finish(uint32_t entry_cycle) {
+  const uint32_t total = board_cycle_count() - entry_cycle;
+  uint32_t accounted = 0u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+    if (i != MUX_DMA_PROFILE_T11_OTHER &&
+        (analog_mux_profile_sample.segment_valid_mask &
+         (1u << i)) != 0u) {
+      accounted += analog_mux_profile_sample.segments[i];
+    }
+  }
+  analog_mux_profile_set(MUX_DMA_PROFILE_T11_OTHER,
+                         total > accounted ? total - accounted : 0u);
+  analog_mux_profile_sample.total_cycles = total;
+  mux_dma_phase_note_profile(&analog_mux_profile_sample);
+}
+
+#define ANALOG_MUX_PROFILE_BEGIN() analog_mux_profile_begin()
+#define ANALOG_MUX_PROFILE_MARK()                                              \
+  (analog_mux_profile_mark = board_cycle_count())
+#define ANALOG_MUX_PROFILE_ELAPSED(segment)                                    \
+  analog_mux_profile_add((segment),                                            \
+                         board_cycle_count() - analog_mux_profile_mark)
+#define ANALOG_MUX_PROFILE_SET(segment, cycles)                                \
+  analog_mux_profile_set((segment), (cycles))
+#define ANALOG_MUX_PROFILE_ADD(segment, cycles)                                \
+  analog_mux_profile_add((segment), (cycles))
+#define ANALOG_MUX_PROFILE_EXTRA_ATTEMPT(cycles)                               \
+  do {                                                                         \
+    analog_mux_profile_sample.extra_attempt_count++;                           \
+    if (analog_mux_profile_sample.extra_attempt_max_cycles == UINT32_MAX ||    \
+        (cycles) > analog_mux_profile_sample.extra_attempt_max_cycles) {       \
+      analog_mux_profile_sample.extra_attempt_max_cycles = (cycles);           \
+    }                                                                          \
+  } while (0)
+#define ANALOG_MUX_NOTE_COMPARISON(note)                                       \
+  do {                                                                         \
+    const uint32_t profile_note_start = board_cycle_count();                   \
+    mux_dma_phase_note_comparison(note);                                       \
+    analog_mux_profile_add(MUX_DMA_PROFILE_T9_DIAGNOSTICS,                     \
+                           board_cycle_count() - profile_note_start);          \
+  } while (0)
+#define ANALOG_MUX_PROFILE_FINISH(entry_cycle)                                 \
+  analog_mux_profile_finish(entry_cycle)
+#else
+#define ANALOG_MUX_PROFILE_BEGIN() ((void)0)
+#define ANALOG_MUX_PROFILE_MARK() ((void)0)
+#define ANALOG_MUX_PROFILE_ELAPSED(segment) ((void)0)
+#define ANALOG_MUX_PROFILE_SET(segment, cycles) ((void)0)
+#define ANALOG_MUX_PROFILE_ADD(segment, cycles) ((void)0)
+#define ANALOG_MUX_PROFILE_EXTRA_ATTEMPT(cycles) ((void)0)
+#define ANALOG_MUX_NOTE_COMPARISON(note) mux_dma_phase_note_comparison(note)
+#define ANALOG_MUX_PROFILE_FINISH(entry_cycle) ((void)0)
+#endif
+
 static void analog_mux_dma_isr(void) {
   const uint32_t entry_cycle = board_cycle_count();
+  ANALOG_MUX_PROFILE_BEGIN();
   const uint32_t dma1_sts_entry = DMA1->sts;
   const uint32_t dma2_sts_entry = DMA2->sts;
   const bool error_flag = (dma1_sts_entry & DMA1_DTERR1_FLAG) != 0u;
@@ -2351,7 +2457,10 @@ static void analog_mux_dma_isr(void) {
     // retryable attempt is re-observed.
     {
       mux_dma_phase_attempt_t probe;
-      memset(&probe, 0, sizeof(probe));
+      probe.flags_before = 0u;
+      probe.tail_cnt = 0u;
+      probe.tail_gpio = 0u;
+      probe.tail_valid = false;
       probe.t0_cycle = entry_cycle + analog_mux_ext_scratch[0].t0_delta;
       probe.t1_cycle = entry_cycle + attempt->t1_delta;
       probe.adc_before = attempt->adc_before;
@@ -2387,6 +2496,12 @@ static void analog_mux_dma_isr(void) {
   }
   const uint32_t legacy_count = attempt_count;
   total_count = legacy_count;
+  ANALOG_MUX_PROFILE_SET(MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS,
+                         analog_mux_ext_scratch[0].t0_delta);
+  ANALOG_MUX_PROFILE_SET(
+      MUX_DMA_PROFILE_T1_LEGACY_OBS,
+      analog_mux_ext_scratch[legacy_count - 1u].t1_delta -
+          analog_mux_ext_scratch[0].t0_delta);
 #if !HMK_MUX_DMA_ALLOW_ONE_STEP
   // B1.2 P0: early re-observation, immediately after the legacy loop
   // stops and before entry-interval aggregation, context build,
@@ -2412,32 +2527,29 @@ static void analog_mux_dma_isr(void) {
     first_t1_to_decision_cycles =
         decision_cycle -
         (entry_cycle + analog_mux_ext_scratch[0].t1_delta);
-    // Static scratch (DMA1 ISR only, no re-entry): keeps the ISR
-    // frame from growing by the input struct.
-    static mux_dma_early_input_t early_input;
+    ANALOG_MUX_PROFILE_SET(
+        MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION,
+        decision_cycle -
+            (entry_cycle +
+             analog_mux_ext_scratch[legacy_count - 1u].t1_delta));
+    // B1.3: invariant early-decision state is built once here;
+    // each iteration updates only the attempt count, the decision
+    // time and the route/serial premise (rechecked per decision).
+    // Static scratch (DMA1 ISR only, no re-entry) keeps the ISR
+    // frame from growing.
+    static mux_dma_early_state_t early_state;
+    mux_dma_early_state_init(
+        &early_state, &analog_mux_phase_config,
+        half_flag ? MUX_DMA_HALF_HALFWORDS : MUX_DMA_FRAME_HALFWORDS,
+        half_flag, full_flag, expected_half_entry, progressed, error_flag,
+        gpio_error_at_judgement, fault_pending_entry);
     for (;;) {
-      early_input = (mux_dma_early_input_t){
-          .config = &analog_mux_phase_config,
-          .boundary = half_flag ? MUX_DMA_HALF_HALFWORDS
-                                : MUX_DMA_FRAME_HALFWORDS,
-          .attempt_count = total_count,
-          .attempts = analog_mux_ext_scratch,
-          .flags_after = early_flags_after,
-          .half_flag = half_flag,
-          .full_flag = full_flag,
-          .expected_half = expected_half_entry,
-          .progressed = progressed,
-          .dma1_error = error_flag,
-          .dma2_error = gpio_error_at_judgement,
-          .fault_pending = fault_pending_entry,
-          .route_stopped_or_reconfigured =
-              !analog_mux_active || analog_mux_stopped,
-          .start_serial_changed =
-              analog_mux_start_serial != start_serial_entry,
-          .first_t0_cycle = first_t0_cycle,
-          .now_cycle = decision_cycle,
-      };
-      mux_dma_early_decide(&early_input, &early_decision);
+      mux_dma_early_decide_fast(
+          &early_state, analog_mux_ext_scratch, early_flags_after,
+          total_count,
+          (!analog_mux_active || analog_mux_stopped) ||
+              (analog_mux_start_serial != start_serial_entry),
+          decision_cycle - first_t0_cycle, &early_decision);
       early_action = early_decision.action;
       early_primary_cause = early_decision.primary_cause;
       early_cause_bits = early_decision.cause_bits;
@@ -2466,6 +2578,8 @@ static void analog_mux_dma_isr(void) {
         early_cause_bits |= MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START;
         break;
       }
+      ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
+                             extra_start_cycle - decision_cycle);
       mux_dma_ext_attempt_t *extra = &analog_mux_ext_scratch[index];
       extra->t0_delta = extra_start_cycle - entry_cycle;
       if (analog_mux_additional_observation_attempts == 0u) {
@@ -2492,6 +2606,9 @@ static void analog_mux_dma_isr(void) {
       }
       total_count = index + 1u;
       analog_mux_additional_observation_attempts++;
+      ANALOG_MUX_PROFILE_ADD(MUX_DMA_PROFILE_T4_EXTRA_OBS,
+                             extra->t1_delta - extra->t0_delta);
+      ANALOG_MUX_PROFILE_EXTRA_ATTEMPT(extra->t1_delta - extra->t0_delta);
       decision_cycle = board_cycle_count();
     }
     if (analog_mux_additional_observation_attempts > 0u) {
@@ -2525,7 +2642,6 @@ static void analog_mux_dma_isr(void) {
       flags_before = attempt->flags_after;
       mux_dma_phase_attempt_t *phase_attempt =
           &analog_mux_phase_scratch[i];
-      memset(phase_attempt, 0, sizeof(*phase_attempt));
       phase_attempt->t0_cycle = entry_cycle + attempt->t0_delta;
       phase_attempt->t1_cycle = entry_cycle + attempt->t1_delta;
       phase_attempt->adc_before = attempt->adc_before;
@@ -2547,7 +2663,6 @@ static void analog_mux_dma_isr(void) {
       first_gpio_pre_cycle - entry_cycle;
   // Static ISR scratch (no re-entry): keeps the ISR frame small.
   static mux_dma_observation_t observation;
-  memset(&observation, 0, sizeof(observation));
   observation.error_flag = error_flag;
   observation.half_flag = half_flag;
   observation.full_flag = full_flag;
@@ -2557,12 +2672,20 @@ static void analog_mux_dma_isr(void) {
   observation.adc_remaining = analog_mux_ext_scratch[0].adc_before;
   observation.compare_k = analog_mux_compare_k;
   observation.attempt_count = attempt_count;
-  for (uint32_t i = 0u; i < attempt_count; i++) {
-    observation.attempts[i].before =
-        analog_mux_ext_scratch[i].gpio_before;
-    observation.attempts[i].after = analog_mux_ext_scratch[i].gpio_after;
-    observation.attempts[i].odt = analog_mux_ext_scratch[i].odt;
-    observation.attempts[i].cnt = analog_mux_ext_scratch[i].cnt_after;
+  for (uint32_t i = 0u; i < 3u; i++) {
+    if (i < attempt_count) {
+      observation.attempts[i].before =
+          analog_mux_ext_scratch[i].gpio_before;
+      observation.attempts[i].after =
+          analog_mux_ext_scratch[i].gpio_after;
+      observation.attempts[i].odt = analog_mux_ext_scratch[i].odt;
+      observation.attempts[i].cnt = analog_mux_ext_scratch[i].cnt_after;
+    } else {
+      observation.attempts[i].before = 0u;
+      observation.attempts[i].after = 0u;
+      observation.attempts[i].odt = 0u;
+      observation.attempts[i].cnt = 0u;
+    }
   }
   const uint32_t adc_remaining = observation.adc_remaining;
   const uint32_t dma1_flags =
@@ -2574,6 +2697,10 @@ static void analog_mux_dma_isr(void) {
       (gpio_fdt ? MUX_DMA_FLAGBIT_TC : 0u) |
       (gpio_error_at_judgement ? MUX_DMA_FLAGBIT_DTERR : 0u);
 
+  ANALOG_MUX_PROFILE_SET(
+      MUX_DMA_PROFILE_T5_BUILD,
+      board_cycle_count() -
+          (entry_cycle + analog_mux_ext_scratch[total_count - 1u].t1_delta));
   // Whole-interrupt premises that can only be checked after the
   // attempts: route still running, start_serial unchanged.
   analog_mux_phase_context.attempt_count = legacy_count;
@@ -2582,11 +2709,19 @@ static void analog_mux_dma_isr(void) {
   analog_mux_phase_context.start_serial_changed =
       analog_mux_start_serial != start_serial_entry;
   static mux_dma_verdict_t verdict;
-  memset(&verdict, 0, sizeof(verdict));
+  // Same zero the memset produced (the B2 success path reads
+  // gpio_normalized / fault fields without an evaluate).
+  verdict.phase_ok = false;
+  verdict.fault_reason = MUX_DMA_FAULT_NONE;
+  verdict.detail_reason = MUX_DMA_DETAIL_NONE;
+  verdict.fail_mask = 0u;
+  verdict.gpio_normalized = 0u;
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
+  ANALOG_MUX_PROFILE_MARK();
   mux_dma_phase_select(&analog_mux_phase_context,
                        analog_mux_phase_scratch,
                        &analog_mux_phase_selection);
+  ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T7_PRE_SELECT);
   analog_mux_phase_pre_selection = analog_mux_phase_selection;
   // B1.1: a STEP0_COMPLETE candidate accepted by the comparison
   // judgement never publishes through the B2 one-step route; only
@@ -2604,10 +2739,14 @@ static void analog_mux_dma_isr(void) {
   if (judgement_fault) {
     // Legacy verdict on the fault path only (capture + comparison);
     // the B2 success path carries no double judgement.
+    ANALOG_MUX_PROFILE_MARK();
     mux_dma_evaluate(&observation, &verdict);
+    ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T6_LEGACY_JUDGE);
   }
 #else
+  ANALOG_MUX_PROFILE_MARK();
   mux_dma_evaluate(&observation, &verdict);
+  ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T6_LEGACY_JUDGE);
   analog_mux_phase_context.additional_observation_possible =
       verdict.fault_reason == MUX_DMA_FAULT_NONE && legacy_count < 3u;
   // B1.2: one context, same previous state, two evaluations.  The
@@ -2615,15 +2754,25 @@ static void analog_mux_dma_isr(void) {
   // post-extra selection sees legacy + extra.  With no extra
   // attempt the post result reuses the pre result.  Aggregation,
   // previous-state update and publish still happen at most once.
+  // B1.3: pre/post share one select cache; per-attempt
+  // classification, ADC-sequence validation and candidate
+  // continuity are computed once (equivalence with the reference
+  // mux_dma_phase_select is host-tested).
+  static mux_dma_phase_select_cache_t select_cache;
+  mux_dma_phase_select_cache_init(&select_cache);
   analog_mux_phase_context.attempt_count = legacy_count;
-  mux_dma_phase_select(&analog_mux_phase_context,
-                       analog_mux_phase_scratch,
-                       &analog_mux_phase_pre_selection);
+  ANALOG_MUX_PROFILE_MARK();
+  mux_dma_phase_select_cached(&analog_mux_phase_context,
+                              analog_mux_phase_scratch, &select_cache,
+                              &analog_mux_phase_pre_selection);
+  ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T7_PRE_SELECT);
   if (analog_mux_additional_observation_attempts > 0u) {
     analog_mux_phase_context.attempt_count = total_count;
-    mux_dma_phase_select(&analog_mux_phase_context,
-                         analog_mux_phase_scratch,
-                         &analog_mux_phase_selection);
+    ANALOG_MUX_PROFILE_MARK();
+    mux_dma_phase_select_cached(&analog_mux_phase_context,
+                                analog_mux_phase_scratch, &select_cache,
+                                &analog_mux_phase_selection);
+    ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T8_POST_SELECT);
     analog_mux_additional_observation_recovered =
         !analog_mux_phase_pre_selection.accepted &&
         analog_mux_phase_selection.accepted &&
@@ -2636,6 +2785,38 @@ static void analog_mux_dma_isr(void) {
   const bool judgement_fault =
       verdict.fault_reason != MUX_DMA_FAULT_NONE || analog_fault_pending;
 #endif
+  // B1.3: the comparison note is built once here; each outcome
+  // path adjusts only legacy_known / legacy_accepted /
+  // outcome_fault / legacy_verdict instead of rebuilding (and
+  // copying) the whole struct per path.
+  static mux_dma_phase_note_t note;
+  note.legacy_known = !HMK_MUX_DMA_ALLOW_ONE_STEP;
+  note.legacy_accepted = true;
+  note.outcome_fault = false;
+  note.legacy_verdict = &verdict;
+  note.context = &analog_mux_phase_context;
+  note.attempts = analog_mux_phase_scratch;
+  note.selection = &analog_mux_phase_selection;
+  note.entry_cycle = entry_cycle;
+  note.additional_observation_attempts =
+      analog_mux_additional_observation_attempts;
+  note.additional_observation_cycles =
+      analog_mux_additional_observation_cycles;
+  note.additional_observation_recovered =
+      analog_mux_additional_observation_recovered;
+  note.comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP;
+  note.pre_selection = &analog_mux_phase_pre_selection;
+  note.legacy_count = legacy_count;
+  note.early_action = early_action;
+  note.early_primary_cause = early_primary_cause;
+  note.early_cause_bits = early_cause_bits;
+  note.early_detail_reason = early_detail_reason;
+  note.entry_to_t0_cycles = analog_mux_ext_scratch[0].t0_delta;
+  note.t0_to_first_gpio_cycles =
+      entry_to_first_gpio_cycles - analog_mux_ext_scratch[0].t0_delta;
+  note.first_t1_to_decision_cycles = first_t1_to_decision_cycles;
+  note.decision_delta_cycles = decision_delta_cycles;
+  note.extra_start_delta_cycles = extra_start_delta_cycles;
   if (judgement_fault) {
     uint32_t fault;
     uint32_t detail;
@@ -2664,39 +2845,11 @@ static void analog_mux_dma_isr(void) {
       fail_mask |= MUX_DMA_FAIL_FAULT_PENDING;
     }
 #endif
-    static mux_dma_phase_note_t note;
-    note = (mux_dma_phase_note_t){
-        .legacy_known = true,
-        .legacy_accepted = verdict.fault_reason == MUX_DMA_FAULT_NONE &&
-                           !analog_fault_pending,
-        .outcome_fault = true,
-        .legacy_verdict = &verdict,
-        .context = &analog_mux_phase_context,
-        .attempts = analog_mux_phase_scratch,
-        .selection = &analog_mux_phase_selection,
-        .entry_cycle = entry_cycle,
-        .additional_observation_attempts =
-            analog_mux_additional_observation_attempts,
-        .additional_observation_cycles =
-            analog_mux_additional_observation_cycles,
-        .additional_observation_recovered =
-            analog_mux_additional_observation_recovered,
-        .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
-        .pre_selection = &analog_mux_phase_pre_selection,
-        .legacy_count = legacy_count,
-        .early_action = early_action,
-        .early_primary_cause = early_primary_cause,
-        .early_cause_bits = early_cause_bits,
-        .early_detail_reason = early_detail_reason,
-        .entry_to_t0_cycles = analog_mux_ext_scratch[0].t0_delta,
-        .t0_to_first_gpio_cycles =
-            entry_to_first_gpio_cycles -
-            analog_mux_ext_scratch[0].t0_delta,
-        .first_t1_to_decision_cycles = first_t1_to_decision_cycles,
-        .decision_delta_cycles = decision_delta_cycles,
-        .extra_start_delta_cycles = extra_start_delta_cycles,
-    };
-    mux_dma_phase_note_comparison(&note);
+    note.legacy_known = true;
+    note.legacy_accepted = verdict.fault_reason == MUX_DMA_FAULT_NONE &&
+                           !analog_fault_pending;
+    note.outcome_fault = true;
+    ANALOG_MUX_NOTE_COMPARISON(&note);
     const bool pending_only =
 #if HMK_MUX_DMA_ALLOW_ONE_STEP
         phase_publishable;
@@ -2728,6 +2881,7 @@ static void analog_mux_dma_isr(void) {
 #endif
     analog_dma_error_count++;
     analog_fault_pending = true;
+    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
     mux_dma_phase_note_isr_time(
         board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
         fault_pending_entry ? MUX_DMA_PHASE_PATH_SECONDARY_FAULT
@@ -2743,11 +2897,13 @@ static void analog_mux_dma_isr(void) {
   }
   const volatile uint16_t *completed =
       &analog_mux_frames[half_flag ? 0u : 1u][0][0];
+  ANALOG_MUX_PROFILE_MARK();
   mux_dma_stage_completed_half(completed);
   uint32_t post_flags = 0u;
   uint32_t guard_reason =
       analog_mux_publish_guard(start_serial_entry, &post_flags);
   const bool can_publish = mux_dma_can_publish(adc_initialized, half_flag);
+  ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T10_STAGE_PUBLISH);
   // B1.1 P1: first guard right after the staging copy (above); the
   // second guard runs at the commit point below, with no heavy
   // aggregation between it and the commit.  Aggregation is recorded
@@ -2768,38 +2924,11 @@ publish_guard_fault:
     analog_mux_phase_selection.accepted = false;
     analog_mux_phase_selection.reject_reason = guard_reason;
     analog_mux_phase_selection.global_reject = true;
-    static mux_dma_phase_note_t note;
-  note = (mux_dma_phase_note_t){
-        .legacy_known = true,
-        .legacy_accepted = false,
-        .outcome_fault = true,
-        .legacy_verdict = &post_verdict,
-        .context = &analog_mux_phase_context,
-        .attempts = analog_mux_phase_scratch,
-        .selection = &analog_mux_phase_selection,
-        .entry_cycle = entry_cycle,
-        .additional_observation_attempts =
-            analog_mux_additional_observation_attempts,
-        .additional_observation_cycles =
-            analog_mux_additional_observation_cycles,
-        .additional_observation_recovered =
-            analog_mux_additional_observation_recovered,
-        .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
-        .pre_selection = &analog_mux_phase_pre_selection,
-        .legacy_count = legacy_count,
-        .early_action = early_action,
-        .early_primary_cause = early_primary_cause,
-        .early_cause_bits = early_cause_bits,
-        .early_detail_reason = early_detail_reason,
-        .entry_to_t0_cycles = analog_mux_ext_scratch[0].t0_delta,
-        .t0_to_first_gpio_cycles =
-            entry_to_first_gpio_cycles -
-            analog_mux_ext_scratch[0].t0_delta,
-        .first_t1_to_decision_cycles = first_t1_to_decision_cycles,
-        .decision_delta_cycles = decision_delta_cycles,
-        .extra_start_delta_cycles = extra_start_delta_cycles,
-    };
-    mux_dma_phase_note_comparison(&note);
+    note.legacy_known = true;
+    note.legacy_accepted = false;
+    note.outcome_fault = true;
+    note.legacy_verdict = &post_verdict;
+    ANALOG_MUX_NOTE_COMPARISON(&note);
     uint32_t fault;
     uint32_t detail;
     uint32_t fail_mask;
@@ -2840,6 +2969,7 @@ publish_guard_fault:
     mux_dma_note_fault(fault);
     analog_dma_error_count++;
     analog_fault_pending = true;
+    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
     mux_dma_phase_note_isr_time(
         board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
@@ -2862,37 +2992,6 @@ publish_guard_fault:
     timer_count = selected->cnt_after;
   }
 #endif
-  static mux_dma_phase_note_t note;
-  note = (mux_dma_phase_note_t){
-      .legacy_known = !HMK_MUX_DMA_ALLOW_ONE_STEP,
-      .legacy_accepted = true,
-      .outcome_fault = false,
-      .legacy_verdict = &verdict,
-      .context = &analog_mux_phase_context,
-      .attempts = analog_mux_phase_scratch,
-      .selection = &analog_mux_phase_selection,
-      .entry_cycle = entry_cycle,
-      .additional_observation_attempts =
-          analog_mux_additional_observation_attempts,
-      .additional_observation_cycles =
-          analog_mux_additional_observation_cycles,
-      .additional_observation_recovered =
-          analog_mux_additional_observation_recovered,
-      .comparison_retry_enabled = !HMK_MUX_DMA_ALLOW_ONE_STEP,
-      .pre_selection = &analog_mux_phase_pre_selection,
-      .legacy_count = legacy_count,
-      .early_action = early_action,
-      .early_primary_cause = early_primary_cause,
-      .early_cause_bits = early_cause_bits,
-      .early_detail_reason = early_detail_reason,
-      .entry_to_t0_cycles = analog_mux_ext_scratch[0].t0_delta,
-      .t0_to_first_gpio_cycles =
-            entry_to_first_gpio_cycles -
-            analog_mux_ext_scratch[0].t0_delta,
-      .first_t1_to_decision_cycles = first_t1_to_decision_cycles,
-      .decision_delta_cycles = decision_delta_cycles,
-      .extra_start_delta_cycles = extra_start_delta_cycles,
-  };
   if (can_publish) {
     guard_reason = analog_mux_publish_guard(start_serial_entry, &post_flags);
     if (guard_reason != MUX_DMA_PHASE_REJECT_NONE) {
@@ -2912,7 +3011,8 @@ publish_guard_fault:
                                 publish_adc_remaining,
                                 publish_gpio_normalized, pins, timer_count,
                                 attempt_count);
-    mux_dma_phase_note_comparison(&note);
+    ANALOG_MUX_NOTE_COMPARISON(&note);
+    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
     mux_dma_phase_note_isr_time(
         board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_INITIAL_HT_HELD,
@@ -2930,32 +3030,35 @@ publish_guard_fault:
           !HMK_MUX_DMA_ALLOW_ONE_STEP, &analog_mux_phase_selection,
           HMK_MUX_DMA_ALLOW_ONE_STEP != 0,
           HMK_MUX_DMA_ALLOW_STEP0_COMPLETE != 0);
-  if (!mux_dma_commit_staged(publish_route,
-                             analog_mux_store_staged_frame, NULL)) {
+  ANALOG_MUX_PROFILE_MARK();
+  const bool committed = mux_dma_commit_staged(
+      publish_route, analog_mux_store_staged_frame, NULL);
+  ANALOG_MUX_PROFILE_ELAPSED(MUX_DMA_PROFILE_T10_STAGE_PUBLISH);
+  if (!committed) {
     // Staging was lost between guard and commit: fault, no partial
     // reader update, no generation or published increment.
     mux_dma_state.rejected_frames++;
     mux_dma_note_fault(MUX_DMA_FAULT_BOTH_FLAGS);
     analog_dma_error_count++;
     analog_fault_pending = true;
-    static mux_dma_phase_note_t fault_note;
-    fault_note = note;
-    fault_note.outcome_fault = true;
-    fault_note.legacy_accepted = false;
-    mux_dma_phase_note_comparison(&fault_note);
+    note.outcome_fault = true;
+    note.legacy_accepted = false;
+    ANALOG_MUX_NOTE_COMPARISON(&note);
+    ANALOG_MUX_PROFILE_FINISH(entry_cycle);
     mux_dma_phase_note_isr_time(
         board_cycle_count() - entry_cycle, entry_to_first_gpio_cycles,
         MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
         analog_mux_additional_observation_attempts > 0u);
     return;
   }
-  mux_dma_phase_note_comparison(&note);
+  ANALOG_MUX_NOTE_COMPARISON(&note);
   adc_initialized = true;
   analog_mux_initial_ht_held = false;
   const uint32_t elapsed = board_cycle_count() - entry_cycle;
   if (elapsed > mux_dma_state.max_isr_cycles) {
     mux_dma_state.max_isr_cycles = elapsed;
   }
+  ANALOG_MUX_PROFILE_FINISH(entry_cycle);
   mux_dma_phase_note_isr_time(
       elapsed, entry_to_first_gpio_cycles,
       MUX_DMA_PHASE_PATH_NORMAL_PUBLISH,

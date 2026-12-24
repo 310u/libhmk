@@ -40,6 +40,17 @@
 #error "HMK_MUX_DMA_ALLOW_STEP0_COMPLETE requires the C1 mux timer DMA build"
 #endif
 
+// Phase 3-C1.2 unit B1.3: detailed ISR segment profiling.  Default
+// OFF; only the dedicated _hw_dma_mux_profile env sets it to 1, so
+// the normal comparison build carries no profiling timestamps and
+// its segment fields stay unmeasured (valid-mask clear, never zero).
+#ifndef MUX_DMA_PHASE_PROFILE_ENABLED
+#define MUX_DMA_PHASE_PROFILE_ENABLED 0
+#endif
+#if MUX_DMA_PHASE_PROFILE_ENABLED && !HMK_ADC_MUX_TIMER_DMA
+#error "MUX_DMA_PHASE_PROFILE_ENABLED requires the C1 mux timer DMA build"
+#endif
+
 #define HMK_MUX_DMA_ENABLED (HMK_ADC_CLOCK_AUDIT || HMK_ADC_MUX_TIMER_DMA)
 
 #if HMK_ADC_MUX_TIMER_DMA && HMK_ADC_CLOCK_AUDIT
@@ -128,6 +139,13 @@
 // unsupported (never as zero counters).
 #define MUX_DMA_OP_PHASE_RETRY_SNAPSHOT 12u
 #define MUX_DMA_OP_PHASE_RETRY_PAGE 13u
+// Phase 3-C1.2 unit B1.3: ISR segment profile + retry-follow record.
+// Ops 14/15 were unused; ops 0-13 and every earlier record layout
+// are unchanged.  A firmware without these ops answers
+// COMMAND_UNKNOWN (255) to op 14, which the CLI reports as
+// unsupported (never as zero counters).
+#define MUX_DMA_OP_PHASE_B13_SNAPSHOT 14u
+#define MUX_DMA_OP_PHASE_B13_PAGE 15u
 #define MUX_DMA_FEATURE_SUPPORTED (1u << 0)
 #define MUX_DMA_FEATURE_SNAPSHOT (1u << 1)
 #define MUX_DMA_FEATURE_RESET (1u << 2)
@@ -142,6 +160,13 @@
 // fetches the retry record; old firmware without the bit is
 // reported as unsupported, never as zero counters.
 #define MUX_DMA_FEATURE_PHASE_RETRY (1u << 6)
+// Ops 14/15 (B1.3 profile + retry-follow record) are implemented.
+// The CLI checks this bit with the same read-only QUERY it already
+// makes for the retry record; old firmware without the bit is
+// reported as unsupported, never as zero counters.  Whether the
+// segment profile itself was compiled in is a record field
+// (profile_enabled), not a feature bit.
+#define MUX_DMA_FEATURE_PHASE_B13 (1u << 7)
 
 // Snapshot field indices (u32 LE each).  Frozen with the CLI.
 enum {
@@ -957,6 +982,37 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
                           const mux_dma_phase_attempt_t attempts[3],
                           mux_dma_phase_selection_t *selection);
 
+// B1.3: per-attempt evaluation cache so the post-extra selection
+// reuses the pre-extra classification / sequence validation /
+// candidate continuity check instead of repeating them (the 64-bit
+// continuity conversion included).  The cache is only valid for the
+// exact attempts[0..valid_count) and context it was filled with;
+// mux_dma_phase_select() above stays the reference implementation
+// and host tests prove the cached path equivalent field for field.
+typedef struct {
+  mux_dma_phase_attempt_result_t results[3];
+  uint32_t sequence_reject[3]; // per-attempt ADC sequence reject
+  uint32_t valid_count;        // attempts[0..valid_count) evaluated
+  // Candidate continuity outcome, keyed by attempt index.
+  uint32_t candidate_checked_attempt; // UINT32_MAX = none checked
+  uint32_t candidate_extra_reject;
+  uint32_t candidate_continuity_status;
+  bool candidate_continuity_values_valid;
+  int32_t candidate_expected_elapsed_ticks;
+  int32_t candidate_allowed_lo_ticks;
+  int32_t candidate_allowed_hi_ticks;
+} mux_dma_phase_select_cache_t;
+
+void mux_dma_phase_select_cache_init(mux_dma_phase_select_cache_t *cache);
+// Like mux_dma_phase_select, but attempts below cache->valid_count
+// are not re-classified.  Fills the cache up to the context attempt
+// count so a later call with more attempts (same context otherwise)
+// only evaluates the new ones.
+void mux_dma_phase_select_cached(const mux_dma_phase_context_t *context,
+                                 const mux_dma_phase_attempt_t attempts[3],
+                                 mux_dma_phase_select_cache_t *cache,
+                                 mux_dma_phase_selection_t *selection);
+
 // Entry-interval bucket: 0 <8 steps, 1 [8,9), 2 [9,10), 3 >=10 steps.
 uint32_t mux_dma_phase_interval_bucket(const mux_dma_phase_config_t *config,
                                        uint32_t interval_cycles);
@@ -1209,6 +1265,37 @@ typedef struct {
 void mux_dma_early_decide(const mux_dma_early_input_t *input,
                           mux_dma_early_decision_t *decision);
 
+// B1.3 lightweight early decision for the ISR: the invariant part
+// (config bounds, boundary, entry global premises) is prepared once
+// per interrupt, so each re-observation decision only scans the
+// attempts and the two premises that can still change (route /
+// start_serial).  Same decision logic as mux_dma_early_decide()
+// (shared core; host tests prove equivalence), without rebuilding
+// the input struct or re-deriving the entry premises per attempt.
+typedef struct {
+  uint32_t boundary;
+  uint32_t period_n;
+  uint32_t one_step_max_cycles;
+  uint32_t global_reason; // entry premises, MUX_DMA_PHASE_REJECT_*
+  bool valid;             // config present and valid
+} mux_dma_early_state_t;
+
+void mux_dma_early_state_init(mux_dma_early_state_t *state,
+                              const mux_dma_phase_config_t *config,
+                              uint32_t boundary, bool half_flag,
+                              bool full_flag, bool expected_half,
+                              bool progressed, bool dma1_error,
+                              bool dma2_error, bool fault_pending);
+// now_elapsed_cycles is now - first t0 (unsigned, wrap-safe);
+// attempts carry entry-relative t0/t1 deltas like the reference.
+void mux_dma_early_decide_fast(const mux_dma_early_state_t *state,
+                               const mux_dma_ext_attempt_t *attempts,
+                               const uint32_t *flags_after,
+                               uint32_t attempt_count,
+                               bool route_stopped_or_serial_changed,
+                               uint32_t now_elapsed_cycles,
+                               mux_dma_early_decision_t *decision);
+
 // Retry statistics main causes (skipped / unresolved), exclusive.
 enum {
   MUX_DMA_RETRY_MAIN_NONE = 0,
@@ -1408,6 +1495,113 @@ bool mux_dma_command_phase_retry_snapshot(uint8_t *payload);
 bool mux_dma_command_phase_retry_page(uint16_t page_index,
                                       uint32_t expected_snapshot_id,
                                       uint8_t *payload);
+
+// --- B1.3 ISR segment profile + retry-follow (ops 14/15) -----------
+// Segment ids in actual ISR order; segments never overlap and are
+// never double-counted.  T3/T4/T8 only execute on re-observation
+// interrupts, T10 only when staging/publish runs; per-segment
+// counts say how often each ran.  Independent segment maxima must
+// not be summed into one ISR time: the at_max_isr fields carry the
+// segment values of the single longest profiled ISR instead.
+// Cumulative cycles are 64-bit (lo/hi field pair) so they cannot
+// wrap inside a measurement window.
+enum {
+  MUX_DMA_PROFILE_T0_ENTRY_TO_FIRST_OBS = 0,
+  MUX_DMA_PROFILE_T1_LEGACY_OBS,
+  MUX_DMA_PROFILE_T2_OBS_END_TO_DECISION,
+  MUX_DMA_PROFILE_T3_DECISION_TO_EXTRA,
+  MUX_DMA_PROFILE_T4_EXTRA_OBS,
+  MUX_DMA_PROFILE_T5_BUILD,
+  MUX_DMA_PROFILE_T6_LEGACY_JUDGE,
+  MUX_DMA_PROFILE_T7_PRE_SELECT,
+  MUX_DMA_PROFILE_T8_POST_SELECT,
+  MUX_DMA_PROFILE_T9_DIAGNOSTICS,
+  MUX_DMA_PROFILE_T10_STAGE_PUBLISH,
+  MUX_DMA_PROFILE_T11_OTHER,
+  MUX_DMA_PROFILE_SEGMENT_COUNT,
+};
+
+typedef struct {
+  uint32_t segments[MUX_DMA_PROFILE_SEGMENT_COUNT];
+  uint32_t segment_valid_mask; // bit per executed segment
+  uint32_t total_cycles;       // entry -> profile note
+  uint32_t extra_attempt_max_cycles; // UINT32_MAX = no extra attempt
+  uint32_t extra_attempt_count;
+} mux_dma_phase_profile_sample_t;
+
+// Aggregate one profiled ISR.  Only called from the ISR in the
+// MUX_DMA_PHASE_PROFILE_ENABLED build; the aggregation itself is
+// always compiled so host tests cover it.
+void mux_dma_phase_note_profile(
+    const mux_dma_phase_profile_sample_t *sample);
+
+// B1.3 record (ops 14/15), versioned separately from the frozen
+// tables.  Profile segment fields are valid only when
+// profile_enabled=1 and at least one ISR was profiled; the
+// retry-follow counters are measured in every comparison build.
+// Retry-follow association: the interrupt immediately after a
+// re-observation ISR, same reset_id and start_serial, no
+// re-initialisation in between (a serial change or diagnostic
+// RESET breaks the association without counting).  Association is
+// correlation evidence, not proof of causation.
+#define MUX_DMA_PHASE_B13_AGG_VERSION 1u
+#define MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS 28u
+enum {
+  MUX_DMA_PB_VERSION = 0,
+  MUX_DMA_PB_BYTE_LENGTH,
+  MUX_DMA_PB_SNAPSHOT_ID,
+  MUX_DMA_PB_VALID_MASK_0,
+  MUX_DMA_PB_VALID_MASK_1,
+  MUX_DMA_PB_VALID_MASK_2,
+  MUX_DMA_PB_VALID_MASK_3,
+  MUX_DMA_PB_PROFILE_ENABLED,
+  MUX_DMA_PB_ALLOW_ONE_STEP,
+  MUX_DMA_PB_ALLOW_STEP0_COMPLETE,
+  MUX_DMA_PB_COMPARISON_RETRY_ENABLED,
+  // Per segment: count, max_cycles, cumulative_lo, cumulative_hi,
+  // at_max_isr_cycles.
+  MUX_DMA_PB_SEGMENTS,
+  MUX_DMA_PB_PROFILE_MAX_ISR_TOTAL_CYCLES =
+      MUX_DMA_PB_SEGMENTS + MUX_DMA_PROFILE_SEGMENT_COUNT * 5u,
+  MUX_DMA_PB_PROFILE_ISR_COUNT,
+  MUX_DMA_PB_EXTRA_ATTEMPT_MAX_CYCLES,
+  MUX_DMA_PB_EXTRA_ATTEMPT_TOTAL_COUNT,
+  MUX_DMA_PB_RETRY_FOLLOW_COUNT,
+  MUX_DMA_PB_RETRY_FOLLOW_FAULT_COUNT,
+  MUX_DMA_PB_RETRY_FOLLOW_GPIO_RANGE,
+  MUX_DMA_PB_RETRY_FOLLOW_ADC_RANGE,
+  MUX_DMA_PB_RETRY_FOLLOW_ORDER,
+  MUX_DMA_PB_RETRY_FOLLOW_INTERVAL_MAX_CYCLES,
+  MUX_DMA_PB_RETRY_FOLLOW_PREV_ISR_MAX_CYCLES,
+  MUX_DMA_PB_RETRY_FOLLOW_ENTRY_TO_GPIO_MAX_CYCLES,
+  // First retry-follow fault pair block (28 fields):
+  // valid, start_serial, reset_id, prev_entry_cycle,
+  // prev_isr_cycles, prev_half_flag, prev_extra_attempts,
+  // prev_early_cause_bits, prev_decision_delta_cycles,
+  // prev_extra_start_delta_cycles, prev_legacy_accepted,
+  // prev_post_reject_reason, follow_entry_cycle,
+  // follow_interval_cycles, follow_entry_to_gpio_cycles,
+  // follow_half_flag, follow_legacy_fault_reason,
+  // follow_legacy_detail_reason, follow_phase_reject_reason,
+  // follow_outcome_fault, follow_attempt_count, follow_adc_before,
+  // follow_gpio_before, follow_gpio_after, follow_odt,
+  // follow_cnt_after, follow_flags_after, valid_mask.
+  // valid_mask bits mark obtained fields; the rest read as null.
+  MUX_DMA_PB_FIRST_FOLLOW_FAULT_BLOCK,
+  MUX_DMA_PB_FIELDS = MUX_DMA_PB_FIRST_FOLLOW_FAULT_BLOCK +
+                      MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS,
+};
+#define MUX_DMA_PHASE_B13_AGG_BYTES (MUX_DMA_PB_FIELDS * 4u)
+#define MUX_DMA_PHASE_B13_AGG_PAGES                                            \
+  ((MUX_DMA_PHASE_B13_AGG_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /              \
+   MUX_DMA_PAGE_DATA_BYTES)
+
+// Ops 14/15: B1.3 header/page for the record committed by op 8
+// (same atomic finalize window as the other three records).
+bool mux_dma_command_phase_b13_snapshot(uint8_t *payload);
+bool mux_dma_command_phase_b13_page(uint16_t page_index,
+                                    uint32_t expected_snapshot_id,
+                                    uint8_t *payload);
 
 // --- Publication transaction (B2) -------------------------------------------
 // Staging holds exactly the completed half (56 halfwords).  The caller
@@ -1782,6 +1976,55 @@ typedef struct {
   uint32_t phase_first_unresolved_block[MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS];
   bool phase_first_recovered_valid;
   uint32_t phase_first_recovered_block[MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS];
+  // B1.3 profile segment aggregates + retry-follow association
+  // (since boot, like the other aggregates; RESET only invalidates
+  // the committed snapshot and breaks a pending association).
+  uint32_t phase_b13_snapshot_id;
+  uint32_t phase_b13_agg_fields[MUX_DMA_PB_FIELDS];
+  uint32_t phase_profile_segment_count[MUX_DMA_PROFILE_SEGMENT_COUNT];
+  uint32_t phase_profile_segment_max[MUX_DMA_PROFILE_SEGMENT_COUNT];
+  uint64_t phase_profile_segment_cumulative[MUX_DMA_PROFILE_SEGMENT_COUNT];
+  uint32_t phase_profile_at_max_isr[MUX_DMA_PROFILE_SEGMENT_COUNT];
+  uint32_t phase_profile_max_isr_total_cycles;
+  uint32_t phase_profile_isr_count;
+  uint32_t phase_profile_extra_attempt_max_cycles;
+  uint32_t phase_profile_extra_attempt_total_count;
+  uint32_t phase_retry_follow_count;
+  uint32_t phase_retry_follow_fault_count;
+  uint32_t phase_retry_follow_gpio_range;
+  uint32_t phase_retry_follow_adc_range;
+  uint32_t phase_retry_follow_order;
+  uint32_t phase_retry_follow_interval_max_cycles;
+  uint32_t phase_retry_follow_prev_isr_max_cycles;
+  uint32_t phase_retry_follow_entry_to_gpio_max_cycles;
+  bool phase_first_follow_fault_valid;
+  uint32_t phase_first_follow_fault_block[MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS];
+  // Pending association, staged across two interrupts:
+  // note_comparison of the retry ISR records the retry side,
+  // its note_isr_time fills prev_isr_cycles and arms the follow,
+  // the next note_comparison classifies the follow outcome and
+  // its note_isr_time completes interval / entry-to-GPIO maxima.
+  bool phase_follow_pending;       // retry ISR seen, not yet armed
+  bool phase_follow_armed;         // next ISR is the follow
+  bool phase_follow_classified;    // follow outcome recorded
+  bool phase_follow_fault;         // classified follow was a fault
+  bool phase_follow_first_pair_open; // first pair awaits ISR timing
+  uint32_t phase_profile_at_max_mask;
+  uint32_t phase_follow_start_serial;
+  uint32_t phase_follow_reset_id;
+  uint32_t phase_follow_prev_entry_cycle;
+  uint32_t phase_follow_prev_isr_cycles;
+  // Previous ISR cycles of the classified follow, kept apart
+  // because a follow ISR that itself re-observes stages its own
+  // pending values before note_isr_time completes the follow.
+  uint32_t phase_follow_classified_prev_isr_cycles;
+  uint32_t phase_follow_prev_half_flag;
+  uint32_t phase_follow_prev_extra_attempts;
+  uint32_t phase_follow_prev_early_cause_bits;
+  uint32_t phase_follow_prev_decision_delta;
+  uint32_t phase_follow_prev_extra_start_delta;
+  uint32_t phase_follow_prev_legacy_accepted;
+  uint32_t phase_follow_prev_post_reject_reason;
 } mux_dma_state_t;
 
 extern mux_dma_state_t mux_dma_state;

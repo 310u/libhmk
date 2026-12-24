@@ -554,6 +554,20 @@ if __name__ == "__main__":
             # one-step publication.  HMK_MUX_DMA_ALLOW_ONE_STEP is 0
             # in every other build; this env is archived separately
             # and excluded from the release ZIP.
+            # Phase 3-C1.2 unit B1.3 detailed ISR profile build:
+            # C1 plus per-segment ISR timestamps.  The normal
+            # comparison build (_hw_dma_mux) carries no profile
+            # timestamp cost; this env is archived separately and
+            # excluded from the release ZIP.
+            (
+                "_hw_dma_mux_profile",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_ADC_MUX_TIMER_DMA=1",
+                    "-DMUX_DMA_PHASE_PROFILE_ENABLED=1",
+                ],
+            ),
             (
                 "_hw_dma_mux_onestep",
                 [
@@ -647,6 +661,7 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma_lite",
                     f"env:{keyboard}_matrix_16k_hw_dma_audit",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux",
+                    f"env:{keyboard}_matrix_16k_hw_dma_mux_profile",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_onestep",
                 ]
             )

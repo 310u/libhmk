@@ -547,8 +547,15 @@ void mux_dma_phase_classify_attempt(
     const mux_dma_phase_config_t *config, uint32_t boundary,
     uint32_t first_t0_cycle, const mux_dma_phase_attempt_t *attempt,
     mux_dma_phase_attempt_result_t *result) {
-  memset(result, 0, sizeof(*result));
+  // B1.3: fieldwise init (no memset call on the ISR path).
   result->classification = MUX_DMA_PHASE_CLASS_INVALID;
+  result->position = 0;
+  result->reject_reason = MUX_DMA_PHASE_REJECT_NONE;
+  result->coherent = false;
+  result->phase_candidate = false;
+  result->global_reject = false;
+  result->retryable = false;
+  result->boundary_crossed = false;
   if (config == NULL || !config->valid || attempt == NULL) {
     result->reject_reason = MUX_DMA_PHASE_REJECT_CONFIG;
     result->global_reject = true;
@@ -716,11 +723,22 @@ static uint32_t mux_dma_phase_candidate_check(
     selection->continuity_status = MUX_DMA_PHASE_CONTINUITY_MISMATCH;
     return MUX_DMA_PHASE_REJECT_CONTINUITY_MISMATCH;
   }
-  const int64_t lo_ticks =
-      (int64_t)(((uint64_t)lo_cycles * config->tmr2_hz) / config->hclk_hz);
-  const int64_t hi_ticks = (int64_t)(((uint64_t)hi_cycles * config->tmr2_hz +
-                                      config->hclk_hz - 1u) /
-                                     config->hclk_hz);
+  // B1.3: at the proven configuration TMR2 and HCLK are both
+  // 216 MHz, where the conversion is exact identity; skip the two
+  // 64-bit divisions on the ISR path.  Other ratios keep the
+  // general form below, bit for bit.
+  int64_t lo_ticks;
+  int64_t hi_ticks;
+  if (config->tmr2_hz == config->hclk_hz) {
+    lo_ticks = (int64_t)lo_cycles;
+    hi_ticks = (int64_t)hi_cycles;
+  } else {
+    lo_ticks =
+        (int64_t)(((uint64_t)lo_cycles * config->tmr2_hz) / config->hclk_hz);
+    hi_ticks = (int64_t)(((uint64_t)hi_cycles * config->tmr2_hz +
+                          config->hclk_hz - 1u) /
+                         config->hclk_hz);
+  }
   selection->allowed_lo_ticks = (int32_t)lo_ticks;
   selection->allowed_hi_ticks = (int32_t)hi_ticks;
   selection->continuity_values_valid = true;
@@ -779,12 +797,43 @@ static uint32_t mux_dma_adc_sequence_check(uint32_t boundary, uint32_t before,
   return bits;
 }
 
-void mux_dma_phase_select(const mux_dma_phase_context_t *context,
-                          const mux_dma_phase_attempt_t attempts[3],
-                          mux_dma_phase_selection_t *selection) {
-  memset(selection, 0, sizeof(*selection));
+// B1.3: selection core shared by the reference mux_dma_phase_select
+// and the cached path.  With a cache, attempts below valid_count
+// reuse their classification / ADC-sequence validation and the
+// candidate continuity outcome; the final assembly below (global
+// reject scan over every attempt, sequence reject, first coherent
+// decision) always runs over the whole list, so a later anomaly
+// still discards an earlier candidate exactly like the reference.
+static void mux_dma_phase_select_core(
+    const mux_dma_phase_context_t *context,
+    const mux_dma_phase_attempt_t attempts[3],
+    mux_dma_phase_select_cache_t *cache,
+    mux_dma_phase_selection_t *selection) {
+  // Fieldwise init (no memset call on the ISR path).
+  selection->accepted = false;
   selection->classification = MUX_DMA_PHASE_CLASS_INVALID;
+  selection->position = 0;
+  selection->selected_valid = false;
+  selection->selected_attempt = 0u;
+  selection->reject_reason = MUX_DMA_PHASE_REJECT_NONE;
+  selection->global_reject = false;
+  selection->phase_candidate = false;
+  selection->candidate_valid = false;
+  selection->candidate_attempt = 0u;
   selection->continuity_status = MUX_DMA_PHASE_CONTINUITY_NA;
+  selection->continuity_values_valid = false;
+  selection->expected_elapsed_ticks = 0;
+  selection->allowed_lo_ticks = 0;
+  selection->allowed_hi_ticks = 0;
+  selection->additional_observation_needed = false;
+  selection->observed_valid = false;
+  selection->observed_attempt = 0u;
+  selection->candidate_classification = MUX_DMA_PHASE_CLASS_INVALID;
+  selection->boundary_crossed = false;
+  for (uint32_t i = 0u; i < 3u; i++) {
+    selection->attempt_classifications[i] = MUX_DMA_PHASE_CLASS_INVALID;
+    selection->attempt_reject_reasons[i] = MUX_DMA_PHASE_REJECT_NONE;
+  }
   if (context == NULL || attempts == NULL || context->config == NULL ||
       !context->config->valid) {
     selection->reject_reason = MUX_DMA_PHASE_REJECT_CONFIG;
@@ -795,6 +844,10 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
                                                : MUX_DMA_FRAME_HALFWORDS;
   const uint32_t attempt_count =
       context->attempt_count < 3u ? context->attempt_count : 3u;
+  const uint32_t cached_count =
+      cache != NULL && cache->valid_count < attempt_count
+          ? cache->valid_count
+          : (cache != NULL ? attempt_count : 0u);
 
   // Whole-interrupt premises at entry.  Half selection is fixed by
   // this event; it is never derived from the DMA2 counters.
@@ -833,83 +886,126 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
   uint32_t sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
   for (uint32_t i = 0u; i < attempt_count; i++) {
     // Static scratch (DMA1 ISR only, no re-entry).
-    static mux_dma_phase_attempt_result_t result;
-    mux_dma_phase_classify_attempt(context->config, boundary,
-                                   attempts[0].t0_cycle, &attempts[i],
-                                   &result);
+    static mux_dma_phase_attempt_result_t result_storage;
+    mux_dma_phase_attempt_result_t *result = &result_storage;
     uint32_t attempt_sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
-    const uint32_t sequence_bits = mux_dma_adc_sequence_check(
-        boundary, attempts[i].adc_before, attempts[i].adc_after,
-        i > 0u ? attempts[i - 1u].adc_after : 0u, i > 0u,
-        &attempt_sequence_reject);
-    if (sequence_bits != 0u) {
-      if (sequence_reject == MUX_DMA_PHASE_REJECT_NONE) {
-        sequence_reject = attempt_sequence_reject;
+    if (i < cached_count) {
+      result = &cache->results[i];
+      attempt_sequence_reject = cache->sequence_reject[i];
+    } else {
+      mux_dma_phase_classify_attempt(context->config, boundary,
+                                     attempts[0].t0_cycle, &attempts[i],
+                                     result);
+      const uint32_t sequence_bits = mux_dma_adc_sequence_check(
+          boundary, attempts[i].adc_before, attempts[i].adc_after,
+          i > 0u ? attempts[i - 1u].adc_after : 0u, i > 0u,
+          &attempt_sequence_reject);
+      if (sequence_bits != 0u) {
+        result->classification = MUX_DMA_PHASE_CLASS_INVALID;
+        result->phase_candidate = false;
+        result->coherent = false;
+        if (result->reject_reason == MUX_DMA_PHASE_REJECT_NONE) {
+          result->reject_reason = attempt_sequence_reject;
+        }
       }
-      result.classification = MUX_DMA_PHASE_CLASS_INVALID;
-      result.phase_candidate = false;
-      result.coherent = false;
-      if (result.reject_reason == MUX_DMA_PHASE_REJECT_NONE) {
-        result.reject_reason = attempt_sequence_reject;
+      if (cache != NULL) {
+        cache->results[i] = *result;
+        cache->sequence_reject[i] = attempt_sequence_reject;
       }
     }
-    selection->attempt_classifications[i] = result.classification;
-    selection->attempt_reject_reasons[i] = result.reject_reason;
-    if (result.global_reject && global_reason == MUX_DMA_PHASE_REJECT_NONE) {
-      global_reason = result.reject_reason;
+    if (attempt_sequence_reject != MUX_DMA_PHASE_REJECT_NONE &&
+        sequence_reject == MUX_DMA_PHASE_REJECT_NONE) {
+      sequence_reject = attempt_sequence_reject;
     }
-    if (result.phase_candidate && !selection->candidate_valid) {
+    selection->attempt_classifications[i] = result->classification;
+    selection->attempt_reject_reasons[i] = result->reject_reason;
+    if (result->global_reject && global_reason == MUX_DMA_PHASE_REJECT_NONE) {
+      global_reason = result->reject_reason;
+    }
+    if (result->phase_candidate && !selection->candidate_valid) {
       selection->phase_candidate = true;
       selection->candidate_valid = true;
       selection->candidate_attempt = i;
-      selection->candidate_classification = result.classification;
-      if (result.boundary_crossed) {
+      selection->candidate_classification = result->classification;
+      if (result->boundary_crossed) {
         selection->boundary_crossed = true;
       }
     }
     if (coherent_decided) {
       continue; // later attempts only scanned for global errors above
     }
-    if (result.classification == MUX_DMA_PHASE_CLASS_NORMAL_PRE ||
-        result.classification == MUX_DMA_PHASE_CLASS_NORMAL_POST) {
+    if (result->classification == MUX_DMA_PHASE_CLASS_NORMAL_PRE ||
+        result->classification == MUX_DMA_PHASE_CLASS_NORMAL_POST) {
       coherent_decided = true;
       selection->selected_valid = true;
       selection->selected_attempt = i;
       selection->observed_valid = true;
       selection->observed_attempt = i;
-      selection->classification = result.classification;
-      selection->position = result.position;
-    } else if (result.classification == MUX_DMA_PHASE_CLASS_ONE_STEP ||
-               result.classification ==
+      selection->classification = result->classification;
+      selection->position = result->position;
+    } else if (result->classification == MUX_DMA_PHASE_CLASS_ONE_STEP ||
+               result->classification ==
                    MUX_DMA_PHASE_CLASS_STEP0_COMPLETE) {
       coherent_decided = true;
       selection->observed_valid = true;
       selection->observed_attempt = i;
-      const uint32_t extra = mux_dma_phase_candidate_check(
-          context, &attempts[i], result.position, result.boundary_crossed,
-          selection);
+      uint32_t extra;
+      if (cache != NULL && cache->candidate_checked_attempt == i) {
+        // Continuity outcome already proven for this attempt under
+        // the same context; restore it without the conversion.
+        extra = cache->candidate_extra_reject;
+        selection->continuity_status =
+            cache->candidate_continuity_status;
+        selection->continuity_values_valid =
+            cache->candidate_continuity_values_valid;
+        selection->expected_elapsed_ticks =
+            cache->candidate_expected_elapsed_ticks;
+        selection->allowed_lo_ticks = cache->candidate_allowed_lo_ticks;
+        selection->allowed_hi_ticks = cache->candidate_allowed_hi_ticks;
+      } else {
+        extra = mux_dma_phase_candidate_check(
+            context, &attempts[i], result->position,
+            result->boundary_crossed, selection);
+        if (cache != NULL) {
+          cache->candidate_checked_attempt = i;
+          cache->candidate_extra_reject = extra;
+          cache->candidate_continuity_status =
+              selection->continuity_status;
+          cache->candidate_continuity_values_valid =
+              selection->continuity_values_valid;
+          cache->candidate_expected_elapsed_ticks =
+              selection->expected_elapsed_ticks;
+          cache->candidate_allowed_lo_ticks =
+              selection->allowed_lo_ticks;
+          cache->candidate_allowed_hi_ticks =
+              selection->allowed_hi_ticks;
+        }
+      }
       if (extra == MUX_DMA_PHASE_REJECT_NONE) {
         selection->selected_valid = true;
         selection->selected_attempt = i;
-        selection->classification = result.classification;
-        selection->position = result.position;
+        selection->classification = result->classification;
+        selection->position = result->position;
       } else {
         candidate_reject = extra;
         selection->attempt_reject_reasons[i] = extra;
       }
-    } else if (result.coherent) {
+    } else if (result->coherent) {
       coherent_decided = true;
       selection->observed_valid = true;
       selection->observed_attempt = i;
-      first_coherent_reject = result.reject_reason;
-    } else if (!result.global_reject) {
-      if (result.reject_reason == MUX_DMA_PHASE_REJECT_TIME_LIMIT) {
+      first_coherent_reject = result->reject_reason;
+    } else if (!result->global_reject) {
+      if (result->reject_reason == MUX_DMA_PHASE_REJECT_TIME_LIMIT) {
         saw_time_limit = true;
       }
       if (first_invalid_reject == MUX_DMA_PHASE_REJECT_NONE) {
-        first_invalid_reject = result.reject_reason;
+        first_invalid_reject = result->reject_reason;
       }
     }
+  }
+  if (cache != NULL && cache->valid_count < attempt_count) {
+    cache->valid_count = attempt_count;
   }
 
   if (global_reason != MUX_DMA_PHASE_REJECT_NONE) {
@@ -975,6 +1071,30 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
        selection->reject_reason == MUX_DMA_PHASE_REJECT_TIMER_PHASE)) {
     selection->additional_observation_needed = true;
   }
+}
+
+void mux_dma_phase_select(const mux_dma_phase_context_t *context,
+                          const mux_dma_phase_attempt_t attempts[3],
+                          mux_dma_phase_selection_t *selection) {
+  mux_dma_phase_select_core(context, attempts, NULL, selection);
+}
+
+void mux_dma_phase_select_cache_init(mux_dma_phase_select_cache_t *cache) {
+  cache->valid_count = 0u;
+  cache->candidate_checked_attempt = UINT32_MAX;
+  cache->candidate_extra_reject = MUX_DMA_PHASE_REJECT_NONE;
+  cache->candidate_continuity_status = MUX_DMA_PHASE_CONTINUITY_NA;
+  cache->candidate_continuity_values_valid = false;
+  cache->candidate_expected_elapsed_ticks = 0;
+  cache->candidate_allowed_lo_ticks = 0;
+  cache->candidate_allowed_hi_ticks = 0;
+}
+
+void mux_dma_phase_select_cached(const mux_dma_phase_context_t *context,
+                                 const mux_dma_phase_attempt_t attempts[3],
+                                 mux_dma_phase_select_cache_t *cache,
+                                 mux_dma_phase_selection_t *selection) {
+  mux_dma_phase_select_core(context, attempts, cache, selection);
 }
 
 uint32_t mux_dma_phase_interval_bucket(const mux_dma_phase_config_t *config,
@@ -1202,6 +1322,12 @@ void mux_dma_reset_diagnostics(void) {
   state->phase_snapshot_id = 0u;
   state->phase_ext_snapshot_id = 0u;
   state->phase_retry_snapshot_id = 0u;
+  state->phase_b13_snapshot_id = 0u;
+  // A pending retry-follow association does not survive RESET.
+  state->phase_follow_pending = false;
+  state->phase_follow_armed = false;
+  state->phase_follow_classified = false;
+  state->phase_follow_first_pair_open = false;
   mux_dma_phase_agg_end();
   // error/fallback/recovery counts, the latched fault reason and the
   // C1.1 first-fault record (plus its secondary counter) are the
@@ -1334,56 +1460,44 @@ bool mux_dma_phase_additional_observation_allowed(
          now_cycle - first_t0_cycle <= config->one_step_max_cycles;
 }
 
-// B1.2 early re-observation decision.  Unlike classify_attempt this
-// never returns on the first anomaly: every attempt contributes its
-// cause bits, so a simultaneous GPIO increase or CNT anomaly is not
-// masked by an ADC change (documented difference from the final
-// judgement's ADC-first classification, covered by host tests).
-// Priority: global anomaly > not re-observable > prior stable value
-// > attempt cap > deadline before start > re-observe.
-void mux_dma_early_decide(const mux_dma_early_input_t *input,
-                          mux_dma_early_decision_t *decision) {
-  memset(decision, 0, sizeof(*decision));
+// B1.2 early re-observation decision, B1.3 shared core.  Unlike
+// classify_attempt this never returns on the first anomaly: every
+// attempt contributes its cause bits, so a simultaneous GPIO
+// increase or CNT anomaly is not masked by an ADC change
+// (documented difference from the final judgement's ADC-first
+// classification, covered by host tests).  Priority: global
+// anomaly > not re-observable > prior stable value > attempt cap
+// > deadline before start > re-observe.  The reference entry point
+// and the ISR fast path share this core, so their decisions cannot
+// drift apart; the fast path only avoids rebuilding the input
+// struct and re-deriving the invariant entry premises.
+static void mux_dma_early_decide_core(
+    uint32_t boundary, uint32_t period_n, uint32_t one_step_max_cycles,
+    uint32_t entry_global_reason, const mux_dma_ext_attempt_t *attempts,
+    const uint32_t *flags_after, uint32_t attempt_count,
+    bool route_stopped_or_serial_changed, uint32_t now_elapsed_cycles,
+    mux_dma_early_decision_t *decision) {
   decision->action = MUX_DMA_EARLY_NOT_REOBSERVABLE;
   decision->primary_cause = MUX_DMA_EARLY_CAUSE_NONE;
+  decision->cause_bits = 0u;
   decision->detail_reason = MUX_DMA_PHASE_REJECT_NONE;
   decision->stable_attempt = UINT32_MAX;
-  if (input == NULL || input->config == NULL || !input->config->valid ||
-      input->attempts == NULL || input->flags_after == NULL) {
-    decision->action = MUX_DMA_EARLY_FORBIDDEN_GLOBAL;
-    decision->cause_bits = MUX_DMA_EARLY_BIT_GLOBAL;
-    decision->detail_reason = MUX_DMA_PHASE_REJECT_CONFIG;
-    return;
-  }
-  const mux_dma_phase_config_t *config = input->config;
-  const uint32_t count = input->attempt_count < 3u ? input->attempt_count : 3u;
+  decision->deadline_exceeded_during = false;
+  const uint32_t count = attempt_count < 3u ? attempt_count : 3u;
 
-  uint32_t global_reason = MUX_DMA_PHASE_REJECT_NONE;
-  if (input->dma1_error) {
-    global_reason = MUX_DMA_PHASE_REJECT_DMA1_ERROR;
-  } else if (input->dma2_error) {
-    global_reason = MUX_DMA_PHASE_REJECT_DMA2_ERROR;
-  } else if (input->half_flag && input->full_flag) {
-    global_reason = MUX_DMA_PHASE_REJECT_HT_TC_BOTH;
-  } else if (!input->half_flag && !input->full_flag) {
-    global_reason = MUX_DMA_PHASE_REJECT_HT_TC_MISSING;
-  } else if (input->half_flag != input->expected_half) {
-    global_reason = MUX_DMA_PHASE_REJECT_HT_TC_ORDER;
-  } else if (input->fault_pending) {
-    global_reason = MUX_DMA_PHASE_REJECT_FAULT_PENDING;
-  } else if (!input->progressed) {
-    global_reason = MUX_DMA_PHASE_REJECT_NO_HDT;
-  } else if (input->route_stopped_or_reconfigured ||
-             input->start_serial_changed) {
+  uint32_t global_reason = entry_global_reason;
+  if (global_reason == MUX_DMA_PHASE_REJECT_NONE &&
+      route_stopped_or_serial_changed) {
     global_reason = MUX_DMA_PHASE_REJECT_ROUTE_STOPPED;
   }
 
   bool not_reobservable = false;
   uint32_t not_reobservable_reason = MUX_DMA_PHASE_REJECT_NONE;
   uint32_t prev_adc_after = 0u;
+  const uint32_t first_t0_delta = count > 0u ? attempts[0].t0_delta : 0u;
   for (uint32_t i = 0u; i < count; i++) {
-    const mux_dma_ext_attempt_t *attempt = &input->attempts[i];
-    const uint32_t flags = input->flags_after[i];
+    const mux_dma_ext_attempt_t *attempt = &attempts[i];
+    const uint32_t flags = flags_after[i];
     if (mux_dma_phase_flags_global(flags) &&
         global_reason == MUX_DMA_PHASE_REJECT_NONE) {
       global_reason =
@@ -1395,9 +1509,8 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
     }
     // Deadline is measured from the first t0 only (unsigned
     // difference, wrap-safe); the origin is never updated.
-    const uint32_t t1_elapsed =
-        (attempt->t1_delta - input->attempts[0].t0_delta);
-    if (t1_elapsed > config->one_step_max_cycles) {
+    const uint32_t t1_elapsed = attempt->t1_delta - first_t0_delta;
+    if (t1_elapsed > one_step_max_cycles) {
       decision->cause_bits |= MUX_DMA_EARLY_BIT_TIME_LIMIT;
       decision->deadline_exceeded_during = true;
     }
@@ -1416,8 +1529,8 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
     // extra read at once; it is never a same-half ADC change.
     uint32_t sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
     const uint32_t sequence_bits = mux_dma_adc_sequence_check(
-        input->boundary, attempt->adc_before, attempt->adc_after,
-        prev_adc_after, i > 0u, &sequence_reject);
+        boundary, attempt->adc_before, attempt->adc_after, prev_adc_after,
+        i > 0u, &sequence_reject);
     prev_adc_after = attempt->adc_after;
     if (sequence_bits != 0u) {
       decision->cause_bits |= sequence_bits;
@@ -1441,8 +1554,8 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
       decision->cause_bits |= MUX_DMA_EARLY_BIT_GPIO_CHANGE;
       stable = false;
     }
-    if (attempt->cnt_before >= config->period_n ||
-        attempt->cnt_after >= config->period_n) {
+    if (attempt->cnt_before >= period_n ||
+        attempt->cnt_after >= period_n) {
       decision->cause_bits |= MUX_DMA_EARLY_BIT_CNT_OUT_OF_RANGE;
       not_reobservable = true;
       if (not_reobservable_reason == MUX_DMA_PHASE_REJECT_NONE) {
@@ -1454,7 +1567,7 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
       stable = false;
     }
     if (stable && decision->stable_attempt == UINT32_MAX &&
-        t1_elapsed <= config->one_step_max_cycles) {
+        t1_elapsed <= one_step_max_cycles) {
       decision->stable_attempt = i;
       decision->cause_bits |= MUX_DMA_EARLY_BIT_STABLE;
     }
@@ -1489,8 +1602,7 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
     decision->action = MUX_DMA_EARLY_CAP;
     return;
   }
-  if (input->now_cycle - input->first_t0_cycle >
-      config->one_step_max_cycles) {
+  if (now_elapsed_cycles > one_step_max_cycles) {
     // Before-start expiry only: the during-read TIME_LIMIT bit is
     // reserved for an attempt that was actually read past t1.
     decision->action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
@@ -1507,6 +1619,104 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
   }
   decision->action = MUX_DMA_EARLY_REOBSERVE;
 }
+
+// Entry global premises in reference priority order.  Route /
+// start_serial is deliberately excluded: it can still change
+// between decisions and is re-checked per decision (it ranks last,
+// so deferring it cannot change the outcome).
+static uint32_t mux_dma_early_entry_global_reason(
+    bool half_flag, bool full_flag, bool expected_half, bool progressed,
+    bool dma1_error, bool dma2_error, bool fault_pending) {
+  if (dma1_error) {
+    return MUX_DMA_PHASE_REJECT_DMA1_ERROR;
+  }
+  if (dma2_error) {
+    return MUX_DMA_PHASE_REJECT_DMA2_ERROR;
+  }
+  if (half_flag && full_flag) {
+    return MUX_DMA_PHASE_REJECT_HT_TC_BOTH;
+  }
+  if (!half_flag && !full_flag) {
+    return MUX_DMA_PHASE_REJECT_HT_TC_MISSING;
+  }
+  if (half_flag != expected_half) {
+    return MUX_DMA_PHASE_REJECT_HT_TC_ORDER;
+  }
+  if (fault_pending) {
+    return MUX_DMA_PHASE_REJECT_FAULT_PENDING;
+  }
+  if (!progressed) {
+    return MUX_DMA_PHASE_REJECT_NO_HDT;
+  }
+  return MUX_DMA_PHASE_REJECT_NONE;
+}
+
+void mux_dma_early_decide(const mux_dma_early_input_t *input,
+                          mux_dma_early_decision_t *decision) {
+  if (input == NULL || input->config == NULL || !input->config->valid ||
+      input->attempts == NULL || input->flags_after == NULL) {
+    decision->action = MUX_DMA_EARLY_FORBIDDEN_GLOBAL;
+    decision->primary_cause = MUX_DMA_EARLY_CAUSE_NONE;
+    decision->cause_bits = MUX_DMA_EARLY_BIT_GLOBAL;
+    decision->detail_reason = MUX_DMA_PHASE_REJECT_CONFIG;
+    decision->stable_attempt = UINT32_MAX;
+    decision->deadline_exceeded_during = false;
+    return;
+  }
+  mux_dma_early_decide_core(
+      input->boundary, input->config->period_n,
+      input->config->one_step_max_cycles,
+      mux_dma_early_entry_global_reason(
+          input->half_flag, input->full_flag, input->expected_half,
+          input->progressed, input->dma1_error, input->dma2_error,
+          input->fault_pending),
+      input->attempts, input->flags_after, input->attempt_count,
+      input->route_stopped_or_reconfigured ||
+          input->start_serial_changed,
+      input->now_cycle - input->first_t0_cycle, decision);
+}
+
+void mux_dma_early_state_init(mux_dma_early_state_t *state,
+                              const mux_dma_phase_config_t *config,
+                              uint32_t boundary, bool half_flag,
+                              bool full_flag, bool expected_half,
+                              bool progressed, bool dma1_error,
+                              bool dma2_error, bool fault_pending) {
+  state->boundary = boundary;
+  state->valid = config != NULL && config->valid;
+  state->period_n = state->valid ? config->period_n : 0u;
+  state->one_step_max_cycles =
+      state->valid ? config->one_step_max_cycles : 0u;
+  state->global_reason = mux_dma_early_entry_global_reason(
+      half_flag, full_flag, expected_half, progressed, dma1_error,
+      dma2_error, fault_pending);
+}
+
+void mux_dma_early_decide_fast(const mux_dma_early_state_t *state,
+                               const mux_dma_ext_attempt_t *attempts,
+                               const uint32_t *flags_after,
+                               uint32_t attempt_count,
+                               bool route_stopped_or_serial_changed,
+                               uint32_t now_elapsed_cycles,
+                               mux_dma_early_decision_t *decision) {
+  if (state == NULL || !state->valid || attempts == NULL ||
+      flags_after == NULL) {
+    decision->action = MUX_DMA_EARLY_FORBIDDEN_GLOBAL;
+    decision->primary_cause = MUX_DMA_EARLY_CAUSE_NONE;
+    decision->cause_bits = MUX_DMA_EARLY_BIT_GLOBAL;
+    decision->detail_reason = MUX_DMA_PHASE_REJECT_CONFIG;
+    decision->stable_attempt = UINT32_MAX;
+    decision->deadline_exceeded_during = false;
+    return;
+  }
+  mux_dma_early_decide_core(state->boundary, state->period_n,
+                            state->one_step_max_cycles,
+                            state->global_reason, attempts, flags_after,
+                            attempt_count,
+                            route_stopped_or_serial_changed,
+                            now_elapsed_cycles, decision);
+}
+
 
 static uint32_t mux_dma_phase_retry_category(uint32_t reason) {
   switch (reason) {
@@ -1544,7 +1754,11 @@ static void mux_dma_phase_fill_block(uint32_t block[MUX_DMA_PHASE_BLOCK_FIELDS],
                                      const mux_dma_phase_note_t *note) {
   const mux_dma_phase_context_t *context = note->context;
   const mux_dma_phase_selection_t *selection = note->selection;
-  memset(block, 0, sizeof(uint32_t) * MUX_DMA_PHASE_BLOCK_FIELDS);
+  // B1.3: every field assigned below (no memset on the ISR path);
+  // unobserved groups keep the same zero the memset produced.
+  block[0] = 0u;
+  block[1] = 0u;
+  block[2] = 0u;
   if (note->legacy_verdict != NULL) {
     block[0] = note->legacy_verdict->fault_reason;
     block[1] = note->legacy_verdict->detail_reason;
@@ -1566,6 +1780,10 @@ static void mux_dma_phase_fill_block(uint32_t block[MUX_DMA_PHASE_BLOCK_FIELDS],
   block[8] = context->half_flag ? 1u : 0u;
   block[9] = context->start_serial;
   block[10] = note->entry_cycle;
+  block[11] = 0u;
+  block[12] = 0u;
+  block[13] = 0u;
+  block[14] = 0u;
   if (context->prev_valid && context->prev_time_valid) {
     block[11] = context->prev_t0_cycle;
     block[12] = context->prev_t1_cycle;
@@ -1574,6 +1792,11 @@ static void mux_dma_phase_fill_block(uint32_t block[MUX_DMA_PHASE_BLOCK_FIELDS],
     block[13] = context->prev_cnt_after;
     block[14] = (uint32_t)context->prev_position;
   }
+  block[15] = 0u;
+  block[16] = 0u;
+  block[17] = 0u;
+  block[22] = 0u;
+  block[23] = 0u;
   if (focus != UINT32_MAX && note->attempts != NULL) {
     const mux_dma_phase_attempt_t *attempt = &note->attempts[focus];
     block[15] = attempt->t0_cycle;
@@ -1583,6 +1806,9 @@ static void mux_dma_phase_fill_block(uint32_t block[MUX_DMA_PHASE_BLOCK_FIELDS],
     block[23] = attempt->flags_after;
   }
   block[18] = (uint32_t)selection->position;
+  block[19] = 0u;
+  block[20] = 0u;
+  block[21] = 0u;
   if (selection->continuity_values_valid) {
     block[19] = (uint32_t)selection->expected_elapsed_ticks;
     block[20] = (uint32_t)selection->allowed_lo_ticks;
@@ -1614,8 +1840,9 @@ static void mux_dma_phase_fill_evidence(
   const mux_dma_phase_context_t *context = note->context;
   const mux_dma_phase_selection_t *pre = note->pre_selection;
   const mux_dma_phase_selection_t *post = note->selection;
-  memset(block, 0,
-         sizeof(uint32_t) * MUX_DMA_PHASE_RETRY_EVIDENCE_FIELDS);
+  // B1.3: no memset; header fields are assigned below and unused
+  // attempt slots are zeroed explicitly (valid_mask keeps them
+  // null on readout, exactly as before).
   const uint32_t count =
       context->attempt_count < 3u ? context->attempt_count : 3u;
   block[0] = 1u; // valid
@@ -1657,6 +1884,14 @@ static void mux_dma_phase_fill_evidence(
       dst[9] = attempt->flags_before;
       dst[10] = attempt->flags_after;
       mask |= 1u << (14u + i);
+    }
+  }
+  for (uint32_t i = note->attempts != NULL ? count : 0u; i < 3u; i++) {
+    uint32_t *dst =
+        &block[14u + i * MUX_DMA_PHASE_RETRY_EVIDENCE_ATTEMPT_FIELDS];
+    for (uint32_t j = 0u;
+         j < MUX_DMA_PHASE_RETRY_EVIDENCE_ATTEMPT_FIELDS; j++) {
+      dst[j] = 0u;
     }
   }
   block[13] = mask;
@@ -1839,6 +2074,167 @@ static void mux_dma_phase_note_retry(mux_dma_state_t *state,
   }
 }
 
+// B1.3 retry-follow association.  Runs inside the aggregate
+// section of mux_dma_phase_note_comparison: first classify this
+// interrupt as the follow of the previous re-observation ISR (if
+// armed and still the same reset_id / start_serial), then stage
+// this interrupt itself as a pending retry when it re-observed.
+// Timing completion (interval, entry-to-GPIO, previous ISR cycles)
+// happens in mux_dma_phase_note_isr_time, the first point where
+// those values exist.  Association is correlation evidence only.
+static void mux_dma_phase_note_follow(mux_dma_state_t *state,
+                                      const mux_dma_phase_note_t *note) {
+  if (state->phase_follow_armed) {
+    state->phase_follow_armed = false;
+    if (note->context->start_serial == state->phase_follow_start_serial &&
+        state->reset_id == state->phase_follow_reset_id) {
+      state->phase_retry_follow_count++;
+      state->phase_follow_classified = true;
+      state->phase_follow_classified_prev_isr_cycles =
+          state->phase_follow_prev_isr_cycles;
+      state->phase_follow_fault = note->outcome_fault;
+      if (note->outcome_fault) {
+        state->phase_retry_follow_fault_count++;
+        const uint32_t detail = note->legacy_verdict != NULL
+                                    ? note->legacy_verdict->detail_reason
+                                    : MUX_DMA_DETAIL_NONE;
+        const uint32_t phase_reject = note->selection->reject_reason;
+        if (detail == MUX_DMA_DETAIL_GPIO_RANGE ||
+            phase_reject == MUX_DMA_PHASE_REJECT_GPIO_RANGE) {
+          state->phase_retry_follow_gpio_range++;
+        }
+        if (detail == MUX_DMA_DETAIL_ADC_RANGE ||
+            phase_reject == MUX_DMA_PHASE_REJECT_ADC_RANGE) {
+          state->phase_retry_follow_adc_range++;
+        }
+        if (detail == MUX_DMA_DETAIL_HT_TC_ORDER ||
+            detail == MUX_DMA_DETAIL_HT_TC_BOTH ||
+            detail == MUX_DMA_DETAIL_HT_TC_MISSING ||
+            phase_reject == MUX_DMA_PHASE_REJECT_HT_TC_ORDER ||
+            phase_reject == MUX_DMA_PHASE_REJECT_HT_TC_BOTH ||
+            phase_reject == MUX_DMA_PHASE_REJECT_HT_TC_MISSING) {
+          state->phase_retry_follow_order++;
+        }
+        if (!state->phase_first_follow_fault_valid) {
+          uint32_t *block = state->phase_first_follow_fault_block;
+          for (uint32_t i = 0u;
+               i < MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS; i++) {
+            block[i] = 0u;
+          }
+          block[0] = 1u; // valid
+          block[1] = state->phase_follow_start_serial;
+          block[2] = state->phase_follow_reset_id;
+          block[3] = state->phase_follow_prev_entry_cycle;
+          block[4] = state->phase_follow_prev_isr_cycles;
+          block[5] = state->phase_follow_prev_half_flag;
+          block[6] = state->phase_follow_prev_extra_attempts;
+          block[7] = state->phase_follow_prev_early_cause_bits;
+          block[8] = state->phase_follow_prev_decision_delta;
+          block[9] = state->phase_follow_prev_extra_start_delta;
+          block[10] = state->phase_follow_prev_legacy_accepted;
+          block[11] = state->phase_follow_prev_post_reject_reason;
+          block[12] = note->entry_cycle;
+          // block[13] interval / block[14] entry-to-GPIO are
+          // completed by note_isr_time of this same interrupt.
+          block[15] = note->context->half_flag ? 1u : 0u;
+          block[16] = note->legacy_verdict != NULL
+                          ? note->legacy_verdict->fault_reason
+                          : 0u;
+          block[17] = detail;
+          block[18] = phase_reject;
+          block[19] = note->outcome_fault ? 1u : 0u;
+          const uint32_t count = note->context->attempt_count < 3u
+                                     ? note->context->attempt_count
+                                     : 3u;
+          block[20] = count;
+          uint32_t mask = 0x1FFFu; // fields 0..12 obtained
+          mask |= (1u << 15) | (1u << 18) | (1u << 19) | (1u << 20);
+          if (note->legacy_verdict != NULL) {
+            mask |= (1u << 16) | (1u << 17);
+          }
+          if (count > 0u && note->attempts != NULL) {
+            const mux_dma_phase_attempt_t *attempt = &note->attempts[0];
+            block[21] = attempt->adc_before;
+            block[22] = attempt->gpio_before;
+            block[23] = attempt->gpio_after;
+            block[24] = attempt->odt;
+            block[25] = attempt->cnt_after;
+            block[26] = attempt->flags_after;
+            mask |= 0x3Fu << 21; // fields 21..26
+          }
+          block[27] = mask;
+          state->phase_first_follow_fault_valid = true;
+          state->phase_follow_first_pair_open = true;
+        }
+      }
+    }
+    // A serial / reset change breaks the association silently:
+    // the interrupt is not counted as a follow at all.
+  }
+  if (note->comparison_retry_enabled && note->legacy_known &&
+      note->additional_observation_attempts > 0u) {
+    state->phase_follow_pending = true;
+    state->phase_follow_start_serial = note->context->start_serial;
+    state->phase_follow_reset_id = state->reset_id;
+    state->phase_follow_prev_entry_cycle = note->entry_cycle;
+    state->phase_follow_prev_isr_cycles = 0u;
+    state->phase_follow_prev_half_flag =
+        note->context->half_flag ? 1u : 0u;
+    state->phase_follow_prev_extra_attempts =
+        note->additional_observation_attempts;
+    state->phase_follow_prev_early_cause_bits = note->early_cause_bits;
+    state->phase_follow_prev_decision_delta = note->decision_delta_cycles;
+    state->phase_follow_prev_extra_start_delta =
+        note->extra_start_delta_cycles;
+    state->phase_follow_prev_legacy_accepted =
+        note->legacy_accepted ? 1u : 0u;
+    state->phase_follow_prev_post_reject_reason =
+        note->selection->reject_reason;
+  }
+}
+
+void mux_dma_phase_note_profile(
+    const mux_dma_phase_profile_sample_t *sample) {
+  if (sample == NULL) {
+    return;
+  }
+  mux_dma_state_t *state = &mux_dma_state;
+  mux_dma_phase_agg_begin();
+  state->phase_profile_isr_count++;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+    if ((sample->segment_valid_mask & (1u << i)) == 0u) {
+      continue;
+    }
+    const uint32_t cycles = sample->segments[i];
+    state->phase_profile_segment_count[i]++;
+    if (cycles > state->phase_profile_segment_max[i]) {
+      state->phase_profile_segment_max[i] = cycles;
+    }
+    state->phase_profile_segment_cumulative[i] += cycles;
+  }
+  if (sample->extra_attempt_count > 0u) {
+    state->phase_profile_extra_attempt_total_count +=
+        sample->extra_attempt_count;
+    if (sample->extra_attempt_max_cycles != UINT32_MAX &&
+        sample->extra_attempt_max_cycles >
+            state->phase_profile_extra_attempt_max_cycles) {
+      state->phase_profile_extra_attempt_max_cycles =
+          sample->extra_attempt_max_cycles;
+    }
+  }
+  if (sample->total_cycles > state->phase_profile_max_isr_total_cycles) {
+    state->phase_profile_max_isr_total_cycles = sample->total_cycles;
+    state->phase_profile_at_max_mask = sample->segment_valid_mask;
+    for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+      state->phase_profile_at_max_isr[i] =
+          (sample->segment_valid_mask & (1u << i)) != 0u
+              ? sample->segments[i]
+              : 0u;
+    }
+  }
+  mux_dma_phase_agg_end();
+}
+
 void mux_dma_phase_note_comparison(const mux_dma_phase_note_t *note) {
   if (note == NULL || note->context == NULL || note->selection == NULL) {
     return;
@@ -1944,6 +2340,7 @@ void mux_dma_phase_note_comparison(const mux_dma_phase_note_t *note) {
     }
   }
   mux_dma_phase_note_retry(state, note);
+  mux_dma_phase_note_follow(state, note);
   // Continuity is counted per candidate kind above only.  The
   // normal record's continuity_* fields mirror the ONE_STEP
   // counters at assembly time; STEP0_COMPLETE continuity must not
@@ -2017,6 +2414,45 @@ void mux_dma_phase_note_isr_time(uint32_t elapsed_cycles,
   }
   if (entry_to_first_gpio_cycles > 1200u && route < 4u) {
     mux_dma_state.phase_entry_gpio_over1200_route[route]++;
+  }
+  // B1.3 retry-follow timing completion for this interrupt (it was
+  // classified as a follow in note_comparison), then arm this
+  // interrupt as the retry side when it re-observed.  One interrupt
+  // can be both: completion uses the stored previous-ISR values
+  // before the pending stage overwrites them.
+  if (mux_dma_state.phase_follow_classified) {
+    mux_dma_state.phase_follow_classified = false;
+    if (mux_dma_state.phase_irq_interval_valid &&
+        mux_dma_state.phase_irq_interval_last_cycles >
+            mux_dma_state.phase_retry_follow_interval_max_cycles) {
+      mux_dma_state.phase_retry_follow_interval_max_cycles =
+          mux_dma_state.phase_irq_interval_last_cycles;
+    }
+    if (mux_dma_state.phase_follow_classified_prev_isr_cycles >
+        mux_dma_state.phase_retry_follow_prev_isr_max_cycles) {
+      mux_dma_state.phase_retry_follow_prev_isr_max_cycles =
+          mux_dma_state.phase_follow_classified_prev_isr_cycles;
+    }
+    if (entry_to_first_gpio_cycles >
+        mux_dma_state.phase_retry_follow_entry_to_gpio_max_cycles) {
+      mux_dma_state.phase_retry_follow_entry_to_gpio_max_cycles =
+          entry_to_first_gpio_cycles;
+    }
+    if (mux_dma_state.phase_follow_first_pair_open) {
+      mux_dma_state.phase_follow_first_pair_open = false;
+      uint32_t *block = mux_dma_state.phase_first_follow_fault_block;
+      if (mux_dma_state.phase_irq_interval_valid) {
+        block[13] = mux_dma_state.phase_irq_interval_last_cycles;
+        block[27] |= 1u << 13;
+      }
+      block[14] = entry_to_first_gpio_cycles;
+      block[27] |= 1u << 14;
+    }
+  }
+  if (mux_dma_state.phase_follow_pending) {
+    mux_dma_state.phase_follow_pending = false;
+    mux_dma_state.phase_follow_prev_isr_cycles = elapsed_cycles;
+    mux_dma_state.phase_follow_armed = true;
   }
   if (entry_to_first_gpio_cycles >
       mux_dma_state.phase_entry_gpio_max_example_cycles) {
@@ -2609,7 +3045,8 @@ static void mux_dma_put_u32(uint8_t *dst, uint32_t value) {
 static uint32_t mux_dma_features(void) {
   uint32_t features = MUX_DMA_FEATURE_SUPPORTED | MUX_DMA_FEATURE_SNAPSHOT |
                       MUX_DMA_FEATURE_RESET | MUX_DMA_FEATURE_AUDIT |
-                      MUX_DMA_FEATURE_PHASE_EXT | MUX_DMA_FEATURE_PHASE_RETRY;
+                      MUX_DMA_FEATURE_PHASE_EXT | MUX_DMA_FEATURE_PHASE_RETRY |
+                      MUX_DMA_FEATURE_PHASE_B13;
 #if HMK_ADC_MUX_TIMER_DMA
   features |= MUX_DMA_FEATURE_MUX_DMA;
 #endif
@@ -3309,6 +3746,91 @@ static void mux_dma_phase_assemble_retry(mux_dma_state_t *state,
 #undef MUX_DMA_PR_SET
 }
 
+static void mux_dma_phase_assemble_b13(mux_dma_state_t *state,
+                                       uint32_t snapshot_id) {
+  uint32_t *fields = state->phase_b13_agg_fields;
+  memset(fields, 0, sizeof(state->phase_b13_agg_fields));
+#define MUX_DMA_PB_SET(index, value)                                           \
+  do {                                                                         \
+    fields[(index)] = (value);                                                 \
+    fields[MUX_DMA_PB_VALID_MASK_0 + (index) / 32u] |=                         \
+        1u << ((index) % 32u);                                                 \
+  } while (0)
+  MUX_DMA_PB_SET(MUX_DMA_PB_VERSION, MUX_DMA_PHASE_B13_AGG_VERSION);
+  MUX_DMA_PB_SET(MUX_DMA_PB_BYTE_LENGTH, MUX_DMA_PHASE_B13_AGG_BYTES);
+  MUX_DMA_PB_SET(MUX_DMA_PB_SNAPSHOT_ID, snapshot_id);
+  MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_ENABLED,
+                 MUX_DMA_PHASE_PROFILE_ENABLED ? 1u : 0u);
+  MUX_DMA_PB_SET(MUX_DMA_PB_ALLOW_ONE_STEP,
+                 HMK_MUX_DMA_ALLOW_ONE_STEP ? 1u : 0u);
+  MUX_DMA_PB_SET(MUX_DMA_PB_ALLOW_STEP0_COMPLETE,
+                 HMK_MUX_DMA_ALLOW_STEP0_COMPLETE ? 1u : 0u);
+  MUX_DMA_PB_SET(MUX_DMA_PB_COMPARISON_RETRY_ENABLED,
+                 HMK_MUX_DMA_ALLOW_ONE_STEP ? 0u : 1u);
+  // Segment fields only when the profile was compiled in and at
+  // least one ISR was profiled; otherwise they stay unmeasured
+  // (valid-mask clear), never zero-filled measurements.  A segment
+  // that never executed keeps its fields unmeasured too.
+  if (MUX_DMA_PHASE_PROFILE_ENABLED &&
+      state->phase_profile_isr_count > 0u) {
+    for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+      if (state->phase_profile_segment_count[i] == 0u) {
+        continue;
+      }
+      const uint32_t base = MUX_DMA_PB_SEGMENTS + i * 5u;
+      MUX_DMA_PB_SET(base + 0u, state->phase_profile_segment_count[i]);
+      MUX_DMA_PB_SET(base + 1u, state->phase_profile_segment_max[i]);
+      MUX_DMA_PB_SET(base + 2u,
+                     (uint32_t)state->phase_profile_segment_cumulative[i]);
+      MUX_DMA_PB_SET(
+          base + 3u,
+          (uint32_t)(state->phase_profile_segment_cumulative[i] >> 32u));
+      if ((state->phase_profile_at_max_mask & (1u << i)) != 0u) {
+        MUX_DMA_PB_SET(base + 4u, state->phase_profile_at_max_isr[i]);
+      }
+    }
+    MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_MAX_ISR_TOTAL_CYCLES,
+                   state->phase_profile_max_isr_total_cycles);
+    MUX_DMA_PB_SET(MUX_DMA_PB_PROFILE_ISR_COUNT,
+                   state->phase_profile_isr_count);
+    if (state->phase_profile_extra_attempt_total_count > 0u) {
+      MUX_DMA_PB_SET(MUX_DMA_PB_EXTRA_ATTEMPT_MAX_CYCLES,
+                     state->phase_profile_extra_attempt_max_cycles);
+      MUX_DMA_PB_SET(MUX_DMA_PB_EXTRA_ATTEMPT_TOTAL_COUNT,
+                     state->phase_profile_extra_attempt_total_count);
+    }
+  }
+  MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_COUNT,
+                 state->phase_retry_follow_count);
+  MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_FAULT_COUNT,
+                 state->phase_retry_follow_fault_count);
+  MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_GPIO_RANGE,
+                 state->phase_retry_follow_gpio_range);
+  MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_ADC_RANGE,
+                 state->phase_retry_follow_adc_range);
+  MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_ORDER,
+                 state->phase_retry_follow_order);
+  if (state->phase_retry_follow_count > 0u) {
+    MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_INTERVAL_MAX_CYCLES,
+                   state->phase_retry_follow_interval_max_cycles);
+    MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_PREV_ISR_MAX_CYCLES,
+                   state->phase_retry_follow_prev_isr_max_cycles);
+    MUX_DMA_PB_SET(MUX_DMA_PB_RETRY_FOLLOW_ENTRY_TO_GPIO_MAX_CYCLES,
+                   state->phase_retry_follow_entry_to_gpio_max_cycles);
+  }
+  if (state->phase_first_follow_fault_valid) {
+    for (uint32_t i = 0u; i < MUX_DMA_PHASE_B13_FOLLOW_BLOCK_FIELDS; i++) {
+      MUX_DMA_PB_SET(MUX_DMA_PB_FIRST_FOLLOW_FAULT_BLOCK + i,
+                     state->phase_first_follow_fault_block[i]);
+    }
+  }
+  for (uint32_t i = 0u; i < 4u; i++) {
+    MUX_DMA_PB_SET(MUX_DMA_PB_VALID_MASK_0 + i,
+                   fields[MUX_DMA_PB_VALID_MASK_0 + i]);
+  }
+#undef MUX_DMA_PB_SET
+}
+
 bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
                                     uint32_t current_adc_start_path,
                                     uint8_t *payload) {
@@ -3325,6 +3847,7 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
   state->phase_snapshot_id = 0u;
   state->phase_ext_snapshot_id = 0u;
   state->phase_retry_snapshot_id = 0u;
+  state->phase_b13_snapshot_id = 0u;
   uint32_t snapshot_id = ++state->phase_snapshot_counter;
   if (snapshot_id == 0u) {
     snapshot_id = ++state->phase_snapshot_counter;
@@ -3350,6 +3873,7 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
     }
     mux_dma_phase_assemble_ext(state, snapshot_id);
     mux_dma_phase_assemble_retry(state, snapshot_id);
+    mux_dma_phase_assemble_b13(state, snapshot_id);
     const uint32_t seq_after = __atomic_load_n(
         (uint32_t *)&state->phase_agg_seq, __ATOMIC_ACQUIRE);
     consistent = seq_after == seq_before;
@@ -3363,6 +3887,7 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
   state->phase_snapshot_id = snapshot_id;
   state->phase_ext_snapshot_id = snapshot_id;
   state->phase_retry_snapshot_id = snapshot_id;
+  state->phase_b13_snapshot_id = snapshot_id;
   state->phase_snapshot_reset_id = reset_id;
   state->phase_snapshot_valid = true;
   memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
@@ -3532,6 +4057,66 @@ bool mux_dma_command_phase_retry_page(uint16_t page_index,
     const uint32_t byte_index = offset + i;
     const uint32_t field =
         mux_dma_state.phase_retry_agg_fields[byte_index / 4u];
+    data[i] = (uint8_t)(field >> ((byte_index % 4u) * 8u));
+  }
+  return true;
+}
+
+bool mux_dma_command_phase_b13_snapshot(uint8_t *payload) {
+  // Header of the B1.3 record committed by op 8 only: no live
+  // re-aggregation, no re-numbering.  Without a committed snapshot
+  // this fails and no partial data is answered.
+  if (payload == NULL || !mux_dma_state.phase_snapshot_valid ||
+      mux_dma_state.phase_b13_snapshot_id == 0u ||
+      mux_dma_state.phase_b13_snapshot_id !=
+          mux_dma_state.phase_snapshot_id) {
+    return false;
+  }
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_PHASE_B13_SNAPSHOT;
+  mux_dma_put_u16(payload + 2, 0u);
+  mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_B13_AGG_PAGES);
+  mux_dma_put_u16(payload + 6, (uint16_t)MUX_DMA_PHASE_INFO_BYTES);
+  mux_dma_put_u32(payload + 8, mux_dma_state.phase_b13_snapshot_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.phase_snapshot_reset_id);
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  mux_dma_put_u32(data + 0, MUX_DMA_PHASE_B13_AGG_VERSION);
+  mux_dma_put_u32(data + 4, MUX_DMA_PHASE_B13_AGG_BYTES);
+  mux_dma_put_u32(data + 8, MUX_DMA_PHASE_B13_AGG_PAGES);
+  mux_dma_put_u32(data + 12, mux_dma_state.phase_b13_snapshot_id);
+  mux_dma_put_u32(data + 16, MUX_DMA_PHASE_PROFILE_ENABLED ? 1u : 0u);
+  mux_dma_put_u32(data + 20, MUX_DMA_MODE);
+  return true;
+}
+
+bool mux_dma_command_phase_b13_page(uint16_t page_index,
+                                    uint32_t expected_snapshot_id,
+                                    uint8_t *payload) {
+  if (payload == NULL || !mux_dma_state.phase_snapshot_valid ||
+      expected_snapshot_id != mux_dma_state.phase_b13_snapshot_id ||
+      mux_dma_state.phase_b13_snapshot_id == 0u ||
+      page_index >= MUX_DMA_PHASE_B13_AGG_PAGES) {
+    return false;
+  }
+  const uint32_t offset = (uint32_t)page_index * MUX_DMA_PAGE_DATA_BYTES;
+  uint32_t data_bytes = MUX_DMA_PHASE_B13_AGG_BYTES - offset;
+  if (data_bytes > MUX_DMA_PAGE_DATA_BYTES) {
+    data_bytes = MUX_DMA_PAGE_DATA_BYTES;
+  }
+  memset(payload, 0, MUX_DMA_PAYLOAD_BYTES);
+  payload[0] = (uint8_t)MUX_DMA_FORMAT_VERSION;
+  payload[1] = (uint8_t)MUX_DMA_OP_PHASE_B13_PAGE;
+  mux_dma_put_u16(payload + 2, page_index);
+  mux_dma_put_u16(payload + 4, (uint16_t)MUX_DMA_PHASE_B13_AGG_PAGES);
+  mux_dma_put_u16(payload + 6, (uint16_t)data_bytes);
+  mux_dma_put_u32(payload + 8, mux_dma_state.phase_b13_snapshot_id);
+  mux_dma_put_u32(payload + 12, mux_dma_state.phase_snapshot_reset_id);
+  uint8_t *data = payload + MUX_DMA_PAGE_HEADER_BYTES;
+  for (uint32_t i = 0u; i < data_bytes; i++) {
+    const uint32_t byte_index = offset + i;
+    const uint32_t field =
+        mux_dma_state.phase_b13_agg_fields[byte_index / 4u];
     data[i] = (uint8_t)(field >> ((byte_index % 4u) * 8u));
   }
   return true;

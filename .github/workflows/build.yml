@@ -306,7 +306,7 @@ jobs:
           git_sha=$(git rev-parse HEAD)
           for suffix in hw dma hw_dma hw_profile hw_dma_profile \
               hw_dma_lite_irq hw_dma_lite_fg hw_dma_lite \
-              hw_dma_audit hw_dma_mux hw_dma_mux_onestep; do
+              hw_dma_audit hw_dma_mux hw_dma_mux_profile hw_dma_mux_onestep; do
             env="mochiko40he_matrix_16k_${suffix}"
             staging=".pio/artifacts/${env}"
             mkdir -p "$staging"
@@ -329,6 +329,7 @@ jobs:
               hw_dma_lite)     identifier=L;    dma_stride=63;  fg_stride=16 ;;
               hw_dma_audit)    identifier=C0;   dma_stride=63;  fg_stride=16 ;;
               hw_dma_mux)      identifier=C1;   dma_stride=n/a; fg_stride=n/a ;;
+              hw_dma_mux_profile) identifier=C1-P; dma_stride=n/a; fg_stride=n/a ;;
               hw_dma_mux_onestep) identifier=C1-B2; dma_stride=n/a; fg_stride=n/a ;;
               *) echo "unknown matrix 16k suffix: $suffix" >&2; exit 1 ;;
             esac
@@ -467,6 +468,20 @@ jobs:
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/SHA256SUMS
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux/build-info.txt
 
+      # Phase 3-C1.2 unit B1.3 detailed ISR profile build: separate
+      # artifact name, excluded from the release ZIP below.
+      - name: Archive Matrix 16k HW+DMA Mux Profile Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-mux-profile
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_profile/mochiko40he_matrix_16k_hw_dma_mux_profile.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_profile/mochiko40he_matrix_16k_hw_dma_mux_profile.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_profile/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_profile/build-info.txt
+
       # Phase 3-C1.2 unit B2 experiment build: separate artifact name,
       # excluded from the release ZIP below.
       - name: Archive Matrix 16k HW+DMA Mux One-Step Experiment Artifact
@@ -504,6 +519,7 @@ jobs:
             firmware-mochiko40he-matrix-16k-hw-dma-lite-irq \
             firmware-mochiko40he-matrix-16k-hw-dma-lite-fg \
             firmware-mochiko40he-matrix-16k-hw-dma-lite \
+            firmware-mochiko40he-matrix-16k-hw-dma-mux-profile \
             firmware-mochiko40he-matrix-16k-hw-dma-mux-onestep-experiment
           zip -r firmware.zip firmware-*
 

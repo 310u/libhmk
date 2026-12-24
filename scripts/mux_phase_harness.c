@@ -12,7 +12,8 @@
 // one_step_confirmed, mixed, reset_after_op9, reset_mid_op11,
 // op10_unavailable, old_fw, query_fail, query_invalid,
 // reset_before_op12, reset_mid_op13, retry_mixed,
-// adc_sequence_regression, adc_half_mismatch.
+// adc_sequence_regression, adc_half_mismatch, retry_follow,
+// reset_before_op14, reset_mid_op15.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -549,6 +550,101 @@ static void scenario_adc_half_mismatch(void) {
   mux_dma_phase_note_comparison(&note);
 }
 
+
+// B1.3 retry-follow: a re-observation ISR (extra attempt executed,
+// legacy accepted) followed immediately by a GPIO_RANGE fault ISR
+// on the same start_serial.  Values mirror the B12Fix1_A01 shape
+// (retry ISR 18579 cycles, next entry interval 19699).
+static void scenario_retry_follow(void) {
+  setup(false);
+  set_attempt(0u, 1000u, 1128u, 106u, 8u, 0u, 1930u, 20u);
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t pre;
+  mux_dma_phase_select(&context, attempts, &pre);
+  set_attempt(1u, 1200u, 1328u, 106u, 8u, 0u, 200u, 260u);
+  mux_dma_phase_selection_t post;
+  mux_dma_phase_select(&context, attempts, &post);
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  const mux_dma_phase_note_t retry_note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 900u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 184u,
+      .additional_observation_recovered = true,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_STOP_STABLE,
+      .early_primary_cause = MUX_DMA_EARLY_CAUSE_CNT_WRAP,
+      .early_cause_bits =
+          MUX_DMA_EARLY_BIT_CNT_WRAP | MUX_DMA_EARLY_BIT_STABLE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 40u,
+      .decision_delta_cycles = 168u,
+      .extra_start_delta_cycles = 200u,
+  };
+  mux_dma_phase_note_comparison(&retry_note);
+  mux_dma_phase_note_isr_time(18579u, 300u,
+                              MUX_DMA_PHASE_PATH_NORMAL_PUBLISH, true);
+  // Follow ISR: GPIO_RANGE fault (legacy REMAINING / detail 4).
+  setup(true);
+  set_attempt(0u, 20699u, 20827u, 42u, 6u, 2u, 1100u, 1143u);
+  context.attempt_count = 1u;
+  mux_dma_phase_select(&context, attempts, &post);
+  pre = post;
+  legacy.fault_reason = MUX_DMA_FAULT_REMAINING;
+  legacy.detail_reason = MUX_DMA_DETAIL_GPIO_RANGE;
+  legacy.fail_mask = 9u;
+  const mux_dma_phase_note_t follow_note = {
+      .legacy_known = true,
+      .legacy_accepted = false,
+      .outcome_fault = true,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 20599u,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = MUX_DMA_EARLY_NOT_REOBSERVABLE,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = UINT32_MAX,
+      .decision_delta_cycles = 250u,
+      .extra_start_delta_cycles = UINT32_MAX,
+  };
+  mux_dma_phase_note_entry_interval(
+      19699u, mux_dma_phase_interval_bucket(&config, 19699u));
+  mux_dma_phase_note_comparison(&follow_note);
+  mux_dma_phase_note_isr_time(11279u, 500u,
+                              MUX_DMA_PHASE_PATH_SECONDARY_FAULT,
+                              false);
+  // One profile sample so the segment fields are exercised when
+  // the harness is built with the profile flag; in the normal
+  // harness build profile_enabled stays 0 and they read null.
+#if MUX_DMA_PHASE_PROFILE_ENABLED
+  mux_dma_phase_profile_sample_t sample;
+  memset(&sample, 0, sizeof(sample));
+  sample.segment_valid_mask = (1u << MUX_DMA_PROFILE_SEGMENT_COUNT) - 1u;
+  for (uint32_t i = 0u; i < MUX_DMA_PROFILE_SEGMENT_COUNT; i++) {
+    sample.segments[i] = 100u * (i + 1u);
+  }
+  sample.extra_attempt_count = 1u;
+  sample.extra_attempt_max_cycles = 500u;
+  sample.total_cycles = 7800u;
+  mux_dma_phase_note_profile(&sample);
+#endif
+}
+
 static const char *scenario_name;
 static bool reset_done;
 
@@ -569,10 +665,12 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
     }
     success = mux_dma_command_query(payload);
     if (success && strcmp(scenario_name, "old_fw") == 0) {
-      // Simulate old firmware: no PHASE_EXT / PHASE_RETRY bits.
+      // Simulate old firmware: no PHASE_EXT / PHASE_RETRY /
+      // PHASE_B13 bits.
       payload[MUX_DMA_PAGE_HEADER_BYTES] &=
           (uint8_t)~((MUX_DMA_FEATURE_PHASE_EXT |
-                      MUX_DMA_FEATURE_PHASE_RETRY) &
+                      MUX_DMA_FEATURE_PHASE_RETRY |
+                      MUX_DMA_FEATURE_PHASE_B13) &
                      0xFFu);
     }
     if (success && strcmp(scenario_name, "query_invalid") == 0 &&
@@ -650,6 +748,37 @@ static bool handle_request(const uint8_t report[64], uint8_t out[64]) {
       mux_dma_reset_diagnostics();
       reset_done = true;
     }
+    if (success && page == MUX_DMA_PHASE_RETRY_AGG_PAGES - 1u &&
+        strcmp(scenario_name, "reset_before_op14") == 0) {
+      // Diagnostic RESET lands between OP13 and OP14; the QUERY
+      // holder already holds the pre-reset control, so OP14
+      // itself answers 255 on the invalidated snapshot.
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
+    break;
+  }
+  case MUX_DMA_OP_PHASE_B13_SNAPSHOT:
+    if (strcmp(scenario_name, "op10_unavailable") == 0 ||
+        strcmp(scenario_name, "old_fw") == 0) {
+      success = false;
+      break;
+    }
+    success = mux_dma_command_phase_b13_snapshot(payload);
+    break;
+  case MUX_DMA_OP_PHASE_B13_PAGE: {
+    const uint16_t page =
+        (uint16_t)(report[2] | ((uint16_t)report[3] << 8u));
+    const uint32_t id = (uint32_t)report[4] |
+                        ((uint32_t)report[5] << 8u) |
+                        ((uint32_t)report[6] << 16u) |
+                        ((uint32_t)report[7] << 24u);
+    success = mux_dma_command_phase_b13_page(page, id, payload);
+    if (success && page == 0u &&
+        strcmp(scenario_name, "reset_mid_op15") == 0) {
+      mux_dma_reset_diagnostics();
+      reset_done = true;
+    }
     break;
   }
   default:
@@ -692,6 +821,10 @@ int main(int argc, char **argv) {
     scenario_adc_sequence_regression();
   } else if (strcmp(scenario_name, "adc_half_mismatch") == 0) {
     scenario_adc_half_mismatch();
+  } else if (strcmp(scenario_name, "retry_follow") == 0 ||
+             strcmp(scenario_name, "reset_before_op14") == 0 ||
+             strcmp(scenario_name, "reset_mid_op15") == 0) {
+    scenario_retry_follow();
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
     scenario_step0_confirmed();

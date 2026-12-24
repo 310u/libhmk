@@ -3210,6 +3210,93 @@ def mux_phase_retry_record_bytes(**overrides):
     )
 
 
+def mux_phase_b13_record_bytes(profile=True, **overrides):
+    """Synthetic B1.3 profile + retry-follow aggregate."""
+    fields = {name: 0 for name in scan_rate_diag.MUX_PHASE_B13_FIELDS}
+    fields.update(
+        version=1,
+        byte_length=scan_rate_diag.MUX_PHASE_B13_AGG_BYTES,
+        snapshot_id=5,
+        profile_enabled=1 if profile else 0,
+        allow_one_step=0,
+        allow_step0_complete=0,
+        comparison_retry_enabled=1,
+        retry_follow_count=2,
+        retry_follow_fault_count=1,
+        retry_follow_gpio_range=1,
+        retry_follow_interval_max_cycles=19699,
+        retry_follow_prev_isr_max_cycles=18579,
+        retry_follow_entry_to_gpio_max_cycles=500,
+        first_follow_fault_valid=1,
+        first_follow_fault_start_serial=2,
+        first_follow_fault_reset_id=2,
+        first_follow_fault_prev_entry_cycle=900,
+        first_follow_fault_prev_isr_cycles=18579,
+        first_follow_fault_prev_half_flag=0,
+        first_follow_fault_prev_extra_attempts=1,
+        first_follow_fault_prev_early_cause_bits=0x204,
+        first_follow_fault_prev_decision_delta_cycles=538,
+        first_follow_fault_prev_extra_start_delta_cycles=1755,
+        first_follow_fault_prev_legacy_accepted=1,
+        first_follow_fault_prev_post_reject_reason=1,
+        first_follow_fault_follow_entry_cycle=20599,
+        first_follow_fault_follow_interval_cycles=19699,
+        first_follow_fault_follow_entry_to_gpio_cycles=500,
+        first_follow_fault_follow_half_flag=1,
+        first_follow_fault_follow_legacy_fault_reason=6,
+        first_follow_fault_follow_legacy_detail_reason=4,
+        first_follow_fault_follow_phase_reject_reason=5,
+        first_follow_fault_follow_outcome_fault=1,
+        first_follow_fault_follow_attempt_count=1,
+        first_follow_fault_follow_adc_before=42,
+        first_follow_fault_follow_gpio_before=6,
+        first_follow_fault_follow_gpio_after=6,
+        first_follow_fault_follow_odt=2,
+        first_follow_fault_follow_cnt_after=1143,
+        first_follow_fault_follow_flags_after=0x20,
+        first_follow_fault_valid_mask=(1 << 28) - 1,
+    )
+    unobserved = set()
+    if profile:
+        fields.update(
+            profile_max_isr_total_cycles=7800,
+            profile_isr_count=2,
+            extra_attempt_max_cycles=500,
+            extra_attempt_total_count=1,
+        )
+        for i, segment in enumerate(
+                scan_rate_diag.MUX_PROFILE_SEGMENT_NAMES):
+            fields[f"segment_{segment}_count"] = 2
+            fields[f"segment_{segment}_max_cycles"] = 100 * (i + 1)
+            fields[f"segment_{segment}_cumulative_lo"] =                 150 * (i + 1)
+            fields[f"segment_{segment}_cumulative_hi"] = 0
+            fields[f"segment_{segment}_at_max_isr_cycles"] =                 100 * (i + 1)
+        # T3/T4/T8 ran in only one ISR.
+        for segment in ("t3_decision_to_extra", "t4_extra_obs",
+                        "t8_post_select"):
+            fields[f"segment_{segment}_count"] = 1
+    else:
+        unobserved.update(
+            name for name in scan_rate_diag.MUX_PHASE_B13_FIELDS
+            if name.startswith("segment_")
+            or name in ("profile_max_isr_total_cycles",
+                        "profile_isr_count",
+                        "extra_attempt_max_cycles",
+                        "extra_attempt_total_count"))
+    fields.update(overrides)
+    masks = [0] * 4
+    for index, name in enumerate(scan_rate_diag.MUX_PHASE_B13_FIELDS):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    for i in range(4):
+        fields[f"valid_mask_{i}"] = masks[i]
+    return struct.pack(
+        "<" + "I" * len(scan_rate_diag.MUX_PHASE_B13_FIELDS),
+        *[fields[name] & 0xFFFFFFFF
+          for name in scan_rate_diag.MUX_PHASE_B13_FIELDS],
+    )
+
+
 class FakeMuxPhaseDevice:
     """Scripted phase-aggregate device (ops 8/9, B1.1 ext 10/11)."""
 
@@ -3218,7 +3305,9 @@ class FakeMuxPhaseDevice:
                  ext_record=None, ext_corrupt_page=None,
                  query_features=0x1F, query_reset_id=2,
                  query_response=None, retry="unsupported",
-                 retry_record=None, retry_corrupt_page=None):
+                 retry_record=None, retry_corrupt_page=None,
+                 b13="unsupported", b13_record=None,
+                 b13_corrupt_page=None, b13_profile=1):
         self.record = (record if record is not None
                        else mux_phase_record_bytes())
         self.unsupported = unsupported
@@ -3237,6 +3326,11 @@ class FakeMuxPhaseDevice:
         self.retry_record = (retry_record if retry_record is not None
                              else mux_phase_retry_record_bytes())
         self.retry_corrupt_page = retry_corrupt_page
+        self.b13 = b13
+        self.b13_record = (b13_record if b13_record is not None
+                           else mux_phase_b13_record_bytes())
+        self.b13_corrupt_page = b13_corrupt_page
+        self.b13_profile = b13_profile
         self.ops = []
         self.queue = []
 
@@ -3331,6 +3425,35 @@ class FakeMuxPhaseDevice:
             self.queue.append(mux_response(
                 op, data, page_index=page_index,
                 page_count=scan_rate_diag.MUX_PHASE_RETRY_AGG_PAGE_COUNT,
+                snapshot_id=header_id, reset_id=2,
+                data_bytes=len(data)))
+        elif op == 14:
+            if self.b13 != "ok":
+                self.queue.append(bytes([255]) + bytes(63))
+            else:
+                data = struct.pack(
+                    "<IIIIII", 1,
+                    scan_rate_diag.MUX_PHASE_B13_AGG_BYTES,
+                    scan_rate_diag.MUX_PHASE_B13_AGG_PAGE_COUNT,
+                    5, self.b13_profile, 1,
+                )
+                self.queue.append(mux_response(
+                    op, data, page_index=0,
+                    page_count=
+                    scan_rate_diag.MUX_PHASE_B13_AGG_PAGE_COUNT,
+                    snapshot_id=5, reset_id=2))
+        elif op == 15:
+            page_index, expected_id = struct.unpack_from(
+                "<HI", payload, 1)
+            assert expected_id == 5
+            header_id = expected_id
+            if self.b13_corrupt_page == page_index:
+                header_id = expected_id + 9
+            start = page_index * 47
+            data = self.b13_record[start:start + 47]
+            self.queue.append(mux_response(
+                op, data, page_index=page_index,
+                page_count=scan_rate_diag.MUX_PHASE_B13_AGG_PAGE_COUNT,
                 snapshot_id=header_id, reset_id=2,
                 data_bytes=len(data)))
         else:
@@ -3680,6 +3803,13 @@ int main(void) {
     if (!mux_dma_command_phase_retry_page(page, id, payload)) return 7;
     emit();
   }
+  if (!mux_dma_command_phase_b13_snapshot(payload)) return 8;
+  emit();
+  for (uint16_t page = 0; page < MUX_DMA_PHASE_B13_AGG_PAGES;
+       page++) {
+    if (!mux_dma_command_phase_b13_page(page, id, payload)) return 9;
+    emit();
+  }
   return 0;
 }
 """
@@ -3733,6 +3863,14 @@ int main(void) {
         self.assertEqual(result["info"]["snapshot_id"],
                          result["retry"]["info"]["snapshot_id"])
         self.assertEqual(result["retry"]["record"]["identities_ok"], 1)
+        # B1.3: same generation serves the profile/retry-follow
+        # record; normal build segments are null.
+        self.assertEqual(result["b13"]["status"], "ok")
+        self.assertEqual(result["info"]["snapshot_id"],
+                         result["b13"]["info"]["snapshot_id"])
+        self.assertEqual(result["b13"]["record"]["profile_enabled"], 0)
+        self.assertIsNone(
+            result["b13"]["record"]["segment_t0_entry_to_first_obs_count"])
 
     def test_phase_ext_op10_255_branches(self):
         # Fix2 P1 table: only same-reset + no feature bit is the
@@ -3928,6 +4066,143 @@ int main(void) {
             self.assertEqual(obj["ext"]["status"], "ok")
             self.assertEqual(obj["retry"]["reason"], reason)
             self.assertNotIn("record", obj["retry"])
+
+
+    def test_phase_b13_fetch_print_and_json(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
+                    | scan_rate_diag.MUX_FEATURE_PHASE_B13)
+        device = FakeMuxPhaseDevice(ext="ok", retry="ok", b13="ok",
+                                    query_features=features)
+        result = scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(
+            device.ops[-1 - scan_rate_diag.MUX_PHASE_B13_AGG_PAGE_COUNT:],
+            [14] + [15] * scan_rate_diag.MUX_PHASE_B13_AGG_PAGE_COUNT)
+        b13 = result["b13"]
+        self.assertEqual(b13["status"], "ok")
+        record = b13["record"]
+        self.assertEqual(record["profile_enabled"], 1)
+        self.assertEqual(record["retry_follow_count"], 2)
+        self.assertEqual(record["retry_follow_gpio_range"], 1)
+        self.assertAlmostEqual(record["retry_follow_fault_rate"], 0.5)
+        self.assertEqual(
+            record["segment_t3_decision_to_extra_count"], 1)
+        self.assertAlmostEqual(
+            record["segment_t0_entry_to_first_obs_average_cycles"],
+            75.0)
+        self.assertEqual(record["first_follow_fault_valid"], 1)
+        self.assertEqual(
+            record["first_follow_fault_prev_isr_cycles"], 18579)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "phase.json")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                exit_code = scan_rate_diag.run_mux_phase_mode(
+                    FakeMuxPhaseDevice(ext="ok", retry="ok", b13="ok",
+                                       query_features=features),
+                    self.phase_args(phase_json=path))
+            self.assertEqual(exit_code, 0)
+            self.assertIn("phase_b13", stdout.getvalue())
+            self.assertIn("segment t3_decision_to_extra",
+                          stdout.getvalue())
+            self.assertIn("first_follow_fault", stdout.getvalue())
+            with open(path, encoding="utf-8") as f:
+                import json
+                obj = json.load(f)
+        self.assertEqual(
+            obj["b13"]["record"]["retry_follow_count"], 2)
+
+    def test_phase_b13_normal_build_segments_null(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
+                    | scan_rate_diag.MUX_FEATURE_PHASE_B13)
+        device = FakeMuxPhaseDevice(
+            ext="ok", retry="ok", b13="ok", query_features=features,
+            b13_record=mux_phase_b13_record_bytes(profile=False),
+            b13_profile=0)
+        result = scan_rate_diag.fetch_mux_phase(device)
+        record = result["b13"]["record"]
+        self.assertEqual(record["profile_enabled"], 0)
+        self.assertIsNone(record["segment_t0_entry_to_first_obs_count"])
+        self.assertIsNone(record["profile_isr_count"])
+        self.assertEqual(record["retry_follow_count"], 2)
+
+    def test_phase_b13_field_table_matches_firmware_header(self):
+        import re
+        header = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "..", "include",
+            "mux_dma.h")
+        with open(header, encoding="utf-8") as f:
+            text = f.read()
+        enum_text = text[text.index("MUX_DMA_PB_VERSION = 0"):]
+        names = ["VERSION"]
+        previous = ""
+        for line in enum_text.splitlines()[1:]:
+            match = re.match(r"\s+MUX_DMA_PB_([A-Z0-9_]+)", line)
+            if match and not previous.rstrip().endswith(("=", "+")):
+                names.append(match.group(1))
+                if match.group(1) == "FIELDS":
+                    break
+            previous = line
+        self.assertEqual(names[-1], "FIELDS")
+        expanded = []
+        for name in names[:-1]:
+            lower = name.lower()
+            if lower == "segments":
+                expanded.extend(
+                    f"segment_{segment}_{field}"
+                    for segment in
+                    scan_rate_diag.MUX_PROFILE_SEGMENT_NAMES
+                    for field in ("count", "max_cycles",
+                                  "cumulative_lo", "cumulative_hi",
+                                  "at_max_isr_cycles"))
+            elif lower == "first_follow_fault_block":
+                expanded.extend(
+                    f"first_follow_fault_{field}"
+                    for field in
+                    scan_rate_diag.MUX_PHASE_B13_FOLLOW_BLOCK_FIELDS)
+            else:
+                expanded.append(lower)
+        self.assertEqual(expanded,
+                         list(scan_rate_diag.MUX_PHASE_B13_FIELDS))
+
+    def test_phase_b13_failures_partial_and_nonzero(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
+                    | scan_rate_diag.MUX_FEATURE_PHASE_B13)
+        cases = (
+            # Supporting firmware but op 14 unavailable.
+            (dict(ext="ok", retry="ok", b13="unavailable",
+                  query_features=features),
+             "phase_b13_snapshot_unavailable"),
+            # Consistency violation in the B1.3 record.
+            (dict(ext="ok", retry="ok", b13="ok",
+                  query_features=features,
+                  b13_record=mux_phase_b13_record_bytes(
+                      retry_follow_fault_count=9)),
+             "corrupt_phase_b13_record"),
+            # Page ID mismatch mid-op-15.
+            (dict(ext="ok", retry="ok", b13="ok",
+                  query_features=features, b13_corrupt_page=1),
+             "phase_b13_snapshot_id_mismatch"),
+        )
+        for kwargs, reason in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "phase.json")
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = scan_rate_diag.run_mux_phase_mode(
+                        FakeMuxPhaseDevice(**kwargs),
+                        self.phase_args(phase_json=path))
+                with open(path, encoding="utf-8") as f:
+                    import json
+                    obj = json.load(f)
+            self.assertEqual(exit_code, 1, reason)
+            self.assertIn(reason, stderr.getvalue())
+            self.assertEqual(obj["ext"]["status"], "ok")
+            self.assertEqual(obj["retry"]["status"], "ok")
+            self.assertEqual(obj["b13"]["reason"], reason)
+            self.assertNotIn("record", obj["b13"])
 
     def test_phase_cause_bit_names_and_evidence_nulls(self):
         # Fix1: cause bits decode by name (incl. the new

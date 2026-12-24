@@ -24,17 +24,20 @@ import scan_rate_diag  # noqa: E402
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 
-def build_harness(tmp):
+def build_harness(tmp, profile=False):
     gcc = shutil.which("gcc") or shutil.which("cc")
     if gcc is None:
         raise unittest.SkipTest("no C compiler for the firmware harness")
-    exe = os.path.join(tmp, "mux_phase_harness")
+    exe = os.path.join(
+        tmp, "mux_phase_harness_profile" if profile
+        else "mux_phase_harness")
     subprocess.run(
         [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror",
          "-I", os.path.join(ROOT, "include"),
          "-include", os.path.join(ROOT, "test", "test_config.h"),
          "-DHMK_ADC_MUX_TIMER_DMA=1",
          "-DHMK_16K_EXPERIMENT_BOARD=1",
+         *(["-DMUX_DMA_PHASE_PROFILE_ENABLED=1"] if profile else []),
          os.path.join(ROOT, "scripts", "mux_phase_harness.c"),
          os.path.join(ROOT, "src", "mux_dma.c"),
          "-o", exe],
@@ -94,7 +97,8 @@ class FaultyHarnessDevice(HarnessDevice):
         page = None
         if op in (scan_rate_diag.MUX_OP_PHASE_PAGE,
                   scan_rate_diag.MUX_OP_PHASE_EXT_PAGE,
-                  scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE):
+                  scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE,
+                  scan_rate_diag.MUX_OP_PHASE_B13_PAGE):
             page = report[3] | (report[4] << 8)
         return (not self.failed and op == self.fail_op
                 and (self.fail_page is None or page == self.fail_page))
@@ -390,6 +394,102 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertIn("info", obj["retry"])
         self.assertNotIn("record", obj["retry"])
         self.assertEqual(obj["record"]["total_comparisons"], 1)
+
+
+    def test_b13_retry_follow_record(self):
+        # B1.3: retry ISR followed by a GPIO_RANGE fault ISR on the
+        # same start_serial; follow counters + first pair evidence
+        # come from the real C aggregation.
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "retry_follow")
+        self.assertEqual(exit_code, 0, stderr)
+        b13 = obj["b13"]
+        self.assertEqual(b13["status"], "ok")
+        self.assertEqual(b13["info"]["snapshot_id"],
+                         obj["info"]["snapshot_id"])
+        self.assertEqual(b13["info"]["reset_id"],
+                         obj["info"]["reset_id"])
+        r = b13["record"]
+        self.assertEqual(r["profile_enabled"], 0)
+        self.assertIsNone(r["segment_t0_entry_to_first_obs_count"])
+        self.assertEqual(r["retry_follow_count"], 1)
+        self.assertEqual(r["retry_follow_fault_count"], 1)
+        self.assertEqual(r["retry_follow_gpio_range"], 1)
+        self.assertEqual(r["retry_follow_adc_range"], 0)
+        self.assertEqual(r["retry_follow_order"], 0)
+        self.assertEqual(r["retry_follow_interval_max_cycles"], 19699)
+        self.assertEqual(r["retry_follow_prev_isr_max_cycles"], 18579)
+        self.assertEqual(
+            r["retry_follow_entry_to_gpio_max_cycles"], 500)
+        self.assertEqual(r["first_follow_fault_valid"], 1)
+        self.assertEqual(r["first_follow_fault_prev_isr_cycles"], 18579)
+        self.assertEqual(
+            r["first_follow_fault_follow_interval_cycles"], 19699)
+        self.assertEqual(
+            r["first_follow_fault_follow_legacy_detail_reason"], 4)
+        self.assertEqual(r["first_follow_fault_follow_adc_before"], 42)
+        self.assertIn("phase_b13", stdout)
+        self.assertIn("first_follow_fault", stdout)
+
+    def test_b13_profile_harness_segments(self):
+        # Detailed-profile harness build: segment fields measured.
+        exe = build_harness(self.tmp.name, profile=True)
+        device = HarnessDevice(exe, "retry_follow")
+        try:
+            result = scan_rate_diag.fetch_mux_phase(device)
+        finally:
+            device.close()
+        r = result["b13"]["record"]
+        self.assertEqual(r["profile_enabled"], 1)
+        self.assertEqual(r["profile_isr_count"], 1)
+        self.assertEqual(r["profile_max_isr_total_cycles"], 7800)
+        self.assertEqual(r["segment_t0_entry_to_first_obs_count"], 1)
+        self.assertEqual(r["segment_t0_entry_to_first_obs_max_cycles"],
+                         100)
+        self.assertEqual(
+            r["segment_t11_other_at_max_isr_cycles"], 1200)
+        self.assertEqual(r["extra_attempt_max_cycles"], 500)
+        self.assertEqual(r["extra_attempt_total_count"], 1)
+
+    def test_b13_old_firmware_unsupported(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli("old_fw")
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["b13"]["status"], "unsupported")
+        self.assertNotIn("record", obj["b13"])
+        self.assertNotIn(
+            scan_rate_diag.MUX_OP_PHASE_B13_SNAPSHOT, device.ops)
+
+    def test_reset_before_op14_keeps_retry_partial(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_before_op14")
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_b13_snapshot_unavailable", stderr)
+        self.assertEqual(obj["retry"]["status"], "ok")
+        self.assertEqual(obj["b13"]["reason"],
+                         "phase_b13_snapshot_unavailable")
+        self.assertNotIn("record", obj["b13"])
+
+    def test_reset_mid_op15_partial_nonzero(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "reset_mid_op15")
+        self.assertEqual(exit_code, 1)
+        self.assertIn("phase_b13_page_read_failed", stderr)
+        self.assertEqual(obj["retry"]["status"], "ok")
+        self.assertIn("info", obj["b13"])
+        self.assertNotIn("record", obj["b13"])
+
+    def test_hid_failure_op15_partial_json(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli_fault(
+            "retry_follow", scan_rate_diag.MUX_OP_PHASE_B13_PAGE,
+            fail_page=1, kind="read")
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(obj["retry"]["status"], "ok")
+        self.assertEqual(obj["b13"]["status"], "error")
+        self.assertIn("info", obj["b13"])
+        self.assertNotIn("record", obj["b13"])
+        # No further queries after the physical disconnect.
+        self.assertEqual(
+            device.ops.count(scan_rate_diag.MUX_OP_PHASE_B13_PAGE), 2)
 
     def test_adc_sequence_regression_no_recovery(self):
         # Fix1 P0 case A generated through the common judgement

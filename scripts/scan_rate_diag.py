@@ -234,6 +234,9 @@ MUX_FEATURE_PHASE_EXT = 1 << 5
 # the retry record; old firmware without the bit is unsupported,
 # never zero counters.
 MUX_FEATURE_PHASE_RETRY = 1 << 6
+# B1.3 ops 14/15 (profile + retry-follow record) implemented;
+# same QUERY-gated fetch rules as the retry record.
+MUX_FEATURE_PHASE_B13 = 1 << 7
 
 MUX_STATE_SNAPSHOT_VALID = 1 << 0
 MUX_STATE_CLOCK_VALID = 1 << 1
@@ -987,6 +990,97 @@ MUX_PHASE_RETRY_FIELDS = (
 MUX_PHASE_RETRY_AGG_BYTES = len(MUX_PHASE_RETRY_FIELDS) * 4
 MUX_PHASE_RETRY_AGG_PAGE_COUNT = -(
     -MUX_PHASE_RETRY_AGG_BYTES // MUX_PAGE_DATA_SIZE)
+
+# Phase 3-C1.2 unit B1.3 profile + retry-follow record (ops
+# 14/15).  Ops 0-13 and the earlier aggregates are unchanged.
+# Fetched only when QUERY advertises MUX_FEATURE_PHASE_B13; old
+# firmware without the bit is unsupported, never zero counters.
+# Segment fields are measured only in the detailed-profile build
+# (profile_enabled=1); in the normal comparison build they stay
+# null.  Derived averages/rates are computed here at fetch time,
+# never in the ISR.
+MUX_OP_PHASE_B13_SNAPSHOT = 14
+MUX_OP_PHASE_B13_PAGE = 15
+MUX_PHASE_B13_AGG_VERSION = 1
+MUX_PROFILE_SEGMENT_NAMES = (
+    "t0_entry_to_first_obs",
+    "t1_legacy_obs",
+    "t2_obs_end_to_decision",
+    "t3_decision_to_extra",
+    "t4_extra_obs",
+    "t5_build",
+    "t6_legacy_judge",
+    "t7_pre_select",
+    "t8_post_select",
+    "t9_diagnostics",
+    "t10_stage_publish",
+    "t11_other",
+)
+MUX_PHASE_B13_FOLLOW_BLOCK_FIELDS = (
+    "valid",
+    "start_serial",
+    "reset_id",
+    "prev_entry_cycle",
+    "prev_isr_cycles",
+    "prev_half_flag",
+    "prev_extra_attempts",
+    "prev_early_cause_bits",
+    "prev_decision_delta_cycles",
+    "prev_extra_start_delta_cycles",
+    "prev_legacy_accepted",
+    "prev_post_reject_reason",
+    "follow_entry_cycle",
+    "follow_interval_cycles",
+    "follow_entry_to_gpio_cycles",
+    "follow_half_flag",
+    "follow_legacy_fault_reason",
+    "follow_legacy_detail_reason",
+    "follow_phase_reject_reason",
+    "follow_outcome_fault",
+    "follow_attempt_count",
+    "follow_adc_before",
+    "follow_gpio_before",
+    "follow_gpio_after",
+    "follow_odt",
+    "follow_cnt_after",
+    "follow_flags_after",
+    "valid_mask",
+)
+# B1.3 field order (mirrors MUX_DMA_PB_* in mux_dma.h).
+MUX_PHASE_B13_FIELDS = (
+    "version",
+    "byte_length",
+    "snapshot_id",
+) + tuple(f"valid_mask_{i}" for i in range(4)) + (
+    "profile_enabled",
+    "allow_one_step",
+    "allow_step0_complete",
+    "comparison_retry_enabled",
+) + tuple(
+    f"segment_{segment}_{name}"
+    for segment in MUX_PROFILE_SEGMENT_NAMES
+    for name in ("count", "max_cycles", "cumulative_lo",
+                 "cumulative_hi", "at_max_isr_cycles")
+) + (
+    "profile_max_isr_total_cycles",
+    "profile_isr_count",
+    "extra_attempt_max_cycles",
+    "extra_attempt_total_count",
+    "retry_follow_count",
+    "retry_follow_fault_count",
+    "retry_follow_gpio_range",
+    "retry_follow_adc_range",
+    "retry_follow_order",
+    "retry_follow_interval_max_cycles",
+    "retry_follow_prev_isr_max_cycles",
+    "retry_follow_entry_to_gpio_max_cycles",
+) + tuple(
+    f"first_follow_fault_{name}"
+    for name in MUX_PHASE_B13_FOLLOW_BLOCK_FIELDS
+)
+MUX_PHASE_B13_AGG_BYTES = len(MUX_PHASE_B13_FIELDS) * 4
+MUX_PHASE_B13_AGG_PAGE_COUNT = -(
+    -MUX_PHASE_B13_AGG_BYTES // MUX_PAGE_DATA_SIZE)
 
 HISTOGRAM_NAMES = (
     "fast_duration",
@@ -1952,6 +2046,9 @@ def _mux_parse_response(data, op: int = MUX_OP_QUERY) -> bytes:
             # 255 there is a supported-firmware failure (RESET /
             # unavailable snapshot), never old firmware.
             return response
+        if op == MUX_OP_PHASE_B13_SNAPSHOT:
+            # Deferred likewise for op 14 (fetch_mux_phase_b13).
+            return response
         if op == MUX_OP_PHASE_SNAPSHOT:
             raise ProfileError(
                 "mux_phase_unsupported",
@@ -1978,6 +2075,7 @@ def _mux_parse_response(data, op: int = MUX_OP_QUERY) -> bytes:
             MUX_OP_PHASE_PAGE: "phase_page_read_failed",
             MUX_OP_PHASE_EXT_PAGE: "phase_ext_page_read_failed",
             MUX_OP_PHASE_RETRY_PAGE: "phase_retry_page_read_failed",
+            MUX_OP_PHASE_B13_PAGE: "phase_b13_page_read_failed",
         }
         raise ProfileError(
             reasons.get(op, "mux_op_failed"),
@@ -3441,6 +3539,41 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
                     retry["status"] = "error"
                 result["retry"] = retry
             errors.append(exc)
+    # B1.3: same QUERY holder decides the profile/retry-follow
+    # record (ops 14/15).  A physical HID disconnect in any earlier
+    # fetch stops further queries and keeps the first exception.
+    if any(_is_hid_failure(exc) for exc in errors):
+        first_hid = next(exc for exc in errors
+                         if _is_hid_failure(exc))
+        result["b13"] = {
+            "status": "error",
+            "reason": first_hid.reason,
+            "error": str(first_hid),
+            "failure": _attach_failure(first_hid),
+            "attempted": False,
+            "snapshot_id": info["snapshot_id"],
+            "snapshot_reset_id": info["reset_id"],
+        }
+    else:
+        try:
+            result["b13"] = fetch_mux_phase_b13(
+                device, info, timeout_ms, query_holder)
+            if result["b13"].get("status") == "ok":
+                _mux_phase_b13_cross_check(result)
+        except ProfileError as exc:
+            failure = _attach_failure(exc, "phase_b13")
+            if result.get("b13", {}).get("status") != "ok":
+                b13 = getattr(exc, "b13", None)
+                if not isinstance(b13, dict):
+                    b13 = {"status": "error"
+                           if _is_hid_failure(exc) else "corrupt",
+                           "reason": exc.reason,
+                           "error": str(exc)}
+                b13.setdefault("failure", failure)
+                if _is_hid_failure(exc):
+                    b13["status"] = "error"
+                result["b13"] = b13
+            errors.append(exc)
     if errors:
         partial = dict(result)
         partial.update(
@@ -4284,6 +4417,426 @@ def _mux_phase_retry_cross_check(result: dict):
         1_000_000 * retry["post_old_only"] / total if total else None)
 
 
+def parse_mux_phase_b13_info(response: bytes, phase_info: dict) -> dict:
+    """Parse a PHASE_B13_SNAPSHOT response (op 14)."""
+    header = parse_mux_header(response)
+    if header["op"] != MUX_OP_PHASE_B13_SNAPSHOT:
+        raise ProfileError(
+            "op_mismatch",
+            f"Mux DMA op mismatch: got {header['op']} "
+            f"(expected {MUX_OP_PHASE_B13_SNAPSHOT})",
+        )
+    if header["data_bytes"] != MUX_PHASE_INFO_BYTES:
+        raise ProfileError(
+            "unsupported_phase_b13_layout",
+            f"Mux DMA phase B1.3 info data is "
+            f"{header['data_bytes']} bytes "
+            f"(expected {MUX_PHASE_INFO_BYTES})",
+        )
+    version, byte_length, page_count, snapshot_id, enabled, mode = \
+        struct.unpack_from("<IIIIII", header["data"], 0)
+    if version != MUX_PHASE_B13_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_b13_version",
+            f"Unsupported mux DMA phase B1.3 version: {version} "
+            f"(expected {MUX_PHASE_B13_AGG_VERSION})",
+        )
+    if byte_length != MUX_PHASE_B13_AGG_BYTES or \
+            page_count != MUX_PHASE_B13_AGG_PAGE_COUNT or \
+            header["page_count"] != MUX_PHASE_B13_AGG_PAGE_COUNT:
+        raise ProfileError(
+            "unsupported_phase_b13_layout",
+            f"Unsupported mux DMA phase B1.3 layout: "
+            f"byte_length={byte_length} page_count={page_count} "
+            f"(expected {MUX_PHASE_B13_AGG_BYTES} bytes, "
+            f"{MUX_PHASE_B13_AGG_PAGE_COUNT} pages)",
+        )
+    if snapshot_id != header["snapshot_id"] or snapshot_id == 0 or \
+            snapshot_id != phase_info["snapshot_id"]:
+        raise ProfileError(
+            "corrupt_phase_b13_info",
+            "Mux DMA phase B1.3 snapshot_id disagrees with the "
+            f"phase snapshot ({snapshot_id} != "
+            f"{phase_info['snapshot_id']}); snapshots must not be "
+            "mixed",
+        )
+    if header["reset_id"] != phase_info["reset_id"]:
+        raise ProfileError(
+            "phase_b13_inconsistent",
+            "Mux DMA phase B1.3 reset_id disagrees with the phase "
+            f"snapshot ({header['reset_id']} != "
+            f"{phase_info['reset_id']}); snapshots must not be "
+            "mixed",
+        )
+    if enabled not in (0, 1) or mode != phase_info["mode"]:
+        raise ProfileError(
+            "corrupt_phase_b13_info",
+            f"Mux DMA phase B1.3 profile_enabled={enabled} "
+            f"mode={mode} is inconsistent",
+        )
+    return {
+        "version": version,
+        "byte_length": byte_length,
+        "page_count": page_count,
+        "snapshot_id": snapshot_id,
+        "profile_enabled": enabled,
+        "mode": mode,
+        "reset_id": header["reset_id"],
+    }
+
+
+def parse_mux_phase_b13_record(data: bytes, info: dict) -> dict:
+    """Parse and consistency-check the reassembled B1.3 table.
+
+    Segment averages and follow rates are derived here (None for a
+    zero denominator, never 0).  Unmeasured fields (segment data
+    in the normal build, follow maxima before any follow, absent
+    first-fault block) stay None.
+    """
+    if len(data) != MUX_PHASE_B13_AGG_BYTES:
+        raise ProfileError(
+            "corrupt_phase_b13_record",
+            f"Mux DMA phase B1.3 aggregate is {len(data)} bytes "
+            f"(expected {MUX_PHASE_B13_AGG_BYTES})",
+        )
+    values = struct.unpack_from(
+        "<" + "I" * len(MUX_PHASE_B13_FIELDS), data, 0
+    )
+    raw = dict(zip(MUX_PHASE_B13_FIELDS, values))
+    if raw["version"] != MUX_PHASE_B13_AGG_VERSION:
+        raise ProfileError(
+            "unsupported_phase_b13_version",
+            f"Unsupported mux DMA phase B1.3 version: "
+            f"{raw['version']} (expected "
+            f"{MUX_PHASE_B13_AGG_VERSION})",
+        )
+    if raw["byte_length"] != MUX_PHASE_B13_AGG_BYTES or \
+            raw["snapshot_id"] != info["snapshot_id"] or \
+            raw["profile_enabled"] != info["profile_enabled"]:
+        raise ProfileError(
+            "corrupt_phase_b13_record",
+            "Mux DMA phase B1.3 body disagrees with its info",
+        )
+    masks = [raw[f"valid_mask_{i}"] for i in range(4)]
+    fields = {}
+    for index, name in enumerate(MUX_PHASE_B13_FIELDS):
+        observed = masks[index // 32] & (1 << (index % 32))
+        fields[name] = raw[name] if observed else None
+
+    def corrupt(message):
+        raise ProfileError("corrupt_phase_b13_record", message)
+
+    for name in ("profile_enabled", "allow_one_step",
+                 "allow_step0_complete", "comparison_retry_enabled",
+                 "retry_follow_count", "retry_follow_fault_count",
+                 "retry_follow_gpio_range", "retry_follow_adc_range",
+                 "retry_follow_order"):
+        if fields[name] is None:
+            corrupt(f"Mux DMA phase B1.3 {name} is unmeasured")
+    if fields["profile_enabled"] not in (0, 1) or \
+            fields["allow_one_step"] not in (0, 1) or \
+            fields["allow_step0_complete"] not in (0, 1) or \
+            fields["comparison_retry_enabled"] not in (0, 1) or \
+            fields["comparison_retry_enabled"] != \
+            1 - fields["allow_one_step"]:
+        corrupt("Mux DMA phase B1.3 allow/profile flags are "
+                "inconsistent")
+    if fields["retry_follow_fault_count"] > \
+            fields["retry_follow_count"]:
+        corrupt("Mux DMA phase B1.3 follow faults exceed follows")
+    for name in ("retry_follow_gpio_range", "retry_follow_adc_range",
+                 "retry_follow_order"):
+        if fields[name] > fields["retry_follow_fault_count"]:
+            corrupt(f"Mux DMA phase B1.3 {name} exceeds follow "
+                    "faults")
+    if fields["retry_follow_count"] == 0:
+        for name in ("retry_follow_interval_max_cycles",
+                     "retry_follow_prev_isr_max_cycles",
+                     "retry_follow_entry_to_gpio_max_cycles"):
+            if fields[name] is not None:
+                corrupt(f"Mux DMA phase B1.3 {name} measured "
+                        "without any follow")
+    # Segments: measured only in the profile build.  A segment
+    # that never executed keeps count/max/cumulative null; the
+    # at-max-ISR value is null when the segment did not run in
+    # the maximum ISR.  Cumulative is a 64-bit lo/hi pair.
+    if not fields["profile_enabled"]:
+        for segment in MUX_PROFILE_SEGMENT_NAMES:
+            if fields[f"segment_{segment}_count"] is not None:
+                corrupt("Mux DMA phase B1.3 segment data present "
+                        "although profile_enabled=0")
+        if fields["profile_isr_count"] is not None:
+            corrupt("Mux DMA phase B1.3 profile counts present "
+                    "although profile_enabled=0")
+    for segment in MUX_PROFILE_SEGMENT_NAMES:
+        count = fields[f"segment_{segment}_count"]
+        cumulative = None
+        if count is not None:
+            if count == 0 or \
+                    fields[f"segment_{segment}_max_cycles"] is None or \
+                    fields[f"segment_{segment}_cumulative_lo"] \
+                    is None or \
+                    fields[f"segment_{segment}_cumulative_hi"] \
+                    is None:
+                corrupt(f"Mux DMA phase B1.3 segment {segment} "
+                        "is inconsistent")
+            cumulative = (
+                fields[f"segment_{segment}_cumulative_lo"]
+                | (fields[f"segment_{segment}_cumulative_hi"] << 32))
+            if cumulative < fields[f"segment_{segment}_max_cycles"]:
+                corrupt(f"Mux DMA phase B1.3 segment {segment} "
+                        "cumulative below its maximum")
+        fields[f"segment_{segment}_cumulative_cycles"] = cumulative
+        fields[f"segment_{segment}_average_cycles"] = (
+            cumulative / count if count else None)
+    if fields["profile_enabled"] and \
+            fields["profile_isr_count"]:
+        if fields["profile_max_isr_total_cycles"] is None:
+            corrupt("Mux DMA phase B1.3 profile maximum total "
+                    "is unmeasured")
+        at_max = [
+            fields[f"segment_{segment}_at_max_isr_cycles"]
+            for segment in MUX_PROFILE_SEGMENT_NAMES
+        ]
+        if sum(v for v in at_max if v is not None) > \
+                fields["profile_max_isr_total_cycles"]:
+            corrupt("Mux DMA phase B1.3 at-max-ISR segments sum "
+                    "above the maximum ISR total")
+    # First follow-fault pair block: internal valid_mask marks
+    # obtained fields; the rest read as null.
+    if fields.get("first_follow_fault_valid") is not None:
+        if fields["first_follow_fault_valid"] != 1:
+            corrupt("Mux DMA phase B1.3 first follow fault block "
+                    "valid flag is not 1")
+        mask = fields.get("first_follow_fault_valid_mask") or 0
+        for bit, name in enumerate(MUX_PHASE_B13_FOLLOW_BLOCK_FIELDS):
+            if not mask & (1 << bit):
+                fields[f"first_follow_fault_{name}"] = None
+        if fields["retry_follow_fault_count"] == 0:
+            corrupt("Mux DMA phase B1.3 first follow fault block "
+                    "present without follow faults")
+    fields["retry_follow_fault_rate"] = (
+        fields["retry_follow_fault_count"]
+        / fields["retry_follow_count"]
+        if fields["retry_follow_count"] else None)
+    return fields
+
+
+def fetch_mux_phase_b13(device, phase_info: dict,
+                        timeout_ms: int = 1000,
+                        query_holder: dict | None = None) -> dict:
+    """Fetch the B1.3 profile + retry-follow record (ops 14/15).
+
+    Same support/generation rules as the retry record: one
+    read-only QUERY (reused via ``query_holder``) decides support;
+    no B1.3 feature bit means old firmware -> unsupported, never
+    zero counters.  A changed reset_id, a 255 answer to op 14 on
+    supporting firmware, an ID mismatch, a missing page or an HID
+    failure raises ProfileError with a ``b13`` dict attached so
+    the caller keeps the partial JSON and exits nonzero.
+    """
+    base = {
+        "snapshot_id": phase_info["snapshot_id"],
+        "snapshot_reset_id": phase_info["reset_id"],
+    }
+    holder = query_holder if query_holder is not None else {}
+    control = holder.get("control")
+    if control is None and "error" in holder:
+        error = _wrap_query_failure(
+            "phase_b13_query_failed",
+            "Mux DMA phase B1.3 support QUERY already failed "
+            f"({holder['error'].reason}): {holder['error']}; "
+            "cannot tell old firmware from a reset-invalidated "
+            "snapshot, so the B1.3 record is reported unmeasured",
+            holder["error"], phase_info)
+        error.b13 = {"status": "error", "reason": error.reason,
+                     "error": str(error),
+                     "failure": error.failure, **base}
+        raise error
+    if control is None:
+        try:
+            control = _phase_control(
+                device, MUX_OP_QUERY, timeout_ms,
+                snapshot_id=phase_info["snapshot_id"],
+                reset_id=phase_info["reset_id"])
+        except ProfileError as exc:
+            error = _wrap_query_failure(
+                "phase_b13_query_failed",
+                "Mux DMA phase B1.3 support QUERY failed "
+                f"({exc.reason}): {exc}; cannot tell old firmware "
+                "from a reset-invalidated snapshot, so the B1.3 "
+                "record is reported unmeasured",
+                exc, phase_info)
+            error.b13 = {"status": "error", "reason": error.reason,
+                         "error": str(error),
+                         "failure": error.failure, **base}
+            raise error from exc
+        holder["control"] = control
+    if control["reset_id"] != phase_info["reset_id"]:
+        error = ProfileError(
+            "phase_snapshot_invalidated_by_reset",
+            "Mux DMA phase snapshot was invalidated by a diagnostic "
+            "RESET before the B1.3 readout (snapshot reset_id "
+            f"{phase_info['reset_id']}, current reset_id "
+            f"{control['reset_id']}); the obtained records are kept "
+            "and no B1.3 counters were treated as zero",
+        )
+        error.b13 = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    if not control["features"] & MUX_FEATURE_PHASE_B13:
+        return {
+            "status": "unsupported",
+            "reason": "mux_phase_b13_unsupported",
+            "error": "firmware does not support the B1.3 phase "
+                     "profile/retry-follow aggregate (QUERY shows "
+                     "no phase-B1.3 feature and an unchanged "
+                     "reset_id); no B1.3 counters were treated "
+                     "as zero",
+            **base,
+            "current_reset_id": control["reset_id"],
+        }
+    try:
+        _phase_send(device, MUX_OP_PHASE_B13_SNAPSHOT,
+                    bytes([MUX_OP_PHASE_B13_SNAPSHOT]),
+                    snapshot_id=phase_info["snapshot_id"],
+                    reset_id=phase_info["reset_id"])
+        response = _phase_read(
+            device, MUX_OP_PHASE_B13_SNAPSHOT, timeout_ms,
+            snapshot_id=phase_info["snapshot_id"],
+            reset_id=phase_info["reset_id"])
+    except ProfileError as exc:
+        if not hasattr(exc, "b13"):
+            exc.b13 = {"status": "error"
+                       if _is_hid_failure(exc) else "corrupt",
+                       "reason": exc.reason, "error": str(exc),
+                       "failure": _attach_failure(exc, "op14"),
+                       **base}
+        raise
+    if response[0] == COMMAND_UNKNOWN:
+        error = ProfileError(
+            "phase_b13_snapshot_unavailable",
+            "Mux DMA phase B1.3 op "
+            f"{MUX_OP_PHASE_B13_SNAPSHOT} answered "
+            f"{COMMAND_UNKNOWN} although the firmware advertises "
+            "the B1.3 record and reset_id "
+            f"{phase_info['reset_id']} is unchanged; the committed "
+            "B1.3 snapshot is unavailable (not attributed to "
+            "old firmware)",
+        )
+        error.b13 = {
+            "status": "error", "reason": error.reason,
+            "error": str(error), **base,
+            "current_reset_id": control["reset_id"],
+        }
+        raise error
+    try:
+        info = parse_mux_phase_b13_info(response, phase_info)
+        pages = []
+        for page_index in range(MUX_PHASE_B13_AGG_PAGE_COUNT):
+            payload = struct.pack(
+                "<BHI", MUX_OP_PHASE_B13_PAGE, page_index,
+                info["snapshot_id"],
+            )
+            _phase_send(device, MUX_OP_PHASE_B13_PAGE, payload,
+                        page=page_index,
+                        snapshot_id=info["snapshot_id"],
+                        reset_id=info["reset_id"])
+            header = parse_mux_header(
+                _phase_read(device, MUX_OP_PHASE_B13_PAGE,
+                            timeout_ms, page=page_index,
+                            snapshot_id=info["snapshot_id"],
+                            reset_id=info["reset_id"])
+            )
+            if header["op"] != MUX_OP_PHASE_B13_PAGE:
+                raise ProfileError(
+                    "op_mismatch",
+                    f"Mux DMA op mismatch: got {header['op']} "
+                    f"(expected {MUX_OP_PHASE_B13_PAGE})",
+                )
+            if header["reset_id"] != info["reset_id"]:
+                raise ProfileError(
+                    "phase_b13_reset_id_mismatch",
+                    f"Mux DMA phase B1.3 page {page_index} belongs "
+                    f"to reset_id {header['reset_id']} (expected "
+                    f"{info['reset_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["snapshot_id"] != info["snapshot_id"]:
+                raise ProfileError(
+                    "phase_b13_snapshot_id_mismatch",
+                    f"Mux DMA phase B1.3 page {page_index} belongs "
+                    f"to snapshot {header['snapshot_id']} (expected "
+                    f"{info['snapshot_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["page_count"] != MUX_PHASE_B13_AGG_PAGE_COUNT \
+                    or header["page_index"] != page_index:
+                raise ProfileError(
+                    "page_missing",
+                    f"Mux DMA phase B1.3 page missing/out of "
+                    f"order: requested {page_index}, got "
+                    f"{header['page_index']} of "
+                    f"{header['page_count']}",
+                )
+            expected_bytes = min(
+                MUX_PAGE_DATA_SIZE,
+                MUX_PHASE_B13_AGG_BYTES
+                - page_index * MUX_PAGE_DATA_SIZE,
+            )
+            if header["data_bytes"] != expected_bytes:
+                raise ProfileError(
+                    "page_short",
+                    f"Mux DMA phase B1.3 page {page_index} has "
+                    f"{header['data_bytes']} data bytes (expected "
+                    f"{expected_bytes})",
+                )
+            pages.append(header["data"])
+        record = parse_mux_phase_b13_record(b"".join(pages), info)
+    except ProfileError as exc:
+        if not hasattr(exc, "b13"):
+            exc.b13 = {"status": "error"
+                       if _is_hid_failure(exc) else "corrupt",
+                       "reason": exc.reason, "error": str(exc),
+                       "failure": _attach_failure(exc, "op15"),
+                       **base}
+            if "info" in locals():
+                exc.b13["info"] = info
+        raise
+    return {"status": "ok", "info": info, "record": record}
+
+
+def _mux_phase_b13_cross_check(result: dict):
+    """B1.3 record must be the same generation as normal/retry."""
+    info = result["info"]
+    b13_info = result["b13"]["info"]
+    b13 = result["b13"]["record"]
+    if b13_info["snapshot_id"] != info["snapshot_id"] or \
+            b13_info["reset_id"] != info["reset_id"] or \
+            b13["allow_one_step"] != info["allow_one_step"]:
+        raise ProfileError(
+            "phase_b13_inconsistent",
+            "Mux DMA phase B1.3 snapshot/reset/allow disagrees "
+            "with the normal record; records from different "
+            "generations must not be mixed",
+        )
+    retry = result.get("retry") or {}
+    if retry.get("status") == "ok":
+        executed = retry["record"].get("executed")
+        if executed is not None and \
+                b13["retry_follow_count"] > executed:
+            raise ProfileError(
+                "phase_b13_inconsistent",
+                "Mux DMA phase B1.3 retry_follow_count="
+                f"{b13['retry_follow_count']} exceeds retry "
+                f"executed={executed} under snapshot_id "
+                f"{info['snapshot_id']}",
+            )
+
+
 def _mux_phase_block_text(fields: dict, prefix: str) -> str:
     if not fields[f"{prefix}_valid"]:
         return "none"
@@ -4408,6 +4961,7 @@ def print_mux_phase(result: dict):
         if ext.get("error"):
             print(f"  phase_ext error: {ext['error']}")
         _print_mux_phase_retry(result)
+        _print_mux_phase_b13(result)
         return
     e = ext["record"]
     print(
@@ -4447,6 +5001,7 @@ def print_mux_phase(result: dict):
         )
     print(f"  first_step0: {_mux_phase_block_text(e, 'first_step0')}")
     _print_mux_phase_retry(result)
+    _print_mux_phase_b13(result)
 
 
 def _mux_phase_retry_evidence_text(fields: dict, prefix: str) -> str:
@@ -4566,6 +5121,94 @@ def _print_mux_phase_retry(result: dict):
                    "first_recovered"):
         print(f"  {prefix}: "
               f"{_mux_phase_retry_evidence_text(r, prefix)}")
+
+
+def _print_mux_phase_b13(result: dict):
+    b13 = result.get("b13") or {"status": "unsupported"}
+    if b13["status"] != "ok":
+        reason = b13.get("reason")
+        print(f"  phase_b13: {b13['status']}"
+              + (f" ({reason})" if reason else "")
+              + " (B1.3 profile/retry-follow counters not measured)")
+        if b13.get("error"):
+            print(f"  phase_b13 error: {b13['error']}")
+        return
+    r = b13["record"]
+    print(
+        f"  phase_b13 profile_enabled={r['profile_enabled']} "
+        f"comparison_retry_enabled={r['comparison_retry_enabled']} "
+        f"retry_follow count={r['retry_follow_count']} "
+        f"fault={r['retry_follow_fault_count']} "
+        f"gpio_range={r['retry_follow_gpio_range']} "
+        f"adc_range={r['retry_follow_adc_range']} "
+        f"order={r['retry_follow_order']} "
+        f"interval_max={r['retry_follow_interval_max_cycles']} "
+        f"prev_isr_max={r['retry_follow_prev_isr_max_cycles']} "
+        f"entry_to_gpio_max="
+        f"{r['retry_follow_entry_to_gpio_max_cycles']}"
+    )
+    if r["profile_enabled"]:
+        print(
+            f"  profile isr_count={r['profile_isr_count']} "
+            f"max_isr_total_cycles="
+            f"{r['profile_max_isr_total_cycles']} "
+            f"extra_attempt_max_cycles="
+            f"{r['extra_attempt_max_cycles']} "
+            f"extra_attempt_total_count="
+            f"{r['extra_attempt_total_count']}"
+        )
+        for segment in MUX_PROFILE_SEGMENT_NAMES:
+            count = r[f"segment_{segment}_count"]
+            if count is None:
+                print(f"  segment {segment}: not executed")
+                continue
+            average = r[f"segment_{segment}_average_cycles"]
+            print(
+                f"  segment {segment}: count={count} "
+                f"max={r[f'segment_{segment}_max_cycles']} "
+                f"average={average:.1f} "
+                f"cumulative="
+                f"{r[f'segment_{segment}_cumulative_cycles']} "
+                f"at_max_isr="
+                f"{r[f'segment_{segment}_at_max_isr_cycles']}"
+            )
+    if r.get("first_follow_fault_valid"):
+        get = lambda name: r[f"first_follow_fault_{name}"]
+        print(
+            f"  first_follow_fault: start_serial="
+            f"{get('start_serial')} reset_id={get('reset_id')} "
+            f"prev_entry={get('prev_entry_cycle')} "
+            f"prev_isr_cycles={get('prev_isr_cycles')} "
+            f"prev_half={get('prev_half_flag')} "
+            f"prev_extra_attempts={get('prev_extra_attempts')} "
+            f"prev_cause_bits=0x{get('prev_early_cause_bits'):03X}"
+            f"({mux_phase_cause_bit_names(get('prev_early_cause_bits'))}) "
+            f"prev_decision_delta="
+            f"{get('prev_decision_delta_cycles')} "
+            f"prev_extra_start_delta="
+            f"{get('prev_extra_start_delta_cycles')} "
+            f"prev_legacy_accepted={get('prev_legacy_accepted')} "
+            f"prev_post_reject="
+            f"{MUX_PHASE_REJECT_REASON_NAMES.get(get('prev_post_reject_reason'), get('prev_post_reject_reason'))} "
+            f"follow_entry={get('follow_entry_cycle')} "
+            f"follow_interval={get('follow_interval_cycles')} "
+            f"follow_entry_to_gpio="
+            f"{get('follow_entry_to_gpio_cycles')} "
+            f"follow_half={get('follow_half_flag')} "
+            f"follow_legacy_fault={get('follow_legacy_fault_reason')} "
+            f"follow_legacy_detail="
+            f"{MUX_FAULT_DETAIL_NAMES.get(get('follow_legacy_detail_reason'), get('follow_legacy_detail_reason'))} "
+            f"follow_phase_reject="
+            f"{MUX_PHASE_REJECT_REASON_NAMES.get(get('follow_phase_reject_reason'), get('follow_phase_reject_reason'))} "
+            f"follow_attempts={get('follow_attempt_count')} "
+            f"follow_adc_before={get('follow_adc_before')} "
+            f"follow_gpio={get('follow_gpio_before')}->"
+            f"{get('follow_gpio_after')} odt={get('follow_odt')} "
+            f"cnt_after={get('follow_cnt_after')} "
+            f"flags_after=0x{(get('follow_flags_after') or 0):02X}"
+        )
+    else:
+        print("  first_follow_fault: none")
 
 
 def mux_snapshot_intrinsic_issue(snapshot: dict) -> str | None:
