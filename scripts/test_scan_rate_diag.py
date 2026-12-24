@@ -3311,11 +3311,11 @@ def mux_phase_diag1_record_bytes(evidence=False, **overrides):
     ISR to the USB group with a max_t0 / first_t0_over block
     (T0 2037, overlap 1698, residual 339; synthetic).
     """
-    fields = {name: 0 for name in scan_rate_diag.MUX_PHASE_DIAG1_FIELDS}
+    fields = {name: 0 for name in scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS}
     total = 479079
     fields.update(
         version=1,
-        byte_length=scan_rate_diag.MUX_PHASE_DIAG1_BYTES,
+        byte_length=scan_rate_diag.MUX_PHASE_DIAG1_V1_BYTES,
         snapshot_id=5,
         diag_enabled=1,
         allow_one_step=0,
@@ -3399,7 +3399,7 @@ def mux_phase_diag1_record_bytes(evidence=False, **overrides):
     unobserved.update({"t0_usb_max_cycles", "t0_unknown_max_cycles"})
     # Evidence blocks absent by default.
     unobserved.update(
-        name for name in scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+        name for name in scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS
         if any(name.startswith(f"{kind}_")
                for kind in scan_rate_diag.MUX_DIAG1_EVIDENCE_KINDS))
     if evidence:
@@ -3481,15 +3481,228 @@ def mux_phase_diag1_record_bytes(evidence=False, **overrides):
     fields.update(overrides)
     masks = [0] * 28
     for index, name in enumerate(
-            scan_rate_diag.MUX_PHASE_DIAG1_FIELDS):
+            scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS):
         if name not in unobserved:
             masks[index // 32] |= 1 << (index % 32)
     for i in range(28):
         fields[f"valid_mask_{i}"] = masks[i]
     return struct.pack(
-        "<" + "I" * len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS),
+        "<" + "I" * len(scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS),
         *[fields[name] & 0xFFFFFFFF
-          for name in scan_rate_diag.MUX_PHASE_DIAG1_FIELDS],
+          for name in scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS],
+    )
+
+
+def mux_phase_diag1_v2_record_bytes(evidence=False, **overrides):
+    """Synthetic Diag1 v2 aggregate, identity-consistent.
+
+    evidence=True: one USB ISR, T0 2539, handler overlap 1700,
+    occupied overlap 2200 (residuals 839/339), core 6000,
+    post_core 500, inclusive 6500, C1 config serial 2
+    1944/540 while current config is serial 3 432/0.
+    """
+    names = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+    fields = {name: 0 for name in names}
+    total = 479079
+    fields.update(
+        version=2,
+        byte_length=scan_rate_diag.MUX_PHASE_DIAG1_BYTES,
+        snapshot_id=5, diag_enabled=1, reset_id=2, start_serial=3,
+        hclk_hz=216000000, pclk1_hz=54000000, pclk2_hz=108000000,
+        tmr2_hz=216000000, adc_hz=27000000, period_n=432,
+        compare_k=0, requested_delay_us=0,
+        current_config_start_serial=3, current_config_reset_id=2,
+        current_config_hclk_hz=216000000,
+        current_config_pclk1_hz=54000000,
+        current_config_pclk2_hz=108000000,
+        current_config_tmr2_hz=216000000,
+        current_config_adc_hz=27000000,
+        current_config_period_n=432, current_config_compare_k=0,
+        current_config_requested_delay_us=0,
+        current_config_valid=1,
+        c1_config_start_serial=2, c1_config_reset_id=2,
+        c1_config_start_cycle=6000, c1_config_start_ms=60,
+        c1_config_hclk_hz=216000000, c1_config_pclk1_hz=54000000,
+        c1_config_pclk2_hz=108000000, c1_config_tmr2_hz=216000000,
+        c1_config_adc_hz=27000000, c1_config_period_n=1944,
+        c1_config_compare_k=540, c1_config_requested_delay_us=2,
+        c1_config_valid=1,
+        c1_active=0, c1_start_count=1, c1_end_count=1,
+        c1_start_cycle=6000, c1_start_ms=60,
+        c1_latest_start_cycle=6000, c1_latest_start_ms=60,
+        c1_end_cycle=9000, c1_end_ms=90, c1_end_reason=2,
+        nvic_prigroup=3, nvic_prio_dma1_ch1=1,
+        nvic_prio_dma2_ch1=1, nvic_prio_systick=15,
+        nvic_enable_otghs=1, nvic_enable_wkup=1,
+        nvic_enable_dma1_ch1=1, nvic_enable_dma2_ch1=1,
+        nvic_systick_tickint=1, nvic_systick_enable=1,
+        nvic_snapshot_cycle=6000, nvic_snapshot_ms=60,
+        otghs_clock_enabled=1, gint_read_enabled=1,
+        crm_ahben1=0x20000000, mount_count=1,
+        first_mount_cycle=5000, first_mount_ms=50,
+        transition_total=1, transition0_type=0,
+        transition0_cycle=5000, transition0_ms=50,
+        transition0_valid_flags=5,
+        adc_isr_count=total, t0_no_usb_count=total,
+        t0_no_usb_total_lo=(total * 300) & 0xFFFFFFFF,
+        t0_no_usb_total_hi=(total * 300) >> 32,
+        t0_no_usb_max_cycles=500, usb_log_max_cycles=500,
+        adc_finalize_max_cycles=400, adc_finalize_last_cycles=300,
+        adc_core_max_cycles=6000, adc_inclusive_max_cycles=6500,
+        adc_inclusive_max_adc_seq=total,
+        adc_inclusive_max_core_cycles=6000,
+        adc_inclusive_max_post_core_cycles=500,
+        adc_inclusive_max_route=0,
+        adc_route_normal_count=total,
+        adc_route_normal_inclusive_max_cycles=6500,
+    )
+    unobserved = {
+        "last_adc_exit_cycle", "last_adc_uptime_ms", "last_adc_seq",
+        "adc_retry_inclusive_max_cycles",
+    }
+    unobserved.update(
+        f"transition{i}_{name}" for i in range(1, 8)
+        for name in ("type", "cycle", "ms", "valid_flags"))
+    for prefix in ("usb", "usb_c1"):
+        unobserved.update({
+            f"{prefix}_max_cycles", f"{prefix}_max_irq_id",
+            f"{prefix}_max_pending", f"{prefix}_max_gintsts",
+            f"{prefix}_first_usbrst_seq",
+            f"{prefix}_first_usbrst_cycle",
+            f"{prefix}_first_usbrst_ms",
+            f"{prefix}_first_enumdne_seq",
+            f"{prefix}_first_enumdne_cycle",
+            f"{prefix}_first_enumdne_ms",
+        })
+    unobserved.update({"t0_usb_max_cycles", "t0_unknown_max_cycles"})
+    for route in scan_rate_diag.MUX_DIAG1_ROUTE_NAMES[1:]:
+        unobserved.add(f"adc_route_{route}_inclusive_max_cycles")
+    unobserved.update(
+        name for name in names
+        if any(name.startswith(f"{kind}_")
+               for kind in scan_rate_diag.MUX_DIAG1_EVIDENCE_KINDS))
+    if evidence:
+        fields.update(
+            usb_hs_count=1, usb_total_count=1, usb_max_cycles=1700,
+            usb_max_irq_id=0, usb_max_pending=1 << 4,
+            usb_max_gintsts=1 << 4, usb_cumulative_lo=1700,
+            usb_cause_rxflvl_count=1, usb_dma1_active_count=1,
+            usb_occupied_max_cycles=2200,
+            usb_event_log_max_cycles=500,
+            usb_occupied_cumulative_lo=2200,
+            usb_log_cumulative_lo=500,
+            usb_c1_hs_count=1, usb_c1_total_count=1,
+            usb_c1_max_cycles=1700, usb_c1_max_irq_id=0,
+            usb_c1_max_pending=1 << 4, usb_c1_max_gintsts=1 << 4,
+            usb_c1_cumulative_lo=1700,
+            usb_c1_cause_rxflvl_count=1,
+            usb_c1_dma1_active_count=1,
+            usb_c1_occupied_max_cycles=2200,
+            usb_c1_event_log_max_cycles=500,
+            usb_c1_occupied_cumulative_lo=2200,
+            usb_c1_log_cumulative_lo=500,
+            usb_events_overlapping=1, adc_isr_with_usb=1,
+            total_overlap_lo=1700, segment_t0_event_count=1,
+            segment_t0_isr_count=1, segment_t0_overlap_lo=1700,
+            t0_usb_count=1, t0_usb_total_lo=2539,
+            t0_usb_max_cycles=2539, t0_usb_over1200_count=1,
+            t0_no_usb_count=total - 1,
+            t0_no_usb_total_lo=((total - 1) * 300) & 0xFFFFFFFF,
+            t0_no_usb_total_hi=((total - 1) * 300) >> 32,
+            t0_over_count=1, ring_latest_seq=1, ring_consumed_seq=1,
+            t0_raw_overlap_isr_count=1,
+            t0_raw_overlap_event_count=1,
+        )
+        unobserved.discard("t0_usb_max_cycles")
+        for prefix in ("usb", "usb_c1"):
+            for name in ("max_cycles", "max_irq_id", "max_pending",
+                         "max_gintsts"):
+                unobserved.discard(f"{prefix}_{name}")
+        for kind in ("first_t0_over", "max_t0"):
+            block = {
+                "valid": 1, "adc_seq": total, "reset_id": 2,
+                "start_serial": 2, "entry_cycle": 100000,
+                "first_t0_cycle": 102539,
+                "first_gpio_pre_cycle": 102559,
+                "exit_cycle": 106000, "t0_cycles": 2539,
+                "entry_to_gpio_cycles": 2559, "isr_cycles": 6000,
+                "uptime_ms": 100, "half_flag": 1, "boundary": 56,
+                "legacy_count": 1, "total_count": 1,
+                "publish_outcome": 1, "first_fault_relation": 0,
+                "usb_class": 1, "usb_overlap_t0_cycles": 1700,
+                "usb_overlap_total_cycles": 1700,
+                "unclassified_cycles": 0, "usb_event_count": 1,
+                "usb_omitted_count": 0, "missing_count": 0,
+                "early_action": 3, "early_cause_bits": 0,
+                "t0_handler_overlap_cycles": 1700,
+                "t0_occupied_overlap_cycles": 2200,
+                "t0_handler_residual_valid": 1,
+                "t0_occupied_residual_valid": 1,
+                "t0_residual_reason": 0, "usb_unknown_reason": 0,
+                "contradiction_event_count": 0,
+                "t0_handler_event_count": 1,
+                "t0_occupied_event_count": 1,
+                "core_cycles": 6000, "post_core_cycles": 500,
+                "inclusive_cycles": 6500, "finalize_cycles": 400,
+                "route": 0, "retry": 0,
+                "unresolved_deadline_next_start": 0,
+                "segment_unknown": 0,
+                "c1_config_start_serial": 2,
+                "c1_config_reset_id": 2,
+                "c1_config_start_cycle": 6000,
+                "c1_config_hclk_hz": 216000000,
+                "c1_config_pclk1_hz": 54000000,
+                "c1_config_pclk2_hz": 108000000,
+                "c1_config_tmr2_hz": 216000000,
+                "c1_config_adc_hz": 27000000,
+                "c1_config_period_n": 1944,
+                "c1_config_compare_k": 540,
+                "c1_config_requested_delay_us": 2,
+                "c1_config_valid": 1,
+                "attempt0_t0_delta": 2539,
+                "attempt0_t1_delta": 2685,
+                "attempt0_adc_before": 49, "attempt0_adc_after": 49,
+                "attempt0_gpio_before": 7, "attempt0_gpio_after": 7,
+                "attempt0_odt": 1, "attempt0_cnt_before": 10,
+                "attempt0_cnt_after": 69,
+                "attempt0_valid_mask": 0x1FF,
+                "usb0_seq": 1, "usb0_irq_id": 0,
+                "usb0_entry_cycle": 100339,
+                "usb0_exit_cycle": 102039,
+                "usb0_gintsts": 1 << 4,
+                "usb0_gintmsk": 0xFFFFFFFF,
+                "usb0_pending": 1 << 4,
+                "usb0_flags": 0xFB,
+                "usb0_overlap_t0_cycles": 1700,
+                "usb0_overlap_total_cycles": 1700,
+                "usb0_ms_at_exit": 100,
+                "usb0_log_end_cycle": 102539,
+                "usb0_overlap_t0_handler_cycles": 1700,
+                "usb0_overlap_t0_occupied_cycles": 2200,
+            }
+            for name, value in block.items():
+                fields[f"{kind}_{name}"] = value
+                unobserved.discard(f"{kind}_{name}")
+            header = scan_rate_diag.MUX_DIAG1_EVIDENCE_HEADER_FIELDS
+            masks = [0, 0, 0]
+            for index, name in enumerate(header):
+                if name in block or name.startswith("valid_mask_"):
+                    masks[index // 32] |= 1 << (index % 32)
+            for i in range(3):
+                fields[f"{kind}_valid_mask_{i}"] = masks[i]
+                unobserved.discard(f"{kind}_valid_mask_{i}")
+    unobserved.update(overrides.pop("_unobserved", ()))
+    unobserved.difference_update(overrides.pop("_observed", ()))
+    fields.update(overrides)
+    masks = [0] * 38
+    for index, name in enumerate(names):
+        if name not in unobserved:
+            masks[index // 32] |= 1 << (index % 32)
+    for i in range(38):
+        fields[f"valid_mask_{i}"] = masks[i]
+    return struct.pack(
+        "<" + "I" * len(names),
+        *[fields[name] & 0xFFFFFFFF for name in names],
     )
 
 
@@ -3505,7 +3718,7 @@ class FakeMuxPhaseDevice:
                  b13="unsupported", b13_record=None,
                  b13_corrupt_page=None, b13_profile=1,
                  diag1="unsupported", diag1_record=None,
-                 diag1_corrupt_page=None):
+                 diag1_corrupt_page=None, diag1_version=1):
         self.record = (record if record is not None
                        else mux_phase_record_bytes())
         self.unsupported = unsupported
@@ -3534,6 +3747,7 @@ class FakeMuxPhaseDevice:
                              else mux_phase_diag1_record_bytes(
                                  evidence=True))
         self.diag1_corrupt_page = diag1_corrupt_page
+        self.diag1_version = diag1_version
         self.ops = []
         self.queue = []
 
@@ -3663,16 +3877,14 @@ class FakeMuxPhaseDevice:
             if self.diag1 != "ok":
                 self.queue.append(bytes([255]) + bytes(63))
             else:
+                layout = scan_rate_diag.MUX_PHASE_DIAG1_LAYOUTS.get(
+                    self.diag1_version, (None, 3580, 77))
                 data = struct.pack(
-                    "<IIIIII", 1,
-                    scan_rate_diag.MUX_PHASE_DIAG1_BYTES,
-                    scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT,
-                    5, 1, 1,
+                    "<IIIIII", self.diag1_version, layout[1],
+                    layout[2], 5, 1, 1,
                 )
                 self.queue.append(mux_response(
-                    op, data, page_index=0,
-                    page_count=
-                    scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT,
+                    op, data, page_index=0, page_count=layout[2],
                     snapshot_id=5, reset_id=2))
         elif op == 17:
             page_index, expected_id = struct.unpack_from(
@@ -3683,9 +3895,11 @@ class FakeMuxPhaseDevice:
                 header_id = expected_id + 9
             start = page_index * 47
             data = self.diag1_record[start:start + 47]
+            layout = scan_rate_diag.MUX_PHASE_DIAG1_LAYOUTS.get(
+                    self.diag1_version, (None, 3580, 77))
             self.queue.append(mux_response(
                 op, data, page_index=page_index,
-                page_count=scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT,
+                page_count=layout[2],
                 snapshot_id=header_id, reset_id=2,
                 data_bytes=len(data)))
         else:
@@ -4506,8 +4720,8 @@ int main(void) {
         result = scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(
             device.ops[-1
-                       - scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT:],
-            [16] + [17] * scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
+                       - scan_rate_diag.MUX_PHASE_DIAG1_V1_PAGE_COUNT:],
+            [16] + [17] * scan_rate_diag.MUX_PHASE_DIAG1_V1_PAGE_COUNT)
         diag1 = result["diag1"]
         self.assertEqual(diag1["status"], "ok")
         record = diag1["record"]
@@ -4620,11 +4834,11 @@ int main(void) {
 
     def test_phase_diag1_field_table_anchors(self):
         self.assertEqual(
-            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 895)
-        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 3580)
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS), 895)
+        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_V1_BYTES, 3580)
         self.assertEqual(
-            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 77)
-        fields = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+            scan_rate_diag.MUX_PHASE_DIAG1_V1_PAGE_COUNT, 77)
+        fields = scan_rate_diag.MUX_PHASE_DIAG1_V1_FIELDS
         self.assertEqual(fields[31], "diag_enabled")
         self.assertEqual(fields[35], "reset_id")
         self.assertEqual(fields[56], "nvic_prigroup")
@@ -4633,18 +4847,156 @@ int main(void) {
         self.assertEqual(fields[225], "first_t0_over_valid")
         self.assertEqual(fields[761],
                          "first_retry_deadline_fail_valid")
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1196)
+        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 4784)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 102)
+        fields = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+        self.assertEqual(fields[41], "diag_enabled")
+        self.assertEqual(fields[45], "reset_id")
+        self.assertEqual(fields[92], "nvic_prigroup")
+        self.assertEqual(fields[151], "usb_hs_count")
+        self.assertEqual(fields[219], "adc_isr_count")
+        self.assertEqual(fields[311], "first_t0_over_valid")
+        self.assertEqual(fields[1019],
+                         "first_retry_deadline_fail_valid")
         header = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..",
             "include", "mux_diag1.h")
         with open(header, encoding="utf-8") as f:
             text = f.read()
-        self.assertIn("MUX_DIAG1_FIELDS = 895", text)
+        self.assertIn("MUX_DIAG1_FIELDS = 1196", text)
+        self.assertIn("MUX_DIAG1_VALID_MASKS 38", text)
         mux_header = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..",
             "include", "mux_dma.h")
         with open(mux_header, encoding="utf-8") as f:
             self.assertIn("MUX_DMA_OP_PHASE_DIAG1_SNAPSHOT 16",
                           f.read())
+
+    def test_phase_diag1_v2_residuals_config_inclusive(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 2}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v2_record_bytes(evidence=True), info)
+        self.assertEqual(record["diag1_version"], 2)
+        self.assertEqual(record["current_config"]["start_serial"], 3)
+        self.assertEqual(record["current_config"]["period_n"], 432)
+        self.assertEqual(record["c1_config"]["start_serial"], 2)
+        self.assertEqual(record["c1_config"]["period_n"], 1944)
+        self.assertEqual(record["c1_config"]["compare_k"], 540)
+        self.assertEqual(record["adc_inclusive_max_cycles"], 6500)
+        self.assertEqual(record["adc_core_max_cycles"], 6000)
+        ev = record["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["t0_handler_residual_cycles"], 839)
+        self.assertEqual(ev["t0_occupied_residual_cycles"], 339)
+        self.assertEqual(ev["t0_residual_cycles"], 839)
+        self.assertEqual(ev["core_cycles"], 6000)
+        self.assertEqual(ev["post_core_cycles"], 500)
+        self.assertEqual(ev["inclusive_cycles"], 6500)
+        self.assertEqual(ev["c1_config"]["period_n"], 1944)
+        usb = ev["usb_events"][0]
+        self.assertEqual(usb["handler_cycles"], 1700)
+        self.assertEqual(usb["log_cycles"], 500)
+        self.assertEqual(usb["occupied_cycles"], 2200)
+        self.assertTrue(usb["dma1_active"])
+        self.assertFalse(usb["retto_base"])
+
+    def test_phase_diag1_v2_contradiction_and_wkup_nulls(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 2}
+        # Contradiction: UNKNOWN, residuals null, raw kept.
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v2_record_bytes(
+                evidence=True,
+                contradiction_event_count=1,
+                contradiction_adc_isr_count=1,
+                t0_usb_count=0, t0_usb_total_lo=0,
+                t0_usb_over1200_count=0, t0_unknown_count=1,
+                t0_unknown_total_lo=2539,
+                t0_unknown_max_cycles=2539,
+                t0_unknown_over1200_count=1,
+                adc_isr_unknown=1,
+                _unobserved={"t0_usb_max_cycles"},
+                _observed={"t0_unknown_max_cycles"},
+                max_t0_usb_class=0,
+                max_t0_usb_unknown_reason=3,
+                max_t0_contradiction_event_count=1,
+                max_t0_t0_handler_residual_valid=0,
+                max_t0_t0_occupied_residual_valid=0,
+                max_t0_t0_residual_reason=2,
+                first_t0_over_usb_class=0,
+                first_t0_over_usb_unknown_reason=3,
+                first_t0_over_contradiction_event_count=1,
+                first_t0_over_t0_handler_residual_valid=0,
+                first_t0_over_t0_occupied_residual_valid=0,
+                first_t0_over_t0_residual_reason=2,
+            ), info)
+        ev = record["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["usb_class"], "unknown")
+        self.assertEqual(ev["usb_unknown_reason"], "dma1_inactive")
+        self.assertIsNone(ev["t0_handler_residual_cycles"])
+        self.assertIsNone(ev["t0_occupied_residual_cycles"])
+        self.assertEqual(ev["t0_occupied_overlap_cycles"], 2200)
+        # WKUP: GINT unacquired reads as null.
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v2_record_bytes(
+                evidence=True, max_t0_usb0_irq_id=1,
+                max_t0_usb0_flags=0xFA,
+                first_t0_over_usb0_irq_id=1,
+                first_t0_over_usb0_flags=0xFA), info)
+        usb = record["diag1_evidence"]["max_t0"]["usb_events"][0]
+        self.assertIsNone(usb["gintsts"])
+        self.assertIsNone(usb["pending"])
+        self.assertFalse(usb["gint_valid"])
+
+    def test_phase_diag1_v1_occupied_residual_null(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 1}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_record_bytes(evidence=True), info)
+        ev = record["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["t0_handler_residual_cycles"], 339)
+        self.assertIsNone(ev["t0_occupied_residual_cycles"])
+        self.assertEqual(ev["t0_occupied_residual_status"],
+                         "v1_no_log_end")
+        self.assertIsNone(record["c1_config"])
+        self.assertEqual(record["current_config"]["period_n"], 1944)
+
+    def test_phase_diag1_unknown_version_unsupported(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
+                    | scan_rate_diag.MUX_FEATURE_PHASE_B13
+                    | scan_rate_diag.MUX_FEATURE_PHASE_DIAG1)
+        device = FakeMuxPhaseDevice(
+            ext="ok", retry="ok", b13="ok", diag1="ok",
+            b13_record=mux_phase_b13_record_bytes(profile=False),
+            b13_profile=0, query_features=features,
+            diag1_version=3)
+        with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(ctx.exception.reason,
+                         "unsupported_phase_diag1_version")
+        self.assertNotIn(17, device.ops)
+
+    def test_phase_diag1_v2_fetch(self):
+        features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
+                    | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
+                    | scan_rate_diag.MUX_FEATURE_PHASE_B13
+                    | scan_rate_diag.MUX_FEATURE_PHASE_DIAG1)
+        # Normal record start_serial must match current (3).
+        device = FakeMuxPhaseDevice(
+            ext="ok", retry="ok", b13="ok", diag1="ok",
+            b13_record=mux_phase_b13_record_bytes(profile=False),
+            b13_profile=0, query_features=features,
+            diag1_version=2,
+            diag1_record=mux_phase_diag1_v2_record_bytes(
+                evidence=True, start_serial=2,
+                current_config_start_serial=2))
+        result = scan_rate_diag.fetch_mux_phase(device)
+        self.assertEqual(result["diag1"]["status"], "ok")
+        self.assertEqual(result["diag1"]["info"]["version"], 2)
+        self.assertEqual(
+            device.ops.count(17),
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
 
     def test_phase_cause_bit_names_and_evidence_nulls(self):
         # Fix1: cause bits decode by name (incl. the new

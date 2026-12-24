@@ -8,10 +8,20 @@
 #include "mux_diag1.h"
 #include "mux_dma.h"
 
+static uint32_t mock_log_end;
+static bool mock_clock_enabled = true;
+
 static void setup_diag(void) {
+  mock_clock_enabled = true;
   mux_diag1_test_reset();
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
-  mux_diag1_note_c1_start(0u, 0u, true, 2u);
+  const mux_diag1_config_t c1_config = {
+      .hclk_hz = 216000000u, .pclk1_hz = 54000000u,
+      .pclk2_hz = 108000000u, .tmr2_hz = 216000000u,
+      .adc_hz = 27000000u, .period_n = 1944u, .compare_k = 540u,
+      .requested_delay_us = 2u, .clock_valid = true,
+  };
+  mux_diag1_note_c1_start(0u, 0u, true, 2u, 2u, &c1_config);
   const mux_diag1_nvic_snapshot_t snapshot = {
       .prigroup = 3u,
       .prio_otghs = 0u,
@@ -73,10 +83,53 @@ static mux_diag1_adc_input_t make_input(uint32_t entry, uint32_t t0) {
   return input;
 }
 
+static uint32_t mock_clock(void) { return mock_log_end; }
+
+static uint32_t publish_usb_full(uint32_t irq_id, uint32_t entry,
+                                 uint32_t exit_cycle,
+                                 uint32_t log_end, uint32_t pending,
+                                 bool gint_valid, bool dma1_active,
+                                 bool dma1_valid, bool retto_base,
+                                 bool retto_valid) {
+  mock_log_end = log_end;
+  const mux_diag1_usb_event_input_t event = {
+      .irq_id = irq_id,
+      .entry_cycle = entry,
+      .exit_cycle = exit_cycle,
+      .gintsts = pending,
+      .gintmsk = 0xFFFFFFFFu,
+      .gint_valid = gint_valid,
+      .dma1_active = dma1_active,
+      .dma1_valid = dma1_valid,
+      .retto_base = retto_base,
+      .retto_valid = retto_valid,
+      .ms_at_exit = 100u,
+      .ms_valid = true,
+      .clock_fn = mock_clock_enabled ? mock_clock : NULL,
+  };
+  return mux_diag1_usb_publish(&event);
+}
+
 static void publish_usb(uint32_t entry, uint32_t exit_cycle,
                         uint32_t pending) {
-  mux_diag1_usb_publish(MUX_DIAG1_IRQ_OTGHS, entry, exit_cycle, pending,
-                        0xFFFFFFFFu, true, true, false, 100u, true);
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, entry, exit_cycle, exit_cycle,
+                   pending, true, true, true, false, true);
+}
+
+static void publish_usb_log(uint32_t entry, uint32_t exit_cycle,
+                            uint32_t log_end, uint32_t pending) {
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, entry, exit_cycle, log_end,
+                   pending, true, true, true, false, true);
+}
+
+// finalize + finish (a2 = a1 + post_core) through the real
+// bracket, as analog_mux_isr_exit does.
+static void finalize_finish(mux_diag1_adc_input_t *input,
+                            mux_diag1_adc_result_t *result,
+                            uint32_t post_core) {
+  mux_diag1_adc_finalize(input, result);
+  mux_diag1_adc_finish(input, result, input->exit_cycle + post_core,
+                       50u);
 }
 
 static uint32_t fields_buf[MUX_DIAG1_FIELDS];
@@ -161,7 +214,7 @@ static void test_finalize_usb_in_t0_and_no_usb(void) {
   publish_usb(100100u, 101798u, MUX_DIAG1_GINT_RXFLVL);
   mux_diag1_adc_input_t input = make_input(100000u, 2037u);
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(1698u, result.t0_overlap_cycles);
   TEST_ASSERT_EQUAL_UINT32(339u,
@@ -169,7 +222,7 @@ static void test_finalize_usb_in_t0_and_no_usb(void) {
 
   setup_diag();
   input = make_input(100000u, 2037u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(0u, result.t0_overlap_cycles);
   TEST_ASSERT_EQUAL_UINT32(2037u, result.t0_cycles); // residual
@@ -183,7 +236,7 @@ static void test_finalize_boundaries(void) {
   // USB starts exactly at first t0: T0 overlap 0, first-obs.
   publish_usb(101000u, 101500u, MUX_DIAG1_GINT_IEPINT);
   mux_diag1_adc_input_t input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(0u, result.t0_overlap_cycles);
   TEST_ASSERT_EQUAL_UINT32(1u, result.usb_event_count);
@@ -198,7 +251,7 @@ static void test_finalize_boundaries(void) {
   setup_diag();
   publish_usb(99000u, 99500u, MUX_DIAG1_GINT_RXFLVL);
   input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(0u, result.usb_event_count);
 
@@ -206,7 +259,7 @@ static void test_finalize_boundaries(void) {
   setup_diag();
   publish_usb(99500u, 100500u, MUX_DIAG1_GINT_RXFLVL);
   input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(500u, result.t0_overlap_cycles);
 }
@@ -221,7 +274,7 @@ static void test_finalize_two_usb_t0_one_retry(void) {
   publish_usb(100500u, 100700u, MUX_DIAG1_GINT_IEPINT);
   publish_usb(102600u, 102650u, MUX_DIAG1_GINT_OEPINT);
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(3u, result.usb_event_count);
   const uint32_t *fields = assemble_fields();
@@ -242,7 +295,7 @@ static void test_finalize_dwt_wrap(void) {
   publish_usb(entry + 100u, entry + 1798u, MUX_DIAG1_GINT_RXFLVL);
   mux_diag1_adc_input_t input = make_input(entry, 2037u);
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(1698u, result.t0_overlap_cycles);
 }
@@ -254,7 +307,7 @@ static void test_ring_loss_is_unknown_not_no_usb(void) {
     publish_usb(100100u + i, 100200u + i, MUX_DIAG1_GINT_RXFLVL);
   }
   mux_diag1_adc_input_t input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
                            result.usb_class);
   TEST_ASSERT_TRUE(result.missing_count >= 4u);
@@ -265,13 +318,12 @@ static void test_ring_loss_is_unknown_not_no_usb(void) {
 
   // Incomplete (mid-write) entry.
   setup_diag();
-  const uint32_t seq =
-      mux_diag1_usb_publish(MUX_DIAG1_IRQ_OTGHS, 100100u, 100500u,
-                            MUX_DIAG1_GINT_RXFLVL, 0xFFFFFFFFu, true,
-                            true, false, 100u, true);
+  const uint32_t seq = publish_usb_full(
+      MUX_DIAG1_IRQ_OTGHS, 100100u, 100500u, 100500u,
+      MUX_DIAG1_GINT_RXFLVL, true, true, true, false, true);
   mux_diag1_test_ring_clear_seq(seq);
   input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
                            result.usb_class);
   TEST_ASSERT_EQUAL_UINT32(1u, result.missing_count);
@@ -280,14 +332,14 @@ static void test_ring_loss_is_unknown_not_no_usb(void) {
 static void test_generation_breaks(void) {
   mux_diag1_adc_result_t result;
   mux_diag1_adc_input_t input = make_input(100000u, 500u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
   // Diagnostic RESET: next ISR unknown, history not adopted.
   mux_diag1_note_reset();
   publish_usb(200100u, 200900u, MUX_DIAG1_GINT_RXFLVL);
   input = make_input(200000u, 1000u);
   input.reset_id = 3u;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
                            result.usb_class);
   TEST_ASSERT_TRUE(result.generation_mismatch);
@@ -296,10 +348,10 @@ static void test_generation_breaks(void) {
   // Start-serial change likewise.
   setup_diag();
   input = make_input(100000u, 500u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   input = make_input(200000u, 500u);
   input.start_serial = 3u;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
                            result.usb_class);
 }
@@ -308,14 +360,14 @@ static void test_c0_fallback_freezes_c1(void) {
   mux_diag1_adc_result_t result;
   publish_usb(100100u, 100500u, MUX_DIAG1_GINT_RXFLVL);
   mux_diag1_adc_input_t input = make_input(100000u, 1000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   mux_diag1_note_c1_end(110000u, 110u, true,
                         MUX_DIAG1_END_FALLBACK_C0);
   // Diagnostic USB traffic after fallback must not move C1
   // aggregates/evidence; overall totals keep counting.
   publish_usb(200100u, 201900u, MUX_DIAG1_GINT_RXFLVL);
   input = make_input(200000u, 3000u);
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(0u, result.adc_seq);
   const uint32_t *fields = assemble_fields();
   TEST_ASSERT_EQUAL_UINT32(1u, fields[MUX_DIAG1_F_ADC_ISR_COUNT]);
@@ -337,8 +389,8 @@ static void test_usb_totals_causes_and_band(void) {
   publish_usb(20000u, 20000u + 1900u, MUX_DIAG1_GINT_ENUMDNE);
   publish_usb(30000u, 30000u + 1901u, MUX_DIAG1_GINT_RXFLVL);
   // WKUP: cause not acquired.
-  mux_diag1_usb_publish(MUX_DIAG1_IRQ_OTGHS_WKUP, 40000u, 40100u, 0u,
-                        0u, false, false, true, 100u, true);
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS_WKUP, 40000u, 40100u, 40150u,
+                   0u, false, false, true, true, true);
   const uint32_t *fields = assemble_fields();
   const uint32_t *usb = &fields[MUX_DIAG1_F_USB_HS_COUNT];
   TEST_ASSERT_EQUAL_UINT32(4u, usb[0]);  // hs
@@ -362,7 +414,7 @@ static void test_transitions_and_nvic_unexpected(void) {
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
   mux_diag1_note_transition(MUX_DIAG1_TRANSITION_MOUNT, 5000u, 50u,
                             true);
-  mux_diag1_note_c1_start(6000u, 60u, true, 2u);
+  mux_diag1_note_c1_start(6000u, 60u, true, 2u, 2u, NULL);
   const mux_diag1_nvic_snapshot_t bad = {
       .prigroup = 3u, .prio_otghs = 0u, .prio_wkup = 1u,
       .prio_dma1_ch1 = 1u, .prio_dma2_ch1 = 1u,
@@ -391,7 +443,7 @@ static void test_transitions_and_nvic_unexpected(void) {
   // classification is unknown, never no-USB.
   mux_diag1_adc_input_t input = make_input(100000u, 500u);
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
                            result.usb_class);
 }
@@ -401,14 +453,14 @@ static void test_evidence_firsts_not_overwritten(void) {
   mux_diag1_adc_input_t input = make_input(100000u, 500u);
   input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
   input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   input = make_input(200000u, 2500u);
   input.publish_outcome = MUX_DIAG1_OUTCOME_GUARD_FAULT;
   input.early_action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   input = make_input(300000u, 2600u);
   input.early_cause_bits = MUX_DMA_EARLY_BIT_TIME_LIMIT;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   const uint32_t *fields = assemble_fields();
   // first_fault evidence adc_seq stays 1; deadline-fail first
   // stays the second ISR; max_t0 moves to the third.
@@ -431,20 +483,20 @@ static void test_a01_p01_evidence_values(void) {
       MUX_DIAG1_ATTEMPT_VALID_CNT | MUX_DIAG1_ATTEMPT_VALID_TAIL |
       MUX_DIAG1_ATTEMPT_VALID_PHASE;
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   const uint32_t *fields = assemble_fields();
   const uint32_t *ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
   TEST_ASSERT_EQUAL_UINT32(112u, ev[16]); // boundary TC
-  TEST_ASSERT_EQUAL_UINT32(105u, ev[39 + 2u]);  // attempt0 adc
-  TEST_ASSERT_EQUAL_UINT32(8u, ev[39 + 4u]);    // gpio
-  TEST_ASSERT_EQUAL_UINT32(1835u, ev[39 + 8u]); // cnt_after
-  TEST_ASSERT_EQUAL_UINT32(1u, ev[39 + 11u]);   // tail_valid
+  TEST_ASSERT_EQUAL_UINT32(105u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 2u]);  // attempt0 adc
+  TEST_ASSERT_EQUAL_UINT32(8u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 4u]);    // gpio
+  TEST_ASSERT_EQUAL_UINT32(1835u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 8u]); // cnt_after
+  TEST_ASSERT_EQUAL_UINT32(1u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 11u]);   // tail_valid
   TEST_ASSERT_EQUAL_UINT32(
       MUX_DIAG1_ATTEMPT_VALID_ADC | MUX_DIAG1_ATTEMPT_VALID_GPIO |
           MUX_DIAG1_ATTEMPT_VALID_CNT |
           MUX_DIAG1_ATTEMPT_VALID_TAIL |
           MUX_DIAG1_ATTEMPT_VALID_PHASE,
-      ev[39 + 16u]);
+      ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 16u]);
 
   // P01 logged values: HT, first ADC 49, GPIO 7, ODT 1,
   // CNT 69 -> 543 -> 885 across three attempts; attempt 1 is
@@ -469,18 +521,18 @@ static void test_a01_p01_evidence_values(void) {
   input.attempts[2].t0_delta = 2800u;
   input.attempts[2].t1_delta = 2950u;
   input.attempts[2].cnt_after = 885u;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   fields = assemble_fields();
   ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
   TEST_ASSERT_EQUAL_UINT32(56u, ev[16]);
   TEST_ASSERT_EQUAL_UINT32(1u, ev[17]); // legacy_count
   TEST_ASSERT_EQUAL_UINT32(3u, ev[18]); // total_count
-  TEST_ASSERT_EQUAL_UINT32(49u, ev[39 + 2u]);
-  TEST_ASSERT_EQUAL_UINT32(7u, ev[39 + 4u]);
-  TEST_ASSERT_EQUAL_UINT32(1u, ev[39 + 6u]); // odt
-  TEST_ASSERT_EQUAL_UINT32(69u, ev[39 + 8u]);
-  TEST_ASSERT_EQUAL_UINT32(543u, ev[39 + 17u + 8u]);
-  TEST_ASSERT_EQUAL_UINT32(885u, ev[39 + 34u + 8u]);
+  TEST_ASSERT_EQUAL_UINT32(49u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 2u]);
+  TEST_ASSERT_EQUAL_UINT32(7u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 4u]);
+  TEST_ASSERT_EQUAL_UINT32(1u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 6u]); // odt
+  TEST_ASSERT_EQUAL_UINT32(69u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 8u]);
+  TEST_ASSERT_EQUAL_UINT32(543u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 17u + 8u]);
+  TEST_ASSERT_EQUAL_UINT32(885u, ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS + 34u + 8u]);
 }
 
 static void test_op8_freeze_and_op16_17(void) {
@@ -492,7 +544,7 @@ static void test_op8_freeze_and_op16_17(void) {
   publish_usb(100100u, 100500u, MUX_DIAG1_GINT_RXFLVL);
   mux_diag1_adc_input_t input = make_input(100000u, 1000u);
   mux_diag1_adc_result_t result;
-  mux_diag1_adc_finalize(&input, &result);
+  finalize_finish(&input, &result, 100u);
   TEST_ASSERT_TRUE(mux_dma_command_phase_snapshot(2u, 3u, payload));
   const uint32_t snapshot_id =
       (uint32_t)payload[16 + 12] |
@@ -520,6 +572,598 @@ static void test_op8_freeze_and_op16_17(void) {
   TEST_ASSERT_FALSE(mux_diag1_command_snapshot(payload));
 }
 
+
+// --- Fix1 F1-F5 -------------------------------------------------------------
+enum {
+  TEV_T0_HANDLER_OVERLAP = 39,
+  TEV_T0_OCCUPIED_OVERLAP = 40,
+  TEV_HANDLER_RESIDUAL_VALID = 41,
+  TEV_OCCUPIED_RESIDUAL_VALID = 42,
+  TEV_RESIDUAL_REASON = 43,
+  TEV_UNKNOWN_REASON = 44,
+  TEV_CONTRADICTION_EVENTS = 45,
+  TEV_CORE = 48,
+  TEV_POST_CORE = 49,
+  TEV_INCLUSIVE = 50,
+  TEV_ROUTE = 52,
+  TEV_PREV_GOOD_INCLUSIVE = 54,
+  TEV_C1_CONFIG_SERIAL = 57,
+  TEV_C1_CONFIG_PERIOD = 65,
+  TEV_C1_CONFIG_COMPARE = 66,
+};
+
+static bool ev_present(const uint32_t *fields, uint32_t kind_offset,
+                       uint32_t index) {
+  const uint32_t mask_index = index < 32u ? 37u : (index < 64u ? 38u : 69u);
+  return (fields[kind_offset + mask_index] &
+          (1u << (index % 32u))) != 0u;
+}
+
+static const uint32_t *assemble_fields_current(
+    uint32_t serial, const mux_diag1_config_t *config) {
+  mux_diag1_assemble(7u, 2u, serial, config);
+  mux_diag1_publish_snapshot(7u);
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  TEST_ASSERT_TRUE(mux_diag1_command_snapshot(payload));
+  memset(fields_buf, 0, sizeof(fields_buf));
+  for (uint32_t page = 0u; page < MUX_DIAG1_RECORD_PAGES; page++) {
+    TEST_ASSERT_TRUE(
+        mux_diag1_command_page((uint16_t)page, 7u, payload));
+    const uint32_t data_bytes =
+        (uint32_t)payload[6] | ((uint32_t)payload[7] << 8u);
+    memcpy((uint8_t *)fields_buf + page * MUX_DMA_PAGE_DATA_BYTES,
+           payload + MUX_DMA_PAGE_HEADER_BYTES, data_bytes);
+  }
+  return fields_buf;
+}
+
+static void test_f1_handler_occupied_residuals(void) {
+  mux_diag1_adc_result_t result;
+  // Synthetic: T0 2539, handler 1700, log 500, both inside.
+  publish_usb_log(100339u, 102039u, 102539u, MUX_DIAG1_GINT_RXFLVL);
+  mux_diag1_adc_input_t input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(1700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2200u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_TRUE(result.handler_residual_valid);
+  TEST_ASSERT_TRUE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(839u, 2539u - result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(339u,
+                           2539u - result.t0_occupied_overlap_cycles);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  TEST_ASSERT_EQUAL_UINT32(1700u, ev[TEV_T0_HANDLER_OVERLAP]);
+  TEST_ASSERT_EQUAL_UINT32(2200u, ev[TEV_T0_OCCUPIED_OVERLAP]);
+  // Stored USB event: log_end + per-event overlaps.
+  const uint32_t *usb = &ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS +
+                            3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS];
+  TEST_ASSERT_EQUAL_UINT32(102539u, usb[11]); // log_end_cycle
+  TEST_ASSERT_EQUAL_UINT32(1700u, usb[12]);
+  TEST_ASSERT_EQUAL_UINT32(2200u, usb[13]);
+  TEST_ASSERT_TRUE((usb[7] & MUX_DIAG1_USB_FLAG_LOG_END_VALID) != 0u);
+
+  // Log clipped at T0 end: only the inside part counts.
+  setup_diag();
+  publish_usb_log(102000u, 102400u, 102900u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(400u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(539u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2000u,
+                           2539u - result.t0_occupied_overlap_cycles);
+
+  // Multiple + adjacent: unions, never double-counted.
+  setup_diag();
+  publish_usb_log(100100u, 100500u, 100600u, MUX_DIAG1_GINT_RXFLVL);
+  publish_usb_log(100600u, 100900u, 100900u, MUX_DIAG1_GINT_IEPINT);
+  input = make_input(100000u, 1000u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(800u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2u, result.t0_occupied_event_count);
+
+  // No USB: residuals are T0 itself.
+  setup_diag();
+  input = make_input(100000u, 1000u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
+  TEST_ASSERT_TRUE(result.occupied_residual_valid);
+
+  // DWT wrap with log end across the wrap.
+  setup_diag();
+  const uint32_t entry = 0xFFFFFF00u;
+  publish_usb_log(entry + 100u, entry + 1800u, entry + 2300u,
+                  MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(entry, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(1700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2200u, result.t0_occupied_overlap_cycles);
+
+  // Missing u2: class confirmed by handler+NVIC, but no
+  // confirmed residual and u1 is never substituted.
+  setup_diag();
+  mock_clock_enabled = false;
+  publish_usb(100100u, 101800u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_LOG_INVALID,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.t0_occupied_overlap_cycles);
+}
+
+static bool publish_read_saw_odd;
+static uint32_t publish_read_latest;
+static uint32_t publish_read_clock(void) {
+  uint32_t adc_seq = 0u;
+  uint32_t usb_seq = 0u;
+  publish_read_saw_odd = !mux_diag1_snapshot_seqs(&adc_seq, &usb_seq);
+  publish_read_latest = mux_diag1_test_latest_seq();
+  return 100600u;
+}
+
+static void test_f1_read_during_publish(void) {
+  // u2 is sampled before publication: during publish the USB
+  // sequence is odd and latest has not advanced.
+  const mux_diag1_usb_event_input_t event = {
+      .irq_id = MUX_DIAG1_IRQ_OTGHS,
+      .entry_cycle = 100100u,
+      .exit_cycle = 100500u,
+      .gintsts = MUX_DIAG1_GINT_RXFLVL,
+      .gintmsk = 0xFFFFFFFFu,
+      .gint_valid = true,
+      .dma1_active = true,
+      .dma1_valid = true,
+      .retto_base = false,
+      .retto_valid = true,
+      .ms_at_exit = 100u,
+      .ms_valid = true,
+      .clock_fn = publish_read_clock,
+  };
+  const uint32_t seq = mux_diag1_usb_publish(&event);
+  TEST_ASSERT_TRUE(publish_read_saw_odd);
+  TEST_ASSERT_EQUAL_UINT32(seq - 1u, publish_read_latest);
+  TEST_ASSERT_EQUAL_UINT32(seq, mux_diag1_test_latest_seq());
+}
+
+static void run_timing_isr(uint32_t entry, uint32_t core,
+                           uint32_t post_core, uint32_t outcome,
+                           uint32_t legacy, uint32_t total,
+                           uint32_t first_fault_relation,
+                           mux_diag1_adc_result_t *result) {
+  mux_diag1_adc_input_t input = make_input(entry, 500u);
+  input.exit_cycle = entry + core;
+  input.legacy_count = legacy;
+  input.total_count = total;
+  input.publish_outcome = outcome;
+  input.first_fault_relation = first_fault_relation;
+  finalize_finish(&input, result, post_core);
+}
+
+static void test_f2_inclusive_table_and_routes(void) {
+  mux_diag1_adc_result_t result;
+  // 13554 + 1997 = 15551: inside the period.
+  run_timing_isr(100000u, 13554u, 1997u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(13554u, agg[0]);  // core max
+  TEST_ASSERT_EQUAL_UINT32(15551u, agg[1]);  // inclusive max
+  TEST_ASSERT_EQUAL_UINT32(0u, agg[2]);      // over period
+  // 13554 + 1998 = 15552: over by the >= boundary.
+  run_timing_isr(200000u, 13554u, 1998u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[2]);
+  // Retry axis: 13296 + 2500 counts on both axes once.
+  run_timing_isr(300000u, 13296u, 2500u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 2u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(2u, agg[2]);       // overall over
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[3]);       // retry count
+  TEST_ASSERT_EQUAL_UINT32(15796u, agg[4]);   // retry max
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[5]);       // retry over
+  // 16000 + 500: no double count on the same axis.
+  run_timing_isr(400000u, 16000u, 500u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(3u, agg[2]);
+  TEST_ASSERT_EQUAL_UINT32(16500u, agg[1]);
+  // Max inclusive carries the same ISR core/post/route.
+  TEST_ASSERT_EQUAL_UINT32(4u, agg[6]);      // adc_seq
+  TEST_ASSERT_EQUAL_UINT32(16000u, agg[7]);
+  TEST_ASSERT_EQUAL_UINT32(500u, agg[8]);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_ROUTE_NORMAL, agg[9]);
+  // Route axis: normal 3 (2 over), retry_normal 1 (1 over).
+  TEST_ASSERT_EQUAL_UINT32(3u, agg[10]);
+  TEST_ASSERT_EQUAL_UINT32(2u, agg[11]);
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[13]);
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[14]);
+
+  // Every exit route is identified.
+  setup_diag();
+  run_timing_isr(100000u, 6000u, 100u, MUX_DIAG1_OUTCOME_HELD, 1u, 1u,
+                 MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  run_timing_isr(200000u, 6000u, 100u, MUX_DIAG1_OUTCOME_FAULT, 1u,
+                 1u, MUX_DIAG1_FIRST_FAULT_THIS, &result);
+  run_timing_isr(300000u, 6000u, 100u, MUX_DIAG1_OUTCOME_FAULT, 1u,
+                 1u, MUX_DIAG1_FIRST_FAULT_AFTER, &result);
+  run_timing_isr(400000u, 6000u, 100u, MUX_DIAG1_OUTCOME_GUARD_FAULT,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_AFTER, &result);
+  run_timing_isr(500000u, 6000u, 100u, MUX_DIAG1_OUTCOME_COMMIT_FAIL,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_AFTER, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  for (uint32_t route = 2u; route < MUX_DIAG1_ROUTE_COUNT; route++) {
+    TEST_ASSERT_EQUAL_UINT32(1u, agg[10u + route * 3u]);
+  }
+  // prev_good_inclusive: held ISR inclusive 6100 reaches the
+  // first fault; the fault does not overwrite it.
+  const uint32_t *ev = &fields[MUX_DIAG1_F_FIRST_FAULT_VALID];
+  TEST_ASSERT_EQUAL_UINT32(6100u, ev[TEV_PREV_GOOD_INCLUSIVE]);
+  TEST_ASSERT_EQUAL_UINT32(6100u, ev[TEV_INCLUSIVE]);
+  TEST_ASSERT_EQUAL_UINT32(6000u, ev[TEV_CORE]);
+  TEST_ASSERT_EQUAL_UINT32(100u, ev[TEV_POST_CORE]);
+
+  // Max core and max post_core in different ISRs: the max
+  // inclusive record stays with its own ISR.
+  setup_diag();
+  run_timing_isr(100000u, 14000u, 100u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  run_timing_isr(200000u, 10000u, 3000u, MUX_DIAG1_OUTCOME_PUBLISHED,
+                 1u, 1u, MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(14000u, agg[0]);
+  TEST_ASSERT_EQUAL_UINT32(14100u, agg[1]);
+  TEST_ASSERT_EQUAL_UINT32(1u, agg[6]);
+  TEST_ASSERT_EQUAL_UINT32(100u, agg[8]);
+
+  // DWT wrap across a0/a1/a2.
+  setup_diag();
+  run_timing_isr(0xFFFFF000u, 6000u, 500u,
+                 MUX_DIAG1_OUTCOME_PUBLISHED, 1u, 1u,
+                 MUX_DIAG1_FIRST_FAULT_NONE, &result);
+  fields = assemble_fields();
+  agg = &fields[MUX_DIAG1_F_ADC_CORE_MAX_CYCLES];
+  TEST_ASSERT_EQUAL_UINT32(6500u, agg[1]);
+  TEST_ASSERT_EQUAL_UINT32(0u, agg[2]);
+}
+
+static mux_diag1_adc_input_t make_deadline_input(void) {
+  // first_t0 at +1000; extra1 t1 = first_t0+1830; next-start
+  // gate = first_t0+2050.
+  mux_diag1_adc_input_t input = make_input(100000u, 1000u);
+  input.total_count = 2u;
+  input.attempts[1] = input.attempts[0];
+  input.attempts[1].t0_delta = 2600u;
+  input.attempts[1].t1_delta = 2830u;
+  input.judgement_end_cycle = 103050u;
+  input.judgement_end_valid = true;
+  input.deadline_next_start = true;
+  input.early_action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
+  return input;
+}
+
+static void test_f3_deadline_next_start_segments(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input = make_deadline_input();
+  mux_diag1_interval_t segments[MUX_DIAG1_SEG_INTERVAL_MAX];
+  bool unknown = true;
+  const uint32_t count =
+      mux_diag1_build_segments_ex(&input, segments, &unknown);
+  TEST_ASSERT_FALSE(unknown);
+  bool prep_found = false;
+  bool tail_found = false;
+  for (uint32_t i = 0u; i < count; i++) {
+    if (segments[i].segment == MUX_DIAG1_SEG_RETRY_PREP &&
+        segments[i].start == 2830 && segments[i].end == 3050) {
+      prep_found = true;
+    }
+    if (segments[i].segment == MUX_DIAG1_SEG_TAIL) {
+      tail_found = segments[i].start == 3050;
+    }
+  }
+  TEST_ASSERT_TRUE(prep_found);
+  TEST_ASSERT_TRUE(tail_found);
+
+  // USB [first_t0+1850, first_t0+2000): prep 150, tail 0.
+  publish_usb(102850u, 103000u, MUX_DIAG1_GINT_RXFLVL);
+  finalize_finish(&input, &result, 100u);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *seg = &fields[MUX_DIAG1_F_SEGMENT_T0_EVENT_COUNT];
+  TEST_ASSERT_EQUAL_UINT32(150u, seg[8u + 2u]);  // retry_prep overlap
+  TEST_ASSERT_EQUAL_UINT32(0u, seg[16u + 2u]);   // tail overlap
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, fields[MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT + 4u]);
+  TEST_ASSERT_EQUAL_UINT32(2u, input.total_count); // unstarted inactive
+
+  // USB [first_t0+2000, first_t0+2100): prep 50, tail 50.
+  setup_diag();
+  publish_usb(103000u, 103100u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_deadline_input();
+  finalize_finish(&input, &result, 100u);
+  fields = assemble_fields();
+  seg = &fields[MUX_DIAG1_F_SEGMENT_T0_EVENT_COUNT];
+  TEST_ASSERT_EQUAL_UINT32(50u, seg[8u + 2u]);
+  TEST_ASSERT_EQUAL_UINT32(50u, seg[16u + 2u]);
+
+  // Invalid judgement end: unknown, span unclassified.
+  setup_diag();
+  publish_usb(102900u, 103000u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_deadline_input();
+  input.judgement_end_cycle = 102800u; // before last t1
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_TRUE(result.segment_unknown);
+  TEST_ASSERT_TRUE(result.unclassified_cycles > 0u);
+
+  // Stable ending is not a next-start deadline expiry.
+  input = make_deadline_input();
+  input.deadline_next_start = false;
+  input.early_action = MUX_DMA_EARLY_STOP_STABLE;
+  const uint32_t count2 =
+      mux_diag1_build_segments_ex(&input, segments, &unknown);
+  bool tail_from_t1 = false;
+  for (uint32_t i = 0u; i < count2; i++) {
+    if (segments[i].segment == MUX_DIAG1_SEG_TAIL &&
+        segments[i].start == 2830) {
+      tail_from_t1 = true;
+    }
+  }
+  TEST_ASSERT_TRUE(tail_from_t1);
+
+  // 1943 in / 1944 out boundary of the start gate itself.
+  mux_dma_phase_config_t config;
+  TEST_ASSERT_TRUE(mux_dma_phase_config_init(
+      &config, 1944u, 540u, 27000000u, 216000000u, 216000000u, 1u,
+      MUX_DMA_LANES, MUX_DMA_STEPS));
+  TEST_ASSERT_TRUE(mux_dma_phase_additional_observation_allowed(
+      &config, 1000u, 1000u + 1943u));
+  TEST_ASSERT_FALSE(mux_dma_phase_additional_observation_allowed(
+      &config, 1000u, 1000u + 1944u));
+}
+
+static void test_f4_c1_config_snapshot(void) {
+  mux_diag1_adc_result_t result;
+  // C1 serial 2, N/K 1944/540 fault; C0 serial 3, 432/0 fetch.
+  mux_diag1_adc_input_t input = make_input(100000u, 1000u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
+  finalize_finish(&input, &result, 100u);
+  mux_diag1_note_c1_end(110000u, 110u, true,
+                        MUX_DIAG1_END_FALLBACK_C0);
+  const mux_diag1_config_t current = {
+      .hclk_hz = 216000000u, .pclk1_hz = 54000000u,
+      .pclk2_hz = 108000000u, .tmr2_hz = 216000000u,
+      .adc_hz = 27000000u, .period_n = 432u, .compare_k = 0u,
+      .requested_delay_us = 0u, .clock_valid = true,
+  };
+  const uint32_t *fields = assemble_fields_current(3u, &current);
+  const uint32_t *c1 = &fields[MUX_DIAG1_F_C1_CONFIG_START_SERIAL];
+  TEST_ASSERT_EQUAL_UINT32(2u, c1[0]);
+  TEST_ASSERT_EQUAL_UINT32(1944u, c1[9]);
+  TEST_ASSERT_EQUAL_UINT32(540u, c1[10]);
+  const uint32_t *cur = &fields[MUX_DIAG1_F_CURRENT_CONFIG_START_SERIAL];
+  TEST_ASSERT_EQUAL_UINT32(3u, cur[0]);
+  TEST_ASSERT_EQUAL_UINT32(432u, cur[7]);
+  TEST_ASSERT_EQUAL_UINT32(0u, cur[8]);
+  const uint32_t *ev = &fields[MUX_DIAG1_F_FIRST_FAULT_VALID];
+  TEST_ASSERT_EQUAL_UINT32(2u, ev[TEV_C1_CONFIG_SERIAL]);
+  TEST_ASSERT_EQUAL_UINT32(1944u, ev[TEV_C1_CONFIG_PERIOD]);
+  TEST_ASSERT_EQUAL_UINT32(540u, ev[TEV_C1_CONFIG_COMPARE]);
+
+  // C1 restart with another config: top snapshot moves, the
+  // saved fault evidence does not (no slot-reuse aliasing).
+  const mux_diag1_config_t restarted = {
+      .hclk_hz = 216000000u, .pclk1_hz = 54000000u,
+      .pclk2_hz = 108000000u, .tmr2_hz = 216000000u,
+      .adc_hz = 27000000u, .period_n = 1000u, .compare_k = 200u,
+      .requested_delay_us = 1u, .clock_valid = true,
+  };
+  mux_diag1_note_c1_start(200000u, 200u, true, 4u, 2u, &restarted);
+  fields = assemble_fields_current(4u, &restarted);
+  c1 = &fields[MUX_DIAG1_F_C1_CONFIG_START_SERIAL];
+  TEST_ASSERT_EQUAL_UINT32(4u, c1[0]);
+  TEST_ASSERT_EQUAL_UINT32(1000u, c1[9]);
+  ev = &fields[MUX_DIAG1_F_FIRST_FAULT_VALID];
+  TEST_ASSERT_EQUAL_UINT32(2u, ev[TEV_C1_CONFIG_SERIAL]);
+  TEST_ASSERT_EQUAL_UINT32(1944u, ev[TEV_C1_CONFIG_PERIOD]);
+
+  // Reconfigure during fetch: the frozen copy does not move.
+  const uint32_t frozen_serial = c1[0];
+  mux_diag1_note_c1_start(300000u, 300u, true, 5u, 2u, &current);
+  TEST_ASSERT_EQUAL_UINT32(frozen_serial, fields_buf[
+      MUX_DIAG1_F_C1_CONFIG_START_SERIAL]);
+
+  // Invalid config: serial kept, values null, valid=0.
+  setup_diag();
+  const mux_diag1_config_t invalid = {.clock_valid = false};
+  mux_diag1_note_c1_start(1000u, 10u, true, 6u, 2u, &invalid);
+  fields = assemble_fields();
+  c1 = &fields[MUX_DIAG1_F_C1_CONFIG_START_SERIAL];
+  TEST_ASSERT_EQUAL_UINT32(6u, c1[0]);
+  TEST_ASSERT_EQUAL_UINT32(0u, c1[12]);
+  TEST_ASSERT_FALSE(field_present(
+      fields, MUX_DIAG1_F_C1_CONFIG_START_SERIAL + 9u));
+
+  // RESET invalidates the stored C1 config and snapshot.
+  mux_diag1_note_reset();
+  fields = assemble_fields();
+  TEST_ASSERT_FALSE(field_present(
+      fields, MUX_DIAG1_F_C1_CONFIG_START_SERIAL));
+  uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
+  mux_diag1_note_reset();
+  TEST_ASSERT_FALSE(mux_diag1_command_snapshot(payload));
+}
+
+static void test_f5_nvic_cross_check(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input;
+  // DMA1 inactive overlapping T0: UNKNOWN, raw overlap kept.
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100100u, 101800u, 101800u,
+                   MUX_DIAG1_GINT_RXFLVL, true, false, true, false,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_DMA1_INACTIVE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(1700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.contradiction_event_count);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  const uint32_t *fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, fields[MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, fields[MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT + 1u]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, fields[MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT + 2u]);
+
+  // RETTOBASE=1 with DMA1 active: nesting contradiction.
+  setup_diag();
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100100u, 101800u, 101800u,
+                   MUX_DIAG1_GINT_RXFLVL, true, true, true, true,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_RETTO_BASE,
+                           result.unknown_reason);
+
+  // Missing NVIC state (either field): UNKNOWN.
+  setup_diag();
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100100u, 101800u, 101800u,
+                   MUX_DIAG1_GINT_RXFLVL, true, true, false, false,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NVIC_STATE_MISSING,
+                           result.unknown_reason);
+  setup_diag();
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100100u, 101800u, 101800u,
+                   MUX_DIAG1_GINT_RXFLVL, true, true, true, false,
+                   false);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NVIC_STATE_MISSING,
+                           result.unknown_reason);
+
+  // Mixed normal + contradiction in one T0: UNKNOWN wins.
+  setup_diag();
+  publish_usb(100100u, 100500u, MUX_DIAG1_GINT_RXFLVL);
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100600u, 101000u, 101000u,
+                   MUX_DIAG1_GINT_IEPINT, true, false, true, false,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(800u, result.t0_occupied_overlap_cycles);
+
+  // Contradiction outside T0 does not erase a T0 YES.
+  setup_diag();
+  publish_usb(100100u, 101800u, MUX_DIAG1_GINT_RXFLVL);
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 103000u, 103500u, 103500u,
+                   MUX_DIAG1_GINT_IEPINT, true, false, true, false,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+
+  // 5th event contradiction: judged before trimming to 4.
+  setup_diag();
+  for (uint32_t i = 0u; i < 4u; i++) {
+    publish_usb(100100u + i * 200u, 100200u + i * 200u,
+                MUX_DIAG1_GINT_RXFLVL);
+  }
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 101000u, 101500u, 101500u,
+                   MUX_DIAG1_GINT_IEPINT, true, false, true, false,
+                   true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(5u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.contradiction_event_count);
+  fields = assemble_fields();
+  const uint32_t *ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  TEST_ASSERT_EQUAL_UINT32(1u, ev[31]); // usb_omitted_count
+
+  // Group sums: YES + NO + UNKNOWN = adc_isr_count.
+  setup_diag();
+  publish_usb(100100u, 101800u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  input = make_input(200000u, 500u);
+  finalize_finish(&input, &result, 100u);
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 300100u, 301800u, 301800u,
+                   MUX_DIAG1_GINT_RXFLVL, true, false, true, false,
+                   true);
+  input = make_input(300000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  fields = assemble_fields();
+  const uint32_t *groups = &fields[MUX_DIAG1_F_T0_USB_COUNT];
+  TEST_ASSERT_EQUAL_UINT32(3u, fields[MUX_DIAG1_F_ADC_ISR_COUNT]);
+  TEST_ASSERT_EQUAL_UINT32(3u, groups[0] + groups[5] + groups[10]);
+  TEST_ASSERT_EQUAL_UINT32(
+      fields[MUX_DIAG1_F_T0_OVER_COUNT],
+      groups[4] + groups[9] + groups[14]);
+}
+
+static void test_f5_priority_and_wkup(void) {
+  mux_diag1_adc_result_t result;
+  // Abnormal DMA1 priority: overlap cannot be confirmed,
+  // no-overlap is still NO.
+  mux_diag1_test_reset();
+  mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
+  mux_diag1_note_c1_start(0u, 0u, true, 2u, 2u, NULL);
+  const mux_diag1_nvic_snapshot_t bad_prio = {
+      .prigroup = 3u, .prio_otghs = 0u, .prio_wkup = 0u,
+      .prio_dma1_ch1 = 2u, .prio_dma2_ch1 = 1u,
+      .prio_systick = 15u, .enable_otghs = true,
+      .enable_wkup = true, .enable_dma1_ch1 = true,
+      .enable_dma2_ch1 = true, .systick_tickint = true,
+      .systick_enable = true, .cycle = 10u, .ms = 1u,
+      .ms_valid = true,
+  };
+  mux_diag1_note_nvic_snapshot(&bad_prio);
+  publish_usb(100100u, 101800u, MUX_DIAG1_GINT_RXFLVL);
+  mux_diag1_adc_input_t input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT, result.unknown_reason);
+  input = make_input(200000u, 500u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
+
+  // WKUP: GINT unacquired, NVIC state still cross-checked.
+  setup_diag();
+  publish_usb_full(MUX_DIAG1_IRQ_OTGHS_WKUP, 100100u, 101800u,
+                   102000u, 0u, false, true, true, false, true);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  const uint32_t *usb = &ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS +
+                            3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS];
+  TEST_ASSERT_EQUAL_UINT32(0u,
+                           usb[7] & MUX_DIAG1_USB_FLAG_GINT_VALID);
+  TEST_ASSERT_EQUAL_UINT32(102000u, usb[11]); // log_end acquired
+}
+
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_overlap_table_synthetic);
@@ -535,5 +1179,12 @@ int main(void) {
   RUN_TEST(test_evidence_firsts_not_overwritten);
   RUN_TEST(test_a01_p01_evidence_values);
   RUN_TEST(test_op8_freeze_and_op16_17);
+  RUN_TEST(test_f1_handler_occupied_residuals);
+  RUN_TEST(test_f1_read_during_publish);
+  RUN_TEST(test_f2_inclusive_table_and_routes);
+  RUN_TEST(test_f3_deadline_next_start_segments);
+  RUN_TEST(test_f4_c1_config_snapshot);
+  RUN_TEST(test_f5_nvic_cross_check);
+  RUN_TEST(test_f5_priority_and_wkup);
   return UNITY_END();
 }

@@ -1395,8 +1395,27 @@ static bool analog_init_common(bool use_hw) {
       // recorded only, never reconfigured.  SysTick priority
       // comes from SCB SHP and its enable from SysTick CTRL
       // TICKINT, not from an external-IRQ enable read.
-      mux_diag1_note_c1_start(board_cycle_count(), timer_read(), true,
-                              analog_mux_start_serial);
+      {
+        // F4: copy the just-determined C1 configuration
+        // (audit values are final for this generation) before
+        // DMA2/TMR2 start; no audit pointer is retained.
+        const mux_diag1_config_t diag1_c1_config = {
+            .hclk_hz = mux_dma_state.audit.hclk_hz,
+            .pclk1_hz = mux_dma_state.audit.pclk1_hz,
+            .pclk2_hz = mux_dma_state.audit.pclk2_hz,
+            .tmr2_hz = mux_dma_state.audit.tmr2_hz,
+            .adc_hz = mux_dma_state.audit.adc_hz,
+            .period_n = mux_dma_state.audit.tmr_period_n,
+            .compare_k = mux_dma_state.audit.tmr_compare_k,
+            .requested_delay_us =
+                mux_dma_state.audit.requested_delay_us,
+            .clock_valid = mux_dma_state.audit.clock_valid,
+        };
+        mux_diag1_note_c1_start(board_cycle_count(), timer_read(), true,
+                                analog_mux_start_serial,
+                                mux_dma_state.reset_id,
+                                &diag1_c1_config);
+      }
       if (!mux_diag1_nvic_snapshot_taken()) {
         const mux_diag1_nvic_snapshot_t nvic_snapshot = {
             .prigroup = (SCB->AIRCR >> 8u) & 7u,
@@ -2438,6 +2457,7 @@ static mux_diag1_adc_input_t analog_diag1_pending;
 static bool analog_diag1_pending_valid;
 static uint32_t analog_diag1_judgement_end_cycle;
 static bool analog_diag1_judgement_end_valid;
+static bool analog_diag1_deadline_next_start;
 
 static void analog_diag1_fill_pending(
     uint32_t entry_cycle, uint32_t first_gpio_pre_cycle, bool half_flag,
@@ -2453,6 +2473,7 @@ static void analog_diag1_fill_pending(
   input->exit_cycle = entry_cycle; // sampled in isr_exit
   input->judgement_end_cycle = analog_diag1_judgement_end_cycle;
   input->judgement_end_valid = analog_diag1_judgement_end_valid;
+  input->deadline_next_start = analog_diag1_deadline_next_start;
   input->uptime_ms = timer_read();
   input->uptime_valid = true;
   input->reset_id = mux_dma_state.reset_id;
@@ -2527,20 +2548,23 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
                                     bool comparison_retry) {
   ANALOG_MUX_PROFILE_FINISH(entry_cycle);
 #if HMK_MUX_DMA_USB_DIAG
-  // Diag1: the exit sample is taken first; correlation runs
-  // after it, so the measured ISR time keeps its existing
-  // definition and the finalize cost is reported separately
-  // (adc_finalize_*_cycles).  Exactly one finalize per ISR
-  // on every route that reaches this exit.
+  // Diag1 Fix1 F2: a1 is the existing exit sample and fixes
+  // the correlation window [a0,a1); correlation + evidence
+  // run after it, then the existing ISR-time statistics,
+  // then a2 is sampled just before return and finish()
+  // derives core/post_core/inclusive for this same ISR.
+  // USB during correlation is inside inclusive but is never
+  // added to the T0 cause and the ring is not rescanned.
   const uint32_t diag1_exit_cycle = board_cycle_count();
-  if (analog_diag1_pending_valid &&
-      analog_diag1_pending.entry_cycle == entry_cycle) {
+  mux_diag1_adc_result_t diag1_result;
+  uint32_t diag1_finalize_cycles = 0u;
+  const bool diag1_pending =
+      analog_diag1_pending_valid &&
+      analog_diag1_pending.entry_cycle == entry_cycle;
+  if (diag1_pending) {
     analog_diag1_pending.exit_cycle = diag1_exit_cycle;
-    mux_diag1_adc_result_t diag1_result;
     mux_diag1_adc_finalize(&analog_diag1_pending, &diag1_result);
-    mux_diag1_adc_note_finalize_cycles(board_cycle_count() -
-                                       diag1_exit_cycle);
-    analog_diag1_pending_valid = false;
+    diag1_finalize_cycles = board_cycle_count() - diag1_exit_cycle;
   }
   const uint32_t elapsed = mux_dma_phase_isr_elapsed_cycles(
       entry_cycle, diag1_exit_cycle);
@@ -2550,6 +2574,16 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
 #endif
   mux_dma_phase_note_isr_time(elapsed, entry_to_first_gpio_cycles,
                               route, comparison_retry);
+#if HMK_MUX_DMA_USB_DIAG
+  if (diag1_pending) {
+    // a2: after correlation, evidence and existing stats.
+    // finish() stores/adds only; the caller's prev-good store
+    // and the exception return remain after a2.
+    mux_diag1_adc_finish(&analog_diag1_pending, &diag1_result,
+                         board_cycle_count(), diag1_finalize_cycles);
+    analog_diag1_pending_valid = false;
+  }
+#endif
   return elapsed;
 }
 
@@ -2560,6 +2594,7 @@ static void analog_mux_dma_isr(void) {
   // One flag store only: no sampling or aggregation is added
   // between entry and the first observation.
   analog_diag1_judgement_end_valid = false;
+  analog_diag1_deadline_next_start = false;
 #endif
   const uint32_t dma1_sts_entry = DMA1->sts;
   const uint32_t dma2_sts_entry = DMA2->sts;
@@ -2765,6 +2800,12 @@ static void analog_mux_dma_isr(void) {
 #if HMK_MUX_DMA_USB_DIAG
         analog_diag1_judgement_end_cycle = board_cycle_count();
         analog_diag1_judgement_end_valid = true;
+        // F3 early-decide-internal next-start expiry after an
+        // extra attempt (stable/global/cap never set this).
+        analog_diag1_deadline_next_start =
+            early_decision.action ==
+                MUX_DMA_EARLY_DEADLINE_BEFORE_START &&
+            total_count > legacy_count;
 #endif
         break;
       }
@@ -2800,6 +2841,9 @@ static void analog_mux_dma_isr(void) {
 #if HMK_MUX_DMA_USB_DIAG
         analog_diag1_judgement_end_cycle = extra_start_cycle;
         analog_diag1_judgement_end_valid = true;
+        // F3 re-sample-gate next-start expiry after an extra
+        // attempt; the unstarted attempt stays inactive.
+        analog_diag1_deadline_next_start = total_count > legacy_count;
 #endif
         break;
       }

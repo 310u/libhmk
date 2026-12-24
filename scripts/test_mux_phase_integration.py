@@ -565,18 +565,59 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
         self.assertEqual(r["nvic_unexpected_mask"], 0)
         self.assertEqual(r["mount_count"], 1)
+        self.assertEqual(diag1["info"]["version"], 2)
+        self.assertEqual(r["c1_config"]["period_n"], 1944)
+        self.assertEqual(r["c1_config"]["compare_k"], 540)
+        self.assertEqual(r["current_config"]["start_serial"], 2)
+        self.assertEqual(r["adc_inclusive_max_cycles"], 6123)
+        self.assertEqual(r["adc_core_max_cycles"], 6000)
+        self.assertEqual(r["adc_inclusive_over_period_count"], 0)
         ev = r["diag1_evidence"]["max_t0"]
         self.assertEqual(ev["t0_cycles"], 2037)
         self.assertEqual(ev["usb_class"], "usb")
         self.assertEqual(ev["usb_overlap_t0_cycles"], 1698)
+        self.assertEqual(ev["t0_handler_residual_cycles"], 339)
+        self.assertEqual(ev["t0_occupied_overlap_cycles"], 1937)
+        self.assertEqual(ev["t0_occupied_residual_cycles"], 100)
         self.assertEqual(ev["t0_residual_cycles"], 339)
         self.assertEqual(ev["t0_residual_status"], "ok")
+        self.assertEqual(ev["core_cycles"], 6000)
+        self.assertEqual(ev["post_core_cycles"], 123)
+        self.assertEqual(ev["inclusive_cycles"], 6123)
+        self.assertEqual(ev["c1_config"]["period_n"], 1944)
+        usb = ev["usb_events"][0]
+        self.assertEqual(usb["handler_cycles"], 1698)
+        self.assertEqual(usb["log_cycles"], 500)
+        self.assertEqual(usb["occupied_cycles"], 2198)
         self.assertEqual(
             device.ops.count(
                 scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE),
             scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
         self.assertIn("phase_diag1", stdout)
         self.assertIn("evidence max_t0", stdout)
+
+    def test_diag1_contradiction_unknown(self):
+        # 5th T0 event contradicts NVIC state: UNKNOWN,
+        # residuals null, raw overlap and counts kept.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_contradiction", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["t0_unknown_count"], 1)
+        self.assertEqual(r["t0_usb_count"], 0)
+        self.assertEqual(r["contradiction_event_count"], 1)
+        self.assertEqual(r["contradiction_adc_isr_count"], 1)
+        self.assertEqual(r["t0_raw_overlap_isr_count"], 1)
+        self.assertEqual(r["t0_raw_overlap_event_count"], 5)
+        ev = r["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["usb_class"], "unknown")
+        self.assertEqual(ev["usb_unknown_reason"], "dma1_inactive")
+        self.assertIsNone(ev["t0_handler_residual_cycles"])
+        self.assertIsNone(ev["t0_occupied_residual_cycles"])
+        self.assertEqual(ev["usb_event_count"], 5)
+        self.assertEqual(ev["usb_omitted_count"], 1)
+        self.assertEqual(len(ev["usb_events"]), 4)
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)

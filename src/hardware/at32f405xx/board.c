@@ -329,16 +329,18 @@ uint32_t board_cycle_count(void) { return DWT->CYCCNT; }
 void OTGFS1_IRQHandler(void) { tud_int_handler(0); }
 
 #if HMK_MUX_DMA_USB_DIAG
-// Diag1 D01 USB sampling.  Entry sample first, then one
-// non-destructive GINTSTS and one GINTMSK read (HS only, and
-// only while the OTGHS clock is verified on; no FIFO/GRXSTSP
-// read, no cause clearing, no SOF enabling), DMA1 CH1 NVIC
-// active + SCB ICSR RETTOBASE, tud_int_handler(1) exactly
-// once as before, exit sample immediately after it returns.
-// The log publish after the exit sample and the exception
-// entry/exit are outside the measured interval.  WKUP does
-// not read GINTSTS/GINTMSK (PHY clock state while waking is
-// unverified), so its cause is recorded as not acquired.
+// Diag1 D01 USB sampling (Fix1 F1).  u0 entry sample first,
+// then one non-destructive GINTSTS and one GINTMSK read (HS
+// only, and only while the OTGHS clock is verified on; no
+// FIFO/GRXSTSP read, no cause clearing, no SOF enabling),
+// DMA1 CH1 NVIC active + SCB ICSR RETTOBASE, tud_int_handler(1)
+// exactly once as before, u1 immediately after it returns.
+// The log publish then runs and samples u2 inside
+// mux_diag1_usb_publish (after the log work, before the
+// sequence release); only the publication stores, exception
+// return and hardware exception entry are outside u2.  WKUP
+// does not read GINTSTS/GINTMSK (PHY clock state while waking
+// is unverified), so its cause is recorded as not acquired.
 static void board_diag1_usb_irq(uint32_t irq_id, bool read_gint) {
   const uint32_t entry_cycle = DWT->CYCCNT;
   uint32_t gintsts = 0u;
@@ -355,10 +357,22 @@ static void board_diag1_usb_irq(uint32_t irq_id, bool read_gint) {
   const bool retto_base = (SCB->ICSR & SCB_ICSR_RETTOBASE_Msk) != 0u;
   tud_int_handler(1);
   const uint32_t exit_cycle = DWT->CYCCNT;
-  mux_diag1_usb_publish(irq_id, entry_cycle, exit_cycle, gintsts, gintmsk,
-                        gint_valid, dma1_active, retto_base, timer_read(),
-                        true);
-  mux_diag1_usb_note_log_cycles(DWT->CYCCNT - exit_cycle);
+  const mux_diag1_usb_event_input_t event = {
+      .irq_id = irq_id,
+      .entry_cycle = entry_cycle,
+      .exit_cycle = exit_cycle,
+      .gintsts = gintsts,
+      .gintmsk = gintmsk,
+      .gint_valid = gint_valid,
+      .dma1_active = dma1_active,
+      .dma1_valid = true,
+      .retto_base = retto_base,
+      .retto_valid = true,
+      .ms_at_exit = timer_read(),
+      .ms_valid = true,
+      .clock_fn = board_cycle_count,
+  };
+  mux_diag1_usb_publish(&event);
 }
 
 void OTGHS_IRQHandler(void) {

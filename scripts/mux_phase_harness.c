@@ -752,14 +752,25 @@ static void scenario_profile_anomaly(void) {
 // B1.3-Diag1 synthetic: one C1 ISR (matching the one phase
 // comparison of scenario_step0_confirmed) whose T0 window
 // [entry, entry+2037) contains one USB HS interval
-// [entry+100, entry+1798): T0 overlap 1698, host residual
-// 339 (synthetic, P01-based).  A mount transition and the
+// [entry+100, entry+1798) handler, log end entry+2298:
+// handler overlap 1698 / residual 339, occupied overlap
+// 1937 / residual 100 (synthetic, P01-based).  A mount
+// transition and the
 // expected NVIC snapshot are recorded too.
-static void scenario_diag1(void) {
+static uint32_t diag1_mock_log_end;
+static uint32_t diag1_mock_clock(void) { return diag1_mock_log_end; }
+
+static void scenario_diag1_ex(bool contradiction) {
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
   mux_diag1_note_transition(MUX_DIAG1_TRANSITION_MOUNT, 5000u, 50u,
                             true);
-  mux_diag1_note_c1_start(6000u, 60u, true, 2u);
+  const mux_diag1_config_t c1_config = {
+      .hclk_hz = 216000000u, .pclk1_hz = 54000000u,
+      .pclk2_hz = 108000000u, .tmr2_hz = 216000000u,
+      .adc_hz = 27000000u, .period_n = 1944u, .compare_k = 540u,
+      .requested_delay_us = 2u, .clock_valid = true,
+  };
+  mux_diag1_note_c1_start(6000u, 60u, true, 2u, 0u, &c1_config);
   const mux_diag1_nvic_snapshot_t snapshot = {
       .prigroup = 3u,
       .prio_otghs = 0u,
@@ -780,10 +791,50 @@ static void scenario_diag1(void) {
       .ms_valid = true,
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
-  mux_diag1_usb_publish(MUX_DIAG1_IRQ_OTGHS, 100100u, 101798u,
-                        MUX_DIAG1_GINT_RXFLVL, 0xFFFFFFFFu, true,
-                        true, false, 100u, true);
-  mux_diag1_usb_note_log_cycles(42u);
+  if (!contradiction) {
+    // u0=entry+100, u1=entry+1798 (handler 1698), u2=u1+500.
+    const mux_diag1_usb_event_input_t event = {
+        .irq_id = MUX_DIAG1_IRQ_OTGHS,
+        .entry_cycle = 100100u,
+        .exit_cycle = 101798u,
+        .gintsts = MUX_DIAG1_GINT_RXFLVL,
+        .gintmsk = 0xFFFFFFFFu,
+        .gint_valid = true,
+        .dma1_active = true,
+        .dma1_valid = true,
+        .retto_base = false,
+        .retto_valid = true,
+        .ms_at_exit = 100u,
+        .ms_valid = true,
+        .clock_fn = diag1_mock_clock,
+    };
+    diag1_mock_log_end = 102298u;
+    mux_diag1_usb_publish(&event);
+  } else {
+    // Five T0 events; the 5th contradicts NVIC state
+    // (DMA1 inactive), so the whole T0 is UNKNOWN even
+    // though only 4 events are stored as evidence.
+    for (uint32_t i = 0u; i < 5u; i++) {
+      const uint32_t entry = 100100u + i * 300u;
+      const mux_diag1_usb_event_input_t event = {
+          .irq_id = MUX_DIAG1_IRQ_OTGHS,
+          .entry_cycle = entry,
+          .exit_cycle = entry + 200u,
+          .gintsts = MUX_DIAG1_GINT_RXFLVL,
+          .gintmsk = 0xFFFFFFFFu,
+          .gint_valid = true,
+          .dma1_active = i < 4u,
+          .dma1_valid = true,
+          .retto_base = false,
+          .retto_valid = true,
+          .ms_at_exit = 100u,
+          .ms_valid = true,
+          .clock_fn = diag1_mock_clock,
+      };
+      diag1_mock_log_end = entry + 200u;
+      mux_diag1_usb_publish(&event);
+    }
+  }
   mux_diag1_adc_input_t input;
   memset(&input, 0, sizeof(input));
   input.entry_cycle = 100000u;
@@ -814,11 +865,17 @@ static void scenario_diag1(void) {
   input.early_action = MUX_DMA_EARLY_STOP_STABLE;
   mux_diag1_adc_result_t result;
   mux_diag1_adc_finalize(&input, &result);
-  if (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
-      result.t0_overlap_cycles != 1698u) {
+  if ((!contradiction &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
+        result.t0_overlap_cycles != 1698u ||
+        result.t0_occupied_overlap_cycles != 1937u)) ||
+      (contradiction &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_UNKNOWN ||
+        result.contradiction_event_count != 1u))) {
     exit(31);
   }
-  mux_diag1_adc_note_finalize_cycles(123u);
+  mux_diag1_adc_finish(&input, &result, input.exit_cycle + 123u,
+                       100u);
 }
 #endif
 
@@ -1047,7 +1104,10 @@ int main(int argc, char **argv) {
              strcmp(scenario_name, "reset_before_op16") == 0 ||
              strcmp(scenario_name, "reset_mid_op17") == 0) {
     scenario_step0_confirmed();
-    scenario_diag1();
+    scenario_diag1_ex(false);
+  } else if (strcmp(scenario_name, "diag1_contradiction") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(true);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
