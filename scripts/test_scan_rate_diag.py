@@ -3177,7 +3177,8 @@ def mux_phase_retry_record_bytes(**overrides):
             f"{prefix}_decision_delta_cycles": 168,
             f"{prefix}_extra_start_delta_cycles": 200,
             f"{prefix}_final_t1_delta_cycles": 328,
-            f"{prefix}_valid_mask": 0x7FFF,
+            # Bits 0-12 plus attempt slots 0 and 1 (14, 15).
+            f"{prefix}_valid_mask": 0xDFFF,
             f"{prefix}_attempt0_adc_before": 107,
             f"{prefix}_attempt0_adc_after": 106,
             f"{prefix}_attempt0_gpio_before": 8,
@@ -3927,6 +3928,47 @@ int main(void) {
             self.assertEqual(obj["ext"]["status"], "ok")
             self.assertEqual(obj["retry"]["reason"], reason)
             self.assertNotIn("record", obj["retry"])
+
+    def test_phase_cause_bit_names_and_evidence_nulls(self):
+        # Fix1: cause bits decode by name (incl. the new
+        # DEADLINE_BEFORE_START bit, distinct from TIME_LIMIT),
+        # and an unobtained extra_start_delta reads as null.
+        self.assertEqual(
+            scan_rate_diag.mux_phase_cause_bit_names(
+                (1 << 3) | (1 << 11)),
+            "ADC_INCREASE|DEADLINE_BEFORE_START")
+        self.assertEqual(
+            scan_rate_diag.mux_phase_cause_bit_names(1 << 10),
+            "TIME_LIMIT")
+        self.assertEqual(
+            scan_rate_diag.mux_phase_cause_bit_names(0), "NONE")
+        info = {"snapshot_id": 5, "reset_id": 2,
+                "comparison_retry_enabled": 1}
+        record = scan_rate_diag.parse_mux_phase_retry_record(
+            mux_phase_retry_record_bytes(
+                first_skipped_extra_start_delta_cycles=0xFFFFFFFF,
+                first_skipped_valid_mask=0xDFFF & ~(1 << 11)),
+            info)
+        self.assertIsNone(
+            record["first_skipped_extra_start_delta_cycles"])
+        self.assertEqual(
+            record["first_skipped_decision_delta_cycles"], 168)
+        self.assertIsNone(record["first_skipped_attempt2_adc_before"])
+
+    def test_phase_json_write_failure_reported_separately(self):
+        # A JSON file failure is not an HID failure: exit 1 with
+        # its own stderr message, on both success and partial paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "missing-dir", "phase.json")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                exit_code = scan_rate_diag.run_mux_phase_mode(
+                    FakeMuxPhaseDevice(),
+                    self.phase_args(phase_json=path))
+            self.assertEqual(exit_code, 1)
+            self.assertIn("failed to write phase JSON",
+                          stderr.getvalue())
+            self.assertNotIn("hid_", stderr.getvalue())
 
     def test_phase_cli_combination_rejected(self):
         for argv in (

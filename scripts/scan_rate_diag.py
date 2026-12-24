@@ -862,6 +862,39 @@ MUX_PHASE_RETRY_MAIN_CAUSE_NAMES = {
     8: "STABLE_REJECT",
     9: "OTHER",
 }
+# Early-decision cause bits (MUX_DMA_EARLY_BIT_* in mux_dma.h).
+# TIME_LIMIT marks an attempt actually read past its t1 deadline;
+# DEADLINE_BEFORE_START marks an extra attempt the start gate
+# stopped before any read.
+MUX_PHASE_EARLY_CAUSE_BIT_NAMES = {
+    0: "ADC_CHANGE",
+    1: "GPIO_CHANGE",
+    2: "CNT_WRAP",
+    3: "ADC_INCREASE",
+    4: "GPIO_INCREASE",
+    5: "CNT_OUT_OF_RANGE",
+    6: "HALF_CROSSING",
+    7: "RANGE",
+    8: "GLOBAL",
+    9: "STABLE",
+    10: "TIME_LIMIT",
+    11: "DEADLINE_BEFORE_START",
+}
+
+
+def mux_phase_cause_bit_names(bits) -> str:
+    if not bits:
+        return "NONE"
+    names = []
+    bit = 0
+    while bits >> bit:
+        if bits & (1 << bit):
+            names.append(
+                MUX_PHASE_EARLY_CAUSE_BIT_NAMES.get(bit, f"BIT{bit}"))
+        bit += 1
+    return "|".join(names)
+
+
 MUX_PHASE_RETRY_EVIDENCE_FIELDS = (
     "valid",
     "half_flag",
@@ -1298,6 +1331,19 @@ class ProfileError(RuntimeError):
 
     def __init__(self, reason: str, message: str | None = None):
         self.reason = reason
+        # Failure location, filled in by the phase fetch boundary
+        # (stage/op/page/direction/byte counts/known IDs) so a
+        # partial JSON can say exactly where acquisition stopped.
+        self.stage = None
+        self.op = None
+        self.page = None
+        self.direction = None
+        self.expected_bytes = None
+        self.actual_bytes = None
+        self.snapshot_id = None
+        self.reset_id = None
+        self.exception_reason = None
+        self.original_reason = None
         super().__init__(message or reason)
 
 
@@ -1865,6 +1911,10 @@ def mux_mode_description(mode, features=None) -> str:
 def _mux_read_response(device, timeout_ms: int = 1000,
                        op: int = MUX_OP_QUERY) -> bytes:
     data = device.read(RAW_HID_EP_SIZE, timeout_ms)
+    return _mux_parse_response(data, op)
+
+
+def _mux_parse_response(data, op: int = MUX_OP_QUERY) -> bytes:
     if not data:
         raise ProfileError(
             "timeout", "No response from device (timeout) for mux DMA"
@@ -2059,6 +2109,170 @@ def parse_mux_control(response: bytes, expected_op: int) -> dict:
 def mux_control(device, op: int, timeout_ms: int = 1000) -> dict:
     send_command(device, COMMAND_GET_MUX_DMA, bytes([op]))
     return parse_mux_control(_mux_read_response(device, timeout_ms, op), op)
+
+
+# --- Phase-fetch HID boundary (B1.2 Fix1 P2) --------------------------------
+# Only the phase fetch (ops 8-13 and its read-only QUERY) converts
+# HID read/write OSError and short writes into reasoned
+# ProfileErrors.  A short write is detected at the write return
+# value; unrelated RuntimeErrors are never blanket-caught
+# (ProfileError itself derives from RuntimeError).
+
+def _phase_stage(op, page, direction) -> str:
+    stage = f"op{op}"
+    if page is not None:
+        stage += f"_page_{page}"
+    return f"{stage}_{direction}"
+
+
+def _hid_profile_error(reason, op, page, direction, expected_bytes,
+                       actual_bytes, exc, snapshot_id, reset_id):
+    stage = _phase_stage(op, page, direction)
+    if exc is not None:
+        detail = str(exc) or exc.__class__.__name__
+    else:
+        detail = (f"short write: {actual_bytes} bytes "
+                  f"(expected {expected_bytes})")
+    error = ProfileError(
+        reason,
+        f"Mux DMA phase {stage} failed ({reason}): {detail} "
+        f"(expected {expected_bytes} bytes, "
+        f"actual {actual_bytes} bytes, "
+        f"snapshot_id={snapshot_id}, reset_id={reset_id})",
+    )
+    error.stage = stage
+    error.op = op
+    error.page = page
+    error.direction = direction
+    error.expected_bytes = expected_bytes
+    error.actual_bytes = actual_bytes
+    error.snapshot_id = snapshot_id
+    error.reset_id = reset_id
+    error.exception_reason = detail
+    error.failure = {
+        "stage": stage,
+        "reason": reason,
+        "error": str(error),
+        "op": op,
+        "page": page,
+        "direction": direction,
+        "expected_bytes": expected_bytes,
+        "actual_bytes": actual_bytes,
+        "exception_reason": detail,
+        "snapshot_id": snapshot_id,
+        "reset_id": reset_id,
+    }
+    return error
+
+
+def _phase_send(device, op, payload=b"", page=None, snapshot_id=None,
+                reset_id=None):
+    report = (bytes([COMMAND_GET_MUX_DMA]) + payload).ljust(
+        RAW_HID_EP_SIZE, b"\x00")
+    if len(report) != RAW_HID_EP_SIZE:
+        raise ValueError(
+            f"Report length {len(report)} != {RAW_HID_EP_SIZE}")
+    try:
+        written = device.write(bytes([0]) + report)
+    except OSError as exc:
+        raise _hid_profile_error(
+            "hid_write_failed", op, page, "write",
+            1 + RAW_HID_EP_SIZE, None, exc, snapshot_id,
+            reset_id) from exc
+    if written != 1 + RAW_HID_EP_SIZE:
+        raise _hid_profile_error(
+            "hid_short_write", op, page, "write",
+            1 + RAW_HID_EP_SIZE, written, None, snapshot_id, reset_id)
+
+
+def _phase_read(device, op, timeout_ms=1000, page=None,
+                snapshot_id=None, reset_id=None) -> bytes:
+    try:
+        data = device.read(RAW_HID_EP_SIZE, timeout_ms)
+    except OSError as exc:
+        raise _hid_profile_error(
+            "hid_read_failed", op, page, "read", RAW_HID_EP_SIZE,
+            None, exc, snapshot_id, reset_id) from exc
+    return _mux_parse_response(data, op)
+
+
+def _phase_control(device, op, timeout_ms=1000, snapshot_id=None,
+                   reset_id=None) -> dict:
+    _phase_send(device, op, bytes([op]), snapshot_id=snapshot_id,
+                reset_id=reset_id)
+    return parse_mux_control(
+        _phase_read(device, op, timeout_ms, snapshot_id=snapshot_id,
+                    reset_id=reset_id),
+        op)
+
+
+def _attach_failure(exc, stage=None) -> dict:
+    """Ensure exc carries a JSON-ready failure dict."""
+    failure = getattr(exc, "failure", None)
+    if not isinstance(failure, dict):
+        failure = {
+            "stage": getattr(exc, "stage", None) or stage,
+            "reason": exc.reason,
+            "error": str(exc),
+            "op": getattr(exc, "op", None),
+            "page": getattr(exc, "page", None),
+            "direction": getattr(exc, "direction", None),
+            "expected_bytes": getattr(exc, "expected_bytes", None),
+            "actual_bytes": getattr(exc, "actual_bytes", None),
+            "exception_reason": getattr(
+                exc, "exception_reason", None),
+            "snapshot_id": getattr(exc, "snapshot_id", None),
+            "reset_id": getattr(exc, "reset_id", None),
+        }
+        if getattr(exc, "original_reason", None):
+            failure["original_reason"] = exc.original_reason
+        exc.failure = failure
+    elif stage and not failure.get("stage"):
+        failure["stage"] = stage
+    if not getattr(exc, "stage", None):
+        exc.stage = failure.get("stage")
+    return failure
+
+
+def _is_hid_failure(exc) -> bool:
+    failure = getattr(exc, "failure", None) or {}
+    return (exc.reason.startswith("hid_")
+            or str(failure.get("original_reason", "")).startswith(
+                "hid_")
+            or str(getattr(exc, "original_reason", "") or "")
+            .startswith("hid_"))
+
+
+def _wrap_query_failure(reason, message, exc, phase_info):
+    """Wrap a QUERY failure, keeping the original comm error."""
+    original = _attach_failure(exc, "op0_query")
+    error = ProfileError(reason, message)
+    error.stage = "op0_query"
+    error.op = MUX_OP_QUERY
+    error.page = original.get("page")
+    error.direction = original.get("direction")
+    error.expected_bytes = original.get("expected_bytes")
+    error.actual_bytes = original.get("actual_bytes")
+    error.snapshot_id = phase_info["snapshot_id"]
+    error.reset_id = phase_info["reset_id"]
+    error.exception_reason = original.get("exception_reason")
+    error.original_reason = exc.reason
+    error.failure = {
+        "stage": "op0_query",
+        "reason": reason,
+        "error": str(error),
+        "op": MUX_OP_QUERY,
+        "page": original.get("page"),
+        "direction": original.get("direction"),
+        "expected_bytes": original.get("expected_bytes"),
+        "actual_bytes": original.get("actual_bytes"),
+        "exception_reason": original.get("exception_reason"),
+        "snapshot_id": phase_info["snapshot_id"],
+        "reset_id": phase_info["reset_id"],
+        "original_reason": exc.reason,
+        "original_error": str(exc),
+    }
+    return error
 
 
 def parse_mux_snapshot(data: bytes) -> dict:
@@ -3083,65 +3297,93 @@ def parse_mux_phase_record(data: bytes, info: dict) -> dict:
 
 
 def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
-    """Snapshot and fetch the phase aggregate (ops 8/9, no RESET)."""
-    send_command(device, COMMAND_GET_MUX_DMA,
-                 bytes([MUX_OP_PHASE_SNAPSHOT]))
-    info = parse_mux_phase_info(
-        _mux_read_response(device, timeout_ms, MUX_OP_PHASE_SNAPSHOT)
-    )
-    pages = []
-    for page_index in range(MUX_PHASE_AGG_PAGE_COUNT):
-        payload = struct.pack(
-            "<BHI", MUX_OP_PHASE_PAGE, page_index, info["snapshot_id"]
+    """Snapshot and fetch the phase aggregate (ops 8/9, no RESET).
+
+    Fix1 P2: any failure keeps everything obtained so far in
+    ``exc.partial`` (info/record/ext/retry as available, plus a
+    failure dict); unobtained records are never fabricated or
+    zero-filled, and a physical HID disconnect stops all further
+    queries instead of resending.
+    """
+    result = {}
+    try:
+        _phase_send(device, MUX_OP_PHASE_SNAPSHOT,
+                    bytes([MUX_OP_PHASE_SNAPSHOT]))
+        info = parse_mux_phase_info(
+            _phase_read(device, MUX_OP_PHASE_SNAPSHOT, timeout_ms)
         )
-        send_command(device, COMMAND_GET_MUX_DMA, payload)
-        header = parse_mux_header(
-            _mux_read_response(device, timeout_ms, MUX_OP_PHASE_PAGE)
-        )
-        if header["op"] != MUX_OP_PHASE_PAGE:
-            raise ProfileError(
-                "op_mismatch",
-                f"Mux DMA op mismatch: got {header['op']} "
-                f"(expected {MUX_OP_PHASE_PAGE})",
+        result["info"] = info
+        pages = []
+        for page_index in range(MUX_PHASE_AGG_PAGE_COUNT):
+            payload = struct.pack(
+                "<BHI", MUX_OP_PHASE_PAGE, page_index,
+                info["snapshot_id"]
             )
-        if header["reset_id"] != info["reset_id"]:
-            raise ProfileError(
-                "phase_reset_id_mismatch",
-                f"Mux DMA phase page {page_index} belongs to "
-                f"reset_id {header['reset_id']} (expected "
-                f"{info['reset_id']}); pages from different "
-                "snapshots must not be mixed",
+            _phase_send(device, MUX_OP_PHASE_PAGE, payload,
+                        page=page_index,
+                        snapshot_id=info["snapshot_id"],
+                        reset_id=info["reset_id"])
+            header = parse_mux_header(
+                _phase_read(device, MUX_OP_PHASE_PAGE, timeout_ms,
+                            page=page_index,
+                            snapshot_id=info["snapshot_id"],
+                            reset_id=info["reset_id"])
             )
-        if header["snapshot_id"] != info["snapshot_id"]:
-            raise ProfileError(
-                "phase_snapshot_id_mismatch",
-                f"Mux DMA phase page {page_index} belongs to snapshot "
-                f"{header['snapshot_id']} (expected "
-                f"{info['snapshot_id']}); pages from different "
-                "snapshots must not be mixed",
+            if header["op"] != MUX_OP_PHASE_PAGE:
+                raise ProfileError(
+                    "op_mismatch",
+                    f"Mux DMA op mismatch: got {header['op']} "
+                    f"(expected {MUX_OP_PHASE_PAGE})",
+                )
+            if header["reset_id"] != info["reset_id"]:
+                raise ProfileError(
+                    "phase_reset_id_mismatch",
+                    f"Mux DMA phase page {page_index} belongs to "
+                    f"reset_id {header['reset_id']} (expected "
+                    f"{info['reset_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["snapshot_id"] != info["snapshot_id"]:
+                raise ProfileError(
+                    "phase_snapshot_id_mismatch",
+                    f"Mux DMA phase page {page_index} belongs to snapshot "
+                    f"{header['snapshot_id']} (expected "
+                    f"{info['snapshot_id']}); pages from different "
+                    "snapshots must not be mixed",
+                )
+            if header["page_count"] != MUX_PHASE_AGG_PAGE_COUNT or \
+                    header["page_index"] != page_index:
+                raise ProfileError(
+                    "page_missing",
+                    f"Mux DMA phase page missing/out of order: requested "
+                    f"{page_index}, got {header['page_index']} of "
+                    f"{header['page_count']}",
+                )
+            expected_bytes = min(
+                MUX_PAGE_DATA_SIZE,
+                MUX_PHASE_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
             )
-        if header["page_count"] != MUX_PHASE_AGG_PAGE_COUNT or \
-                header["page_index"] != page_index:
-            raise ProfileError(
-                "page_missing",
-                f"Mux DMA phase page missing/out of order: requested "
-                f"{page_index}, got {header['page_index']} of "
-                f"{header['page_count']}",
-            )
-        expected_bytes = min(
-            MUX_PAGE_DATA_SIZE,
-            MUX_PHASE_AGG_BYTES - page_index * MUX_PAGE_DATA_SIZE,
-        )
-        if header["data_bytes"] != expected_bytes:
-            raise ProfileError(
-                "page_short",
-                f"Mux DMA phase page {page_index} has "
-                f"{header['data_bytes']} data bytes (expected "
-                f"{expected_bytes})",
-            )
-        pages.append(header["data"])
-    record = parse_mux_phase_record(b"".join(pages), info)
-    result = {"info": info, "record": record}
+            if header["data_bytes"] != expected_bytes:
+                raise ProfileError(
+                    "page_short",
+                    f"Mux DMA phase page {page_index} has "
+                    f"{header['data_bytes']} data bytes (expected "
+                    f"{expected_bytes})",
+                )
+            pages.append(header["data"])
+        record = parse_mux_phase_record(b"".join(pages), info)
+        result["record"] = record
+    except ProfileError as exc:
+        failure = _attach_failure(
+            exc, "op8" if "info" not in result else "op9")
+        if failure.get("snapshot_id") is None and "info" in result:
+            failure["snapshot_id"] = result["info"]["snapshot_id"]
+            failure["reset_id"] = result["info"]["reset_id"]
+        partial = dict(result)
+        partial.update(status="error", reason=exc.reason,
+                       error=str(exc), failure=failure)
+        exc.partial = partial
+        raise
     # B1.2 order: ops 8-11 first, then one read-only QUERY (the
     # op-10-failure QUERY result is reused) decides whether the
     # retry record (ops 12/13) is fetched.  Either fetch failing
@@ -3155,26 +3397,57 @@ def fetch_mux_phase(device, timeout_ms: int = 1000) -> dict:
         if result["ext"].get("status") == "ok":
             _mux_phase_cross_check(result)
     except ProfileError as exc:
+        failure = _attach_failure(exc, "phase_ext")
         if result.get("ext", {}).get("status") != "ok":
-            result["ext"] = getattr(
-                exc, "ext",
-                {"status": "corrupt", "reason": exc.reason,
-                 "error": str(exc)})
+            ext = getattr(exc, "ext", None)
+            if not isinstance(ext, dict):
+                ext = {"status": "error" if _is_hid_failure(exc)
+                       else "corrupt",
+                       "reason": exc.reason, "error": str(exc)}
+            ext.setdefault("failure", failure)
+            if _is_hid_failure(exc):
+                ext["status"] = "error"
+            result["ext"] = ext
         errors.append(exc)
-    try:
-        result["retry"] = fetch_mux_phase_retry(
-            device, info, timeout_ms, query_holder)
-        if result["retry"].get("status") == "ok":
-            _mux_phase_retry_cross_check(result)
-    except ProfileError as exc:
-        if result.get("retry", {}).get("status") != "ok":
-            result["retry"] = getattr(
-                exc, "retry",
-                {"status": "corrupt", "reason": exc.reason,
-                 "error": str(exc)})
-        errors.append(exc)
+    if errors and _is_hid_failure(errors[0]):
+        # Physical disconnect: no further QUERY/resend, and the
+        # first exception stays the reported one.
+        result["retry"] = {
+            "status": "error",
+            "reason": errors[0].reason,
+            "error": str(errors[0]),
+            "failure": _attach_failure(errors[0]),
+            "attempted": False,
+            "snapshot_id": info["snapshot_id"],
+            "snapshot_reset_id": info["reset_id"],
+        }
+    else:
+        try:
+            result["retry"] = fetch_mux_phase_retry(
+                device, info, timeout_ms, query_holder)
+            if result["retry"].get("status") == "ok":
+                _mux_phase_retry_cross_check(result)
+        except ProfileError as exc:
+            failure = _attach_failure(exc, "phase_retry")
+            if result.get("retry", {}).get("status") != "ok":
+                retry = getattr(exc, "retry", None)
+                if not isinstance(retry, dict):
+                    retry = {"status": "error"
+                             if _is_hid_failure(exc) else "corrupt",
+                             "reason": exc.reason,
+                             "error": str(exc)}
+                retry.setdefault("failure", failure)
+                if _is_hid_failure(exc):
+                    retry["status"] = "error"
+                result["retry"] = retry
+            errors.append(exc)
     if errors:
-        errors[0].partial = result
+        partial = dict(result)
+        partial.update(
+            status="error", reason=errors[0].reason,
+            error=str(errors[0]),
+            failure=_attach_failure(errors[0]))
+        errors[0].partial = partial
         raise errors[0]
     return result
 
@@ -3389,11 +3662,14 @@ def _mux_phase_ext_op10_unknown(device, phase_info: dict,
         "snapshot_reset_id": phase_info["reset_id"],
     }
     try:
-        control = mux_control(device, MUX_OP_QUERY, timeout_ms)
+        control = _phase_control(
+            device, MUX_OP_QUERY, timeout_ms,
+            snapshot_id=phase_info["snapshot_id"],
+            reset_id=phase_info["reset_id"])
     except ProfileError as exc:
         if query_holder is not None:
             query_holder["error"] = exc
-        error = ProfileError(
+        error = _wrap_query_failure(
             "phase_ext_query_failed",
             "Mux DMA phase ext op "
             f"{MUX_OP_PHASE_EXT_SNAPSHOT} answered {COMMAND_UNKNOWN} "
@@ -3401,9 +3677,10 @@ def _mux_phase_ext_op10_unknown(device, phase_info: dict,
             "cannot tell old firmware from a reset-invalidated "
             "snapshot, so the normal record is kept and the "
             "extension is reported unmeasured",
-        )
+            exc, phase_info)
         error.ext = {"status": "error", "reason": error.reason,
-                     "error": str(error), **base}
+                     "error": str(error), "failure": error.failure,
+                     **base}
         raise error from exc
     if query_holder is not None:
         # Reused by the B1.2 retry fetch: one QUERY total.
@@ -3470,10 +3747,14 @@ def fetch_mux_phase_ext(device, phase_info: dict,
     failure raises, with the already-obtained phase result attached
     by the caller.
     """
-    send_command(device, COMMAND_GET_MUX_DMA,
-                 bytes([MUX_OP_PHASE_EXT_SNAPSHOT]))
-    response = _mux_read_response(
-        device, timeout_ms, MUX_OP_PHASE_EXT_SNAPSHOT)
+    _phase_send(device, MUX_OP_PHASE_EXT_SNAPSHOT,
+                bytes([MUX_OP_PHASE_EXT_SNAPSHOT]),
+                snapshot_id=phase_info["snapshot_id"],
+                reset_id=phase_info["reset_id"])
+    response = _phase_read(
+        device, MUX_OP_PHASE_EXT_SNAPSHOT, timeout_ms,
+        snapshot_id=phase_info["snapshot_id"],
+        reset_id=phase_info["reset_id"])
     if response[0] == COMMAND_UNKNOWN:
         return _mux_phase_ext_op10_unknown(
             device, phase_info, timeout_ms, query_holder)
@@ -3485,10 +3766,15 @@ def fetch_mux_phase_ext(device, phase_info: dict,
                 "<BHI", MUX_OP_PHASE_EXT_PAGE, page_index,
                 info["snapshot_id"],
             )
-            send_command(device, COMMAND_GET_MUX_DMA, payload)
+            _phase_send(device, MUX_OP_PHASE_EXT_PAGE, payload,
+                        page=page_index,
+                        snapshot_id=info["snapshot_id"],
+                        reset_id=info["reset_id"])
             header = parse_mux_header(
-                _mux_read_response(device, timeout_ms,
-                                   MUX_OP_PHASE_EXT_PAGE)
+                _phase_read(device, MUX_OP_PHASE_EXT_PAGE, timeout_ms,
+                            page=page_index,
+                            snapshot_id=info["snapshot_id"],
+                            reset_id=info["reset_id"])
             )
             if header["op"] != MUX_OP_PHASE_EXT_PAGE:
                 raise ProfileError(
@@ -3535,11 +3821,14 @@ def fetch_mux_phase_ext(device, phase_info: dict,
         record = parse_mux_phase_ext_record(b"".join(pages), info)
     except ProfileError as exc:
         # Keep the obtained extension info with the failure
-        # (e.g. RESET mid-op-11); no record is fabricated.
+        # (e.g. RESET mid-op-11); no record is fabricated.  An HID
+        # disconnect is status=error, not corruption.
         if not hasattr(exc, "ext"):
-            exc.ext = {"status": "corrupt",
+            exc.ext = {"status": "error" if _is_hid_failure(exc)
+                       else "corrupt",
                        "reason": exc.reason,
-                       "error": str(exc), "info": info}
+                       "error": str(exc), "info": info,
+                       "failure": _attach_failure(exc, "op11")}
         raise
     return {"status": "ok", "info": info, "record": record}
 
@@ -3724,6 +4013,27 @@ def parse_mux_phase_retry_record(data: bytes, info: dict) -> dict:
                 MUX_PHASE_RETRY_MAIN_CAUSE_NAMES:
             corrupt(f"Mux DMA phase retry {prefix} block is "
                     "inconsistent")
+    # Evidence-internal valid_mask: unobtained decision / extra
+    # start / final t1 and unused attempt slots read as null,
+    # never as the UINT32_MAX sentinel or zero-filled values.
+    for prefix in ("first_skipped", "first_unresolved",
+                   "first_recovered"):
+        if not fields.get(f"{prefix}_valid"):
+            continue
+        mask = fields.get(f"{prefix}_valid_mask") or 0
+        for name, bit in (("decision_delta_cycles", 10),
+                          ("extra_start_delta_cycles", 11),
+                          ("final_t1_delta_cycles", 12)):
+            if not mask & (1 << bit):
+                fields[f"{prefix}_{name}"] = None
+        for i in range(3):
+            if mask & (1 << (14 + i)):
+                continue
+            for name in ("t0_delta", "t1_delta", "adc_before",
+                         "adc_after", "gpio_before", "gpio_after",
+                         "cnt_before", "cnt_after", "odt",
+                         "flags_before", "flags_after"):
+                fields[f"{prefix}_attempt{i}_{name}"] = None
     fields["execution_rate"] = (
         fields["executed"] / fields["requested"]
         if fields["requested"] else None)
@@ -3755,29 +4065,34 @@ def fetch_mux_phase_retry(device, phase_info: dict,
     holder = query_holder if query_holder is not None else {}
     control = holder.get("control")
     if control is None and "error" in holder:
-        error = ProfileError(
+        error = _wrap_query_failure(
             "phase_retry_query_failed",
             "Mux DMA phase retry support QUERY already failed "
             f"({holder['error'].reason}): {holder['error']}; "
             "cannot tell old firmware from a reset-invalidated "
             "snapshot, so the retry record is reported unmeasured",
-        )
+            holder["error"], phase_info)
         error.retry = {"status": "error", "reason": error.reason,
-                       "error": str(error), **base}
+                       "error": str(error),
+                       "failure": error.failure, **base}
         raise error
     if control is None:
         try:
-            control = mux_control(device, MUX_OP_QUERY, timeout_ms)
+            control = _phase_control(
+                device, MUX_OP_QUERY, timeout_ms,
+                snapshot_id=phase_info["snapshot_id"],
+                reset_id=phase_info["reset_id"])
         except ProfileError as exc:
-            error = ProfileError(
+            error = _wrap_query_failure(
                 "phase_retry_query_failed",
                 "Mux DMA phase retry support QUERY failed "
                 f"({exc.reason}): {exc}; cannot tell old firmware "
                 "from a reset-invalidated snapshot, so the retry "
                 "record is reported unmeasured",
-            )
+                exc, phase_info)
             error.retry = {"status": "error", "reason": error.reason,
-                           "error": str(error), **base}
+                           "error": str(error),
+                           "failure": error.failure, **base}
             raise error from exc
         holder["control"] = control
     if control["reset_id"] != phase_info["reset_id"]:
@@ -3806,10 +4121,23 @@ def fetch_mux_phase_retry(device, phase_info: dict,
             **base,
             "current_reset_id": control["reset_id"],
         }
-    send_command(device, COMMAND_GET_MUX_DMA,
-                 bytes([MUX_OP_PHASE_RETRY_SNAPSHOT]))
-    response = _mux_read_response(
-        device, timeout_ms, MUX_OP_PHASE_RETRY_SNAPSHOT)
+    try:
+        _phase_send(device, MUX_OP_PHASE_RETRY_SNAPSHOT,
+                    bytes([MUX_OP_PHASE_RETRY_SNAPSHOT]),
+                    snapshot_id=phase_info["snapshot_id"],
+                    reset_id=phase_info["reset_id"])
+        response = _phase_read(
+            device, MUX_OP_PHASE_RETRY_SNAPSHOT, timeout_ms,
+            snapshot_id=phase_info["snapshot_id"],
+            reset_id=phase_info["reset_id"])
+    except ProfileError as exc:
+        if not hasattr(exc, "retry"):
+            exc.retry = {"status": "error"
+                         if _is_hid_failure(exc) else "corrupt",
+                         "reason": exc.reason, "error": str(exc),
+                         "failure": _attach_failure(exc, "op12"),
+                         **base}
+        raise
     if response[0] == COMMAND_UNKNOWN:
         error = ProfileError(
             "phase_retry_snapshot_unavailable",
@@ -3835,10 +4163,15 @@ def fetch_mux_phase_retry(device, phase_info: dict,
                 "<BHI", MUX_OP_PHASE_RETRY_PAGE, page_index,
                 info["snapshot_id"],
             )
-            send_command(device, COMMAND_GET_MUX_DMA, payload)
+            _phase_send(device, MUX_OP_PHASE_RETRY_PAGE, payload,
+                        page=page_index,
+                        snapshot_id=info["snapshot_id"],
+                        reset_id=info["reset_id"])
             header = parse_mux_header(
-                _mux_read_response(device, timeout_ms,
-                                   MUX_OP_PHASE_RETRY_PAGE)
+                _phase_read(device, MUX_OP_PHASE_RETRY_PAGE,
+                            timeout_ms, page=page_index,
+                            snapshot_id=info["snapshot_id"],
+                            reset_id=info["reset_id"])
             )
             if header["op"] != MUX_OP_PHASE_RETRY_PAGE:
                 raise ProfileError(
@@ -3887,8 +4220,13 @@ def fetch_mux_phase_retry(device, phase_info: dict,
         record = parse_mux_phase_retry_record(b"".join(pages), info)
     except ProfileError as exc:
         if not hasattr(exc, "retry"):
-            exc.retry = {"status": "corrupt", "reason": exc.reason,
-                         "error": str(exc), **base}
+            # HID disconnect: status=error, retry.info kept, no
+            # fabricated retry.record.
+            exc.retry = {"status": "error"
+                         if _is_hid_failure(exc) else "corrupt",
+                         "reason": exc.reason, "error": str(exc),
+                         "failure": _attach_failure(exc, "op13"),
+                         **base}
             if "info" in locals():
                 exc.retry["info"] = info
         raise
@@ -4140,7 +4478,8 @@ def _mux_phase_retry_evidence_text(fields: dict, prefix: str) -> str:
             get('post_classification'), get('post_classification'))} "
         f"main_cause={MUX_PHASE_RETRY_MAIN_CAUSE_NAMES.get(
             get('main_cause'), get('main_cause'))} "
-        f"cause_bits=0x{get('cause_bits'):03X} "
+        f"cause_bits=0x{get('cause_bits'):03X}"
+        f"({mux_phase_cause_bit_names(get('cause_bits'))}) "
         f"decision_delta={get('decision_delta_cycles')} "
         f"extra_start_delta={get('extra_start_delta_cycles')} "
         f"final_t1_delta={get('final_t1_delta_cycles')} "
@@ -7147,27 +7486,43 @@ def run_mux_fault_mode(device, args) -> int:
     return 0
 
 
+def _write_phase_json(path, obj) -> bool:
+    """Write phase JSON; a file failure is reported separately
+    from any HID/protocol failure that produced the object."""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write("\n")
+    except OSError as exc:
+        print(f"Error: failed to write phase JSON to {path}: {exc}",
+              file=sys.stderr)
+        return False
+    return True
+
+
 def run_mux_phase_mode(device, args) -> int:
     """--mux-phase single-shot readout; returns the process exit code."""
     try:
         result = fetch_mux_phase(device)
     except ProfileError as exc:
-        print(f"Error: mux phase readout failed ({exc.reason}): {exc}",
-              file=sys.stderr)
-        partial = getattr(exc, "partial", None)
+        failure = _attach_failure(exc, "phase_fetch")
+        stage = failure.get("stage") or "phase_fetch"
+        print(f"Error: mux phase readout failed at {stage} "
+              f"({exc.reason}): {exc}", file=sys.stderr)
         phase_json = getattr(args, "phase_json", None)
-        if partial is not None and phase_json:
-            with open(phase_json, "w", encoding="utf-8") as f:
-                json.dump(partial, f, indent=2, sort_keys=True)
-                f.write("\n")
-            print(f"Wrote {phase_json} (partial: {exc.reason})")
+        if phase_json:
+            partial = getattr(exc, "partial", None)
+            if partial is None:
+                partial = {"status": "error", "reason": exc.reason,
+                           "error": str(exc), "failure": failure}
+            if _write_phase_json(phase_json, partial):
+                print(f"Wrote {phase_json} (partial: {exc.reason})")
         return 1
     print_mux_phase(result)
     phase_json = getattr(args, "phase_json", None)
     if phase_json:
-        with open(phase_json, "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2, sort_keys=True)
-            f.write("\n")
+        if not _write_phase_json(phase_json, result):
+            return 1
         print(f"Wrote {phase_json}")
     return 0
 

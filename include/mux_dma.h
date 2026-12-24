@@ -1162,6 +1162,10 @@ enum {
 #define MUX_DMA_EARLY_BIT_GLOBAL (1u << 8)
 #define MUX_DMA_EARLY_BIT_STABLE (1u << 9)
 #define MUX_DMA_EARLY_BIT_TIME_LIMIT (1u << 10)
+// B1.2 Fix1: deadline expired before an extra attempt started.
+// Distinct from TIME_LIMIT, which only marks an attempt that was
+// actually read and whose t1 crossed the deadline.
+#define MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START (1u << 11)
 
 // Inputs are the raw attempts exactly as read (ext attempt unit:
 // entry-relative t0/t1 deltas plus ADC/GPIO/CNT before/after and ODT)
@@ -1341,8 +1345,15 @@ typedef struct {
   uint32_t entry_to_t0_cycles;
   uint32_t t0_to_first_gpio_cycles;
   uint32_t first_t1_to_decision_cycles;
-  uint32_t decision_delta_cycles;   // first decision minus first t0
-  uint32_t extra_start_delta_cycles; // first extra t0 minus first t0
+  // Evidence timing (Fix1 P1): decision_delta_cycles is the first
+  // early-decision time minus the first t0;
+  // extra_start_delta_cycles is the actual first extra attempt
+  // start (its re-sampled t0) minus the first t0, UINT32_MAX when
+  // no extra attempt started.  When the start gate stops an extra
+  // attempt, the expired re-sample is not stored: the first
+  // decision time and any earlier extra start are what remain.
+  uint32_t decision_delta_cycles;
+  uint32_t extra_start_delta_cycles;
 } mux_dma_phase_note_t;
 
 // Record one interrupt's comparison.  Called exactly once per mux DMA

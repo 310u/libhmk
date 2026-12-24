@@ -71,6 +71,55 @@ class HarnessDevice:
         self.proc.stdout.close()
 
 
+class FaultyHarnessDevice(HarnessDevice):
+    """HarnessDevice with one injected HID failure.
+
+    kind: "read" (OSError on read), "write" (OSError on write),
+    "short0" / "short64" (write returns that many bytes).  The
+    failing command is recorded in ops exactly once; nothing is
+    forwarded to the harness for a failed/short write.
+    """
+
+    def __init__(self, exe, scenario, fail_op, fail_page=None,
+                 kind="read"):
+        super().__init__(exe, scenario)
+        self.fail_op = fail_op
+        self.fail_page = fail_page
+        self.kind = kind
+        self.failed = False
+        self.pending_read_fail = False
+
+    def _matches(self, report):
+        op = report[2]
+        page = None
+        if op in (scan_rate_diag.MUX_OP_PHASE_PAGE,
+                  scan_rate_diag.MUX_OP_PHASE_EXT_PAGE,
+                  scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE):
+            page = report[3] | (report[4] << 8)
+        return (not self.failed and op == self.fail_op
+                and (self.fail_page is None or page == self.fail_page))
+
+    def write(self, report):
+        if self._matches(report):
+            self.failed = True
+            if self.kind == "write":
+                self.ops.append(report[2])
+                raise OSError("HID write failed")
+            if self.kind in ("short0", "short64"):
+                self.ops.append(report[2])
+                return 0 if self.kind == "short0" else 64
+            result = super().write(report)
+            self.pending_read_fail = True
+            return result
+        return super().write(report)
+
+    def read(self, size, timeout_ms):
+        if self.pending_read_fail:
+            self.pending_read_fail = False
+            raise OSError("HID read failed")
+        return super().read(size, timeout_ms)
+
+
 class MuxPhaseIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -102,6 +151,28 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
                 device.close()
             obj = None
             if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    obj = json.load(f)
+        return device, exit_code, stdout.getvalue(), stderr.getvalue(), obj
+
+    def run_cli_fault(self, scenario, fail_op, fail_page=None,
+                      kind="read", phase_json=True):
+        device = FaultyHarnessDevice(
+            self.exe, scenario, fail_op, fail_page, kind)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "phase.json")
+            args = SimpleNamespace(
+                mux_phase=True,
+                phase_json=path if phase_json else None)
+            try:
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    exit_code = scan_rate_diag.run_mux_phase_mode(
+                        device, args)
+            finally:
+                device.close()
+            obj = None
+            if phase_json and os.path.exists(path):
                 with open(path, encoding="utf-8") as f:
                     obj = json.load(f)
         return device, exit_code, stdout.getvalue(), stderr.getvalue(), obj
@@ -319,6 +390,190 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertIn("info", obj["retry"])
         self.assertNotIn("record", obj["retry"])
         self.assertEqual(obj["record"]["total_comparisons"], 1)
+
+    def test_adc_sequence_regression_no_recovery(self):
+        # Fix1 P0 case A generated through the common judgement
+        # functions in the harness: recovery 0, unresolved_global,
+        # ADC_INCREASE cause, same IDs across OP8-13.
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "adc_sequence_regression")
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["info"]["snapshot_id"],
+                         obj["ext"]["info"]["snapshot_id"])
+        self.assertEqual(obj["info"]["snapshot_id"],
+                         obj["retry"]["info"]["snapshot_id"])
+        self.assertEqual(obj["info"]["reset_id"],
+                         obj["retry"]["info"]["reset_id"])
+        r = obj["retry"]["record"]
+        self.assertEqual(r["requested"], 1)
+        self.assertEqual(r["executed"], 1)
+        self.assertEqual(r["attempts"], 1)
+        self.assertEqual(r["recovered"], 0)
+        self.assertEqual(r["unresolved"], 1)
+        self.assertEqual(r["unresolved_global"], 1)
+        self.assertEqual(r["identities_ok"], 1)
+        self.assertEqual(r["first_unresolved_valid"], 1)
+        self.assertEqual(r["first_unresolved_main_cause"], 1)
+        self.assertTrue(r["first_unresolved_cause_bits"] & (1 << 3))
+        self.assertEqual(r["first_unresolved_legacy_count"], 1)
+        self.assertEqual(r["first_unresolved_phase_count"], 2)
+        self.assertEqual(
+            obj["ext"]["record"]["additional_observation_executed"], 1)
+        self.assertEqual(
+            obj["ext"]["record"]["additional_observation_recovered"], 0)
+        self.assertEqual(obj["record"]["one_step_adopted"], 0)
+        self.assertEqual(obj["ext"]["record"]["step0_adopted"], 0)
+        self.assertIn("ADC_INCREASE", stdout)
+
+    def test_adc_half_mismatch_skipped_not_reobservable(self):
+        # Fix1 P0 case B definition: ADC_UNSTABLE, requested 1,
+        # executed 0, skipped_not_reobservable 1, never recovered.
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "adc_half_mismatch")
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["retry"]["record"]
+        self.assertEqual(r["requested"], 1)
+        self.assertEqual(r["executed"], 0)
+        self.assertEqual(r["attempts"], 0)
+        self.assertEqual(r["recovered"], 0)
+        self.assertEqual(r["skipped_not_reobservable"], 1)
+        self.assertEqual(r["identities_ok"], 1)
+        self.assertTrue(r["first_skipped_cause_bits"] & (1 << 6))
+        self.assertIn("HALF_CROSSING", stdout)
+
+    def test_hid_failures_op13_partial_json(self):
+        # Fix1 P2: read/write OSError and short writes (0 and 64)
+        # at the first and a middle OP13 page keep info/record/ext
+        # and retry.info, mark retry.status=error with no fabricated
+        # retry.record, exit 1, and send no further commands.
+        reasons = {
+            "read": "hid_read_failed",
+            "write": "hid_write_failed",
+            "short0": "hid_short_write",
+            "short64": "hid_short_write",
+        }
+        for page in (0, 5):
+            for kind, reason in reasons.items():
+                with self.subTest(page=page, kind=kind):
+                    device, exit_code, stdout, stderr, obj = \
+                        self.run_cli_fault(
+                            "step0_confirmed",
+                            scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE,
+                            fail_page=page, kind=kind)
+                    self.assertEqual(exit_code, 1)
+                    self.assertIn(reason, stderr)
+                    self.assertIn(f"op13", stderr)
+                    self.assertIsNotNone(obj)
+                    self.assertEqual(
+                        obj["record"]["total_comparisons"], 1)
+                    self.assertEqual(obj["ext"]["status"], "ok")
+                    retry = obj["retry"]
+                    self.assertEqual(retry["status"], "error")
+                    self.assertEqual(retry["reason"], reason)
+                    self.assertIn("info", retry)
+                    self.assertNotIn("record", retry)
+                    failure = retry["failure"]
+                    self.assertEqual(failure["op"], 13)
+                    self.assertEqual(failure["page"], page)
+                    self.assertEqual(
+                        failure["snapshot_id"],
+                        obj["info"]["snapshot_id"])
+                    self.assertEqual(
+                        failure["reset_id"], obj["info"]["reset_id"])
+                    if kind.startswith("short"):
+                        self.assertEqual(
+                            failure["expected_bytes"], 65)
+                        self.assertEqual(
+                            failure["actual_bytes"],
+                            0 if kind == "short0" else 64)
+                    # No extra query/resend/RESET after disconnect.
+                    self.assertEqual(device.ops[-1], 13)
+                    self.assertEqual(device.ops.count(13), page + 1)
+                    self.assertEqual(
+                        device.ops.count(
+                            scan_rate_diag.MUX_OP_QUERY), 1)
+                    self.assertNotIn(
+                        scan_rate_diag.MUX_OP_RESET, device.ops)
+                    self.assertEqual(device.ops.count(8), 1)
+
+    def test_hid_failures_representative_ops(self):
+        # OP0 QUERY, OP9 page, OP11 page and OP12 representatives.
+        cases = (
+            # (fail_op, fail_page, kind, check)
+            (scan_rate_diag.MUX_OP_QUERY, None, "read", "query"),
+            (scan_rate_diag.MUX_OP_PHASE_PAGE, 3, "read", "op9"),
+            (scan_rate_diag.MUX_OP_PHASE_PAGE, 0, "short64", "op9"),
+            (scan_rate_diag.MUX_OP_PHASE_EXT_PAGE, 2, "write", "op11"),
+            (scan_rate_diag.MUX_OP_PHASE_RETRY_SNAPSHOT, None,
+             "write", "op12"),
+            (scan_rate_diag.MUX_OP_PHASE_SNAPSHOT, None, "read", "op8"),
+        )
+        for fail_op, fail_page, kind, check in cases:
+            with self.subTest(check=check, kind=kind):
+                device, exit_code, stdout, stderr, obj = \
+                    self.run_cli_fault(
+                        "step0_confirmed", fail_op,
+                        fail_page=fail_page, kind=kind)
+                self.assertEqual(exit_code, 1)
+                self.assertIsNotNone(obj)
+                self.assertEqual(device.ops[-1], fail_op)
+                self.assertNotIn(scan_rate_diag.MUX_OP_RESET,
+                                 device.ops)
+                self.assertLessEqual(device.ops.count(8), 1)
+                if check == "query":
+                    # QUERY wrapping keeps the original HID error;
+                    # normal/ext records are kept, no retry record.
+                    self.assertIn("hid_read_failed", stderr)
+                    self.assertEqual(
+                        obj["record"]["total_comparisons"], 1)
+                    self.assertEqual(obj["ext"]["status"], "ok")
+                    self.assertEqual(obj["retry"]["status"], "error")
+                    self.assertNotIn("record", obj["retry"])
+                    failure = obj["retry"]["failure"]
+                    self.assertEqual(
+                        failure["original_reason"], "hid_read_failed")
+                    self.assertEqual(failure["op"], 0)
+                    self.assertEqual(
+                        device.ops.count(
+                            scan_rate_diag.MUX_OP_QUERY), 1)
+                elif check == "op9":
+                    # Info obtained before OP9 is kept with the
+                    # failure reason; no record is fabricated.
+                    self.assertIn("info", obj)
+                    self.assertNotIn("record", obj)
+                    self.assertEqual(obj["failure"]["op"], 9)
+                    self.assertEqual(
+                        obj["failure"]["page"], fail_page)
+                    self.assertEqual(
+                        obj["failure"]["snapshot_id"],
+                        obj["info"]["snapshot_id"])
+                elif check == "op11":
+                    self.assertEqual(
+                        obj["record"]["total_comparisons"], 1)
+                    self.assertEqual(obj["ext"]["status"], "error")
+                    self.assertIn("info", obj["ext"])
+                    self.assertNotIn("record", obj["ext"])
+                    # No retry QUERY after a physical disconnect.
+                    self.assertNotIn(
+                        scan_rate_diag.MUX_OP_QUERY, device.ops)
+                elif check == "op12":
+                    self.assertEqual(obj["ext"]["status"], "ok")
+                    self.assertEqual(obj["retry"]["status"], "error")
+                    self.assertNotIn("record", obj["retry"])
+                    self.assertEqual(obj["retry"]["failure"]["op"], 12)
+                elif check == "op8":
+                    self.assertNotIn("record", obj)
+                    self.assertEqual(obj["failure"]["op"], 8)
+                    self.assertIsNone(obj["failure"]["snapshot_id"])
+
+    def test_hid_failure_without_phase_json_is_explicit(self):
+        device, exit_code, stdout, stderr, obj = self.run_cli_fault(
+            "step0_confirmed",
+            scan_rate_diag.MUX_OP_PHASE_RETRY_PAGE,
+            fail_page=0, kind="read", phase_json=False)
+        self.assertEqual(exit_code, 1)
+        self.assertIn("hid_read_failed", stderr)
+        self.assertIn("op13", stderr)
 
 
 if __name__ == "__main__":

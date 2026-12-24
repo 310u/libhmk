@@ -2447,11 +2447,29 @@ static void analog_mux_dma_isr(void) {
         break;
       }
       const uint32_t index = total_count;
+      // Fix1 P1: re-sample immediately before the first ADC read
+      // of this extra attempt and gate on that same sample (it
+      // becomes extra->t0_delta; no second clock read).  The
+      // deadline origin stays the first t0 (unsigned difference,
+      // 1943 in / 1944 out at the proven configuration).  On
+      // expiry nothing is read, no attempt is counted and the
+      // unstarted slot is not activated; extra_start_delta keeps
+      // the first extra start, or stays unacquired with no extra.
+      // Evidence keeps decision_delta_cycles as the first decision
+      // time and extra_start_delta_cycles as the actual first
+      // extra start; the expired re-sample itself is not stored.
+      const uint32_t extra_start_cycle = board_cycle_count();
+      if (!mux_dma_phase_additional_observation_allowed(
+              &analog_mux_phase_config, first_t0_cycle, extra_start_cycle)) {
+        early_action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
+        early_detail_reason = MUX_DMA_PHASE_REJECT_TIME_LIMIT;
+        early_cause_bits |= MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START;
+        break;
+      }
       mux_dma_ext_attempt_t *extra = &analog_mux_ext_scratch[index];
-      extra->t0_delta = board_cycle_count() - entry_cycle;
+      extra->t0_delta = extra_start_cycle - entry_cycle;
       if (analog_mux_additional_observation_attempts == 0u) {
-        extra_start_delta_cycles =
-            extra->t0_delta - analog_mux_ext_scratch[0].t0_delta;
+        extra_start_delta_cycles = extra_start_cycle - first_t0_cycle;
       }
       extra->adc_before = dma_data_number_get(DMA1_CHANNEL1);
       extra->cnt_before = TMR2->cval;

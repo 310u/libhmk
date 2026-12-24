@@ -11,7 +11,8 @@
 // Scenarios: none, step0_confirmed, step0_unknown, step0_mismatch,
 // one_step_confirmed, mixed, reset_after_op9, reset_mid_op11,
 // op10_unavailable, old_fw, query_fail, query_invalid,
-// reset_before_op12, reset_mid_op13, retry_mixed.
+// reset_before_op12, reset_mid_op13, retry_mixed,
+// adc_sequence_regression, adc_half_mismatch.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -359,6 +360,195 @@ static void scenario_retry_mixed(void) {
   mux_dma_phase_note_comparison(&skipped);
 }
 
+// B1.2 Fix1 P0 case A through the common judgement functions in
+// ISR order (never by setting counters directly): HT, legacy
+// 55 -> 54, early decision allows one extra, extra 55 -> 55 is an
+// inter-attempt regression, final selection rejects the whole
+// sequence, legacy publish is unchanged.
+static void scenario_adc_sequence_regression(void) {
+  setup(true);
+  set_attempt(0u, 100u, 228u, 55u, 8u, 0u, 800u, 860u);
+  attempts[0].adc_after = 54u;
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t pre;
+  mux_dma_phase_select(&context, attempts, &pre);
+  if (pre.accepted || pre.reject_reason != MUX_DMA_PHASE_REJECT_ADC_UNSTABLE) {
+    exit(20);
+  }
+  mux_dma_ext_attempt_t ext[3];
+  memset(ext, 0, sizeof(ext));
+  ext[0].t0_delta = 100u;
+  ext[0].t1_delta = 228u;
+  ext[0].adc_before = 55u;
+  ext[0].adc_after = 54u;
+  ext[0].gpio_before = 8u;
+  ext[0].gpio_after = 8u;
+  ext[0].cnt_before = 800u;
+  ext[0].cnt_after = 860u;
+  const uint32_t flags[3] = {0x20u, 0x20u, 0x20u};
+  const mux_dma_early_input_t early_input = {
+      .config = &config,
+      .boundary = MUX_DMA_HALF_HALFWORDS,
+      .attempt_count = 1u,
+      .attempts = ext,
+      .flags_after = flags,
+      .half_flag = true,
+      .expected_half = true,
+      .progressed = true,
+      .first_t0_cycle = 100u,
+      .now_cycle = 350u,
+  };
+  mux_dma_early_decision_t decision;
+  mux_dma_early_decide(&early_input, &decision);
+  if (decision.action != MUX_DMA_EARLY_REOBSERVE) {
+    exit(21);
+  }
+  set_attempt(1u, 600u, 728u, 55u, 8u, 0u, 1300u, 1360u);
+  mux_dma_phase_selection_t post;
+  mux_dma_phase_select(&context, attempts, &post);
+  if (post.accepted || post.selected_valid || !post.global_reject ||
+      post.reject_reason != MUX_DMA_PHASE_REJECT_ADC_UNSTABLE) {
+    exit(22);
+  }
+  ext[1].t0_delta = 600u;
+  ext[1].t1_delta = 728u;
+  ext[1].adc_before = 55u;
+  ext[1].adc_after = 55u;
+  ext[1].gpio_before = 8u;
+  ext[1].gpio_after = 8u;
+  ext[1].cnt_before = 1300u;
+  ext[1].cnt_after = 1360u;
+  mux_dma_early_input_t final_input = early_input;
+  final_input.attempt_count = 2u;
+  final_input.now_cycle = 800u;
+  mux_dma_early_decide(&final_input, &decision);
+  if (decision.action != MUX_DMA_EARLY_NOT_REOBSERVABLE ||
+      (decision.cause_bits & MUX_DMA_EARLY_BIT_ADC_INCREASE) == 0u) {
+    exit(23);
+  }
+  mux_dma_observation_t obs;
+  memset(&obs, 0, sizeof(obs));
+  obs.half_flag = true;
+  obs.expected_half = true;
+  obs.progressed = true;
+  obs.adc_remaining = 55u;
+  obs.compare_k = 540u;
+  obs.attempt_count = 1u;
+  obs.attempts[0] =
+      (mux_dma_attempt_t){.before = 8u, .after = 8u, .odt = 0u, .cnt = 860u};
+  mux_dma_verdict_t legacy;
+  mux_dma_evaluate(&obs, &legacy);
+  if (legacy.fault_reason != MUX_DMA_FAULT_NONE) {
+    exit(24);
+  }
+  const mux_dma_phase_note_t note = {
+      .legacy_known = true,
+      .legacy_accepted = true,
+      .outcome_fault = false,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &post,
+      .entry_cycle = 0u,
+      .additional_observation_attempts = 1u,
+      .additional_observation_cycles = 128u,
+      .additional_observation_recovered = false,
+      .comparison_retry_enabled = true,
+      .pre_selection = &pre,
+      .legacy_count = 1u,
+      .early_action = decision.action,
+      .early_primary_cause = decision.primary_cause,
+      .early_cause_bits = decision.cause_bits,
+      .early_detail_reason = decision.detail_reason,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 122u,
+      .decision_delta_cycles = 250u,
+      .extra_start_delta_cycles = 500u,
+  };
+  mux_dma_phase_note_comparison(&note);
+  uint16_t buffer[MUX_DMA_HALF_HALFWORDS] = {0};
+  mux_dma_stage_completed_half(buffer);
+  if (!mux_dma_commit_staged(
+          mux_dma_publish_route_decide(true, &post, false, false),
+          publish_store, NULL) ||
+      publish_generation != 1u) {
+    exit(25);
+  }
+}
+
+// B1.2 Fix1 P0 case B: HT event, ADC 110 -> 109 in the TC half.
+// Early decision forbids the extra attempt; the case stays in the
+// requested denominator as skipped_not_reobservable.
+static void scenario_adc_half_mismatch(void) {
+  setup(true);
+  set_attempt(0u, 100u, 228u, 110u, 8u, 0u, 800u, 860u);
+  attempts[0].adc_after = 109u;
+  context.attempt_count = 1u;
+  mux_dma_phase_selection_t selection;
+  mux_dma_phase_select(&context, attempts, &selection);
+  if (selection.accepted ||
+      selection.reject_reason != MUX_DMA_PHASE_REJECT_ADC_UNSTABLE) {
+    exit(26);
+  }
+  mux_dma_ext_attempt_t ext[1];
+  memset(ext, 0, sizeof(ext));
+  ext[0].t0_delta = 100u;
+  ext[0].t1_delta = 228u;
+  ext[0].adc_before = 110u;
+  ext[0].adc_after = 109u;
+  ext[0].gpio_before = 8u;
+  ext[0].gpio_after = 8u;
+  ext[0].cnt_before = 800u;
+  ext[0].cnt_after = 860u;
+  const uint32_t flags[1] = {0x20u};
+  const mux_dma_early_input_t early_input = {
+      .config = &config,
+      .boundary = MUX_DMA_HALF_HALFWORDS,
+      .attempt_count = 1u,
+      .attempts = ext,
+      .flags_after = flags,
+      .half_flag = true,
+      .expected_half = true,
+      .progressed = true,
+      .first_t0_cycle = 100u,
+      .now_cycle = 350u,
+  };
+  mux_dma_early_decision_t decision;
+  mux_dma_early_decide(&early_input, &decision);
+  if (decision.action != MUX_DMA_EARLY_NOT_REOBSERVABLE ||
+      (decision.cause_bits & MUX_DMA_EARLY_BIT_HALF_CROSSING) == 0u) {
+    exit(27);
+  }
+  mux_dma_verdict_t legacy;
+  memset(&legacy, 0, sizeof(legacy));
+  legacy.fault_reason = MUX_DMA_FAULT_REMAINING;
+  legacy.detail_reason = MUX_DMA_DETAIL_ADC_RANGE;
+  const mux_dma_phase_note_t note = {
+      .legacy_known = true,
+      .legacy_accepted = false,
+      .outcome_fault = true,
+      .legacy_verdict = &legacy,
+      .context = &context,
+      .attempts = attempts,
+      .selection = &selection,
+      .entry_cycle = 0u,
+      .comparison_retry_enabled = true,
+      .pre_selection = &selection,
+      .legacy_count = 1u,
+      .early_action = decision.action,
+      .early_primary_cause = decision.primary_cause,
+      .early_cause_bits = decision.cause_bits,
+      .early_detail_reason = decision.detail_reason,
+      .entry_to_t0_cycles = 100u,
+      .t0_to_first_gpio_cycles = 64u,
+      .first_t1_to_decision_cycles = 122u,
+      .decision_delta_cycles = 250u,
+      .extra_start_delta_cycles = UINT32_MAX,
+  };
+  mux_dma_phase_note_comparison(&note);
+}
+
 static const char *scenario_name;
 static bool reset_done;
 
@@ -498,6 +688,10 @@ int main(int argc, char **argv) {
     scenario_one_step_confirmed();
   } else if (strcmp(scenario_name, "retry_mixed") == 0) {
     scenario_retry_mixed();
+  } else if (strcmp(scenario_name, "adc_sequence_regression") == 0) {
+    scenario_adc_sequence_regression();
+  } else if (strcmp(scenario_name, "adc_half_mismatch") == 0) {
+    scenario_adc_half_mismatch();
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();
     scenario_step0_confirmed();

@@ -732,6 +732,53 @@ static uint32_t mux_dma_phase_candidate_check(
   return MUX_DMA_PHASE_REJECT_NONE;
 }
 
+// B1.2 Fix1 P0: validate one ADC remaining pair against the half
+// that just completed and against the previous attempt of the same
+// ISR.  Scalar inputs only, so both the raw ext attempts (early
+// decision) and the comparison phase attempts (final selection)
+// share it without copying attempt arrays.  HT expects 1..56, TC
+// expects 57..112 (derived from the half/frame sizes); 0 is never
+// a normal remaining count.  Within and between attempts the count
+// may only stay equal or decrease.  Returns MUX_DMA_EARLY_BIT_*
+// cause bits (0 when the pair is consistent) and the reject reason
+// to record: a regression or an unstable wrong-half pair is
+// ADC_UNSTABLE (it stays in the re-observation denominator as
+// skipped_not_reobservable), a stable wrong-half or out-of-frame
+// value is ADC_RANGE.
+static uint32_t mux_dma_adc_sequence_check(uint32_t boundary, uint32_t before,
+                                           uint32_t after, uint32_t prev_after,
+                                           bool prev_valid,
+                                           uint32_t *reject_reason_out) {
+  const uint32_t low =
+      boundary <= MUX_DMA_HALF_HALFWORDS ? 1u : MUX_DMA_HALF_HALFWORDS + 1u;
+  const uint32_t high = boundary <= MUX_DMA_HALF_HALFWORDS
+                            ? MUX_DMA_HALF_HALFWORDS
+                            : MUX_DMA_FRAME_HALFWORDS;
+  const bool regression = after > before || (prev_valid && before > prev_after);
+  uint32_t bits = 0u;
+  uint32_t reject_reason = MUX_DMA_PHASE_REJECT_NONE;
+  if (before == 0u || before > MUX_DMA_FRAME_HALFWORDS || after == 0u ||
+      after > MUX_DMA_FRAME_HALFWORDS) {
+    bits |= MUX_DMA_EARLY_BIT_RANGE;
+    reject_reason = MUX_DMA_PHASE_REJECT_ADC_RANGE;
+  } else if (before < low || before > high || after < low || after > high) {
+    bits |= MUX_DMA_EARLY_BIT_HALF_CROSSING;
+    reject_reason = (before != after || regression)
+                        ? MUX_DMA_PHASE_REJECT_ADC_UNSTABLE
+                        : MUX_DMA_PHASE_REJECT_ADC_RANGE;
+  }
+  if (regression) {
+    bits |= MUX_DMA_EARLY_BIT_ADC_INCREASE;
+    if (reject_reason == MUX_DMA_PHASE_REJECT_NONE) {
+      reject_reason = MUX_DMA_PHASE_REJECT_ADC_UNSTABLE;
+    }
+  }
+  if (reject_reason_out != NULL) {
+    *reject_reason_out = reject_reason;
+  }
+  return bits;
+}
+
 void mux_dma_phase_select(const mux_dma_phase_context_t *context,
                           const mux_dma_phase_attempt_t attempts[3],
                           mux_dma_phase_selection_t *selection) {
@@ -780,12 +827,32 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
   // whole-interrupt errors.
   bool coherent_decided = false;
   bool saw_time_limit = false;
+  // Fix1 P0: the whole ADC sequence of this ISR is validated,
+  // including attempts after a coherent decision.  The first
+  // anomaly's reason is kept; existing global rejects still win.
+  uint32_t sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
   for (uint32_t i = 0u; i < attempt_count; i++) {
     // Static scratch (DMA1 ISR only, no re-entry).
     static mux_dma_phase_attempt_result_t result;
     mux_dma_phase_classify_attempt(context->config, boundary,
                                    attempts[0].t0_cycle, &attempts[i],
                                    &result);
+    uint32_t attempt_sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
+    const uint32_t sequence_bits = mux_dma_adc_sequence_check(
+        boundary, attempts[i].adc_before, attempts[i].adc_after,
+        i > 0u ? attempts[i - 1u].adc_after : 0u, i > 0u,
+        &attempt_sequence_reject);
+    if (sequence_bits != 0u) {
+      if (sequence_reject == MUX_DMA_PHASE_REJECT_NONE) {
+        sequence_reject = attempt_sequence_reject;
+      }
+      result.classification = MUX_DMA_PHASE_CLASS_INVALID;
+      result.phase_candidate = false;
+      result.coherent = false;
+      if (result.reject_reason == MUX_DMA_PHASE_REJECT_NONE) {
+        result.reject_reason = attempt_sequence_reject;
+      }
+    }
     selection->attempt_classifications[i] = result.classification;
     selection->attempt_reject_reasons[i] = result.reject_reason;
     if (result.global_reject && global_reason == MUX_DMA_PHASE_REJECT_NONE) {
@@ -851,6 +918,27 @@ void mux_dma_phase_select(const mux_dma_phase_context_t *context,
     selection->selected_valid = false;
     selection->global_reject = true;
     selection->reject_reason = global_reason;
+    return;
+  }
+  if (sequence_reject != MUX_DMA_PHASE_REJECT_NONE) {
+    // Fix1 P0: a contradictory ADC sequence rejects the whole
+    // comparison, even with an earlier stable value.  No selection,
+    // candidate or continuity confirmation may be taken from it, so
+    // it can never feed the previous-good / continuity state.  The
+    // legacy judgement and publish are not touched here.
+    selection->accepted = false;
+    selection->selected_valid = false;
+    selection->global_reject = true;
+    selection->reject_reason = sequence_reject;
+    selection->classification = MUX_DMA_PHASE_CLASS_INVALID;
+    selection->phase_candidate = false;
+    selection->candidate_valid = false;
+    selection->candidate_classification = MUX_DMA_PHASE_CLASS_INVALID;
+    selection->boundary_crossed = false;
+    selection->observed_valid = false;
+    selection->continuity_status = MUX_DMA_PHASE_CONTINUITY_NA;
+    selection->continuity_values_valid = false;
+    selection->additional_observation_needed = false;
     return;
   }
   if (selection->selected_valid) {
@@ -1292,6 +1380,7 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
 
   bool not_reobservable = false;
   uint32_t not_reobservable_reason = MUX_DMA_PHASE_REJECT_NONE;
+  uint32_t prev_adc_after = 0u;
   for (uint32_t i = 0u; i < count; i++) {
     const mux_dma_ext_attempt_t *attempt = &input->attempts[i];
     const uint32_t flags = input->flags_after[i];
@@ -1313,47 +1402,32 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
       decision->deadline_exceeded_during = true;
     }
     bool stable = true;
-    if (attempt->adc_before > MUX_DMA_FRAME_HALFWORDS ||
-        attempt->adc_after > MUX_DMA_FRAME_HALFWORDS ||
-        attempt->gpio_before > MUX_DMA_STEPS ||
+    if (attempt->gpio_before > MUX_DMA_STEPS ||
         attempt->gpio_after > MUX_DMA_STEPS) {
       decision->cause_bits |= MUX_DMA_EARLY_BIT_RANGE;
       not_reobservable = true;
       if (not_reobservable_reason == MUX_DMA_PHASE_REJECT_NONE) {
-        not_reobservable_reason = attempt->adc_before >
-                                          MUX_DMA_FRAME_HALFWORDS ||
-                                      attempt->adc_after >
-                                          MUX_DMA_FRAME_HALFWORDS
-                                  ? MUX_DMA_PHASE_REJECT_ADC_RANGE
-                                  : MUX_DMA_PHASE_REJECT_GPIO_RANGE;
+        not_reobservable_reason = MUX_DMA_PHASE_REJECT_GPIO_RANGE;
       }
       stable = false;
     }
-    if (attempt->adc_after > attempt->adc_before) {
-      decision->cause_bits |= MUX_DMA_EARLY_BIT_ADC_INCREASE;
+    // Fix1 P0: whole-sequence ADC validation (half range, within-
+    // and inter-attempt regression).  A contradiction forbids the
+    // extra read at once; it is never a same-half ADC change.
+    uint32_t sequence_reject = MUX_DMA_PHASE_REJECT_NONE;
+    const uint32_t sequence_bits = mux_dma_adc_sequence_check(
+        input->boundary, attempt->adc_before, attempt->adc_after,
+        prev_adc_after, i > 0u, &sequence_reject);
+    prev_adc_after = attempt->adc_after;
+    if (sequence_bits != 0u) {
+      decision->cause_bits |= sequence_bits;
       not_reobservable = true;
       if (not_reobservable_reason == MUX_DMA_PHASE_REJECT_NONE) {
-        not_reobservable_reason = MUX_DMA_PHASE_REJECT_ADC_UNSTABLE;
+        not_reobservable_reason = sequence_reject;
       }
       stable = false;
     } else if (attempt->adc_after < attempt->adc_before) {
-      // A decrease crossing a half boundary (remaining 57..112 -> 56
-      // or below, or reaching 0) straddles a completion inside the
-      // attempt: a contradiction, not a same-half change.  Reaching
-      // the boundary value itself (57 -> 56) already crosses it.
-      const bool crossing =
-          (attempt->adc_before > MUX_DMA_HALF_HALFWORDS &&
-           attempt->adc_after <= MUX_DMA_HALF_HALFWORDS) ||
-          attempt->adc_after == 0u;
-      if (crossing) {
-        decision->cause_bits |= MUX_DMA_EARLY_BIT_HALF_CROSSING;
-        not_reobservable = true;
-        if (not_reobservable_reason == MUX_DMA_PHASE_REJECT_NONE) {
-          not_reobservable_reason = MUX_DMA_PHASE_REJECT_ADC_UNSTABLE;
-        }
-      } else {
-        decision->cause_bits |= MUX_DMA_EARLY_BIT_ADC_CHANGE;
-      }
+      decision->cause_bits |= MUX_DMA_EARLY_BIT_ADC_CHANGE;
       stable = false;
     }
     if (attempt->gpio_after > attempt->gpio_before) {
@@ -1417,7 +1491,10 @@ void mux_dma_early_decide(const mux_dma_early_input_t *input,
   }
   if (input->now_cycle - input->first_t0_cycle >
       config->one_step_max_cycles) {
+    // Before-start expiry only: the during-read TIME_LIMIT bit is
+    // reserved for an attempt that was actually read past t1.
     decision->action = MUX_DMA_EARLY_DEADLINE_BEFORE_START;
+    decision->cause_bits |= MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START;
     decision->detail_reason = MUX_DMA_PHASE_REJECT_TIME_LIMIT;
     return;
   }
@@ -1735,8 +1812,11 @@ static void mux_dma_phase_note_retry(mux_dma_state_t *state,
   } else if (deadline_during) {
     state->phase_retry_unresolved_deadline_during++;
     main_cause = MUX_DMA_RETRY_MAIN_DEADLINE_DURING;
-  } else if (note->early_action ==
-             MUX_DMA_EARLY_DEADLINE_BEFORE_START) {
+  } else if (note->early_action == MUX_DMA_EARLY_DEADLINE_BEFORE_START ||
+             (note->early_cause_bits &
+              MUX_DMA_EARLY_BIT_DEADLINE_BEFORE_START) != 0u) {
+    // Fix1 P1: before-start expiry (its own cause bit) is never
+    // counted through the during-read TIME_LIMIT bit above.
     state->phase_retry_unresolved_deadline_next_start++;
     main_cause = MUX_DMA_RETRY_MAIN_DEADLINE_NEXT_START;
   } else if (note->early_action == MUX_DMA_EARLY_STOP_STABLE ||
