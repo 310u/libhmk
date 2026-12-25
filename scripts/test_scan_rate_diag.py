@@ -5148,47 +5148,84 @@ int main(void) {
                     evidence=True, **overrides), info)
 
     def test_phase_diag1_v3_corruption_still_rejected(self):
+        # Corruption only, kept separate from the normal
+        # incomplete records above: each case breaks exactly
+        # one rule and must be rejected on its own.  In
+        # particular reason 1 (unknown_class) is never
+        # blanket-allowed for an incomplete record, so a
+        # Fix2-style inconsistent record is not normalised.
         info = {"snapshot_id": 5, "reset_id": 2, "version": 3}
+        kinds = ("first_t0_over", "max_t0")
+
+        def incomplete(**values):
+            # Normal incomplete shape (confirmed occupied
+            # null, residuals invalid) with one field broken.
+            merged = {
+                "t0_occupied_complete": 0,
+                "t0_handler_residual_valid": 0,
+                "t0_occupied_residual_valid": 0,
+                "t0_residual_reason": 4,
+            }
+            merged.update(values)
+            overrides = self._diag1_both_kinds(**merged)
+            overrides["_unobserved"] = {
+                f"{kind}_t0_occupied_overlap_cycles"
+                for kind in kinds}
+            return overrides
+
         cases = []
-        # Complete but occupied below handler.
-        cases.append(self._diag1_both_kinds(
-            t0_occupied_overlap_cycles=100,
-            t0_occupied_overlap_raw_cycles=100))
+        # Incomplete but residual reason 1 (unknown_class).
+        cases.append(("incomplete_reason_unknown_class",
+                      incomplete(t0_residual_reason=1)))
         # Incomplete but confirmed occupied present.
-        cases.append(self._diag1_both_kinds(
-            t0_occupied_complete=0,
-            t0_handler_residual_valid=0,
-            t0_occupied_residual_valid=0,
-            t0_residual_reason=4))
-        # Count formula broken.
-        cases.append(self._diag1_both_kinds(
-            usb_evidence_candidate_count=2))
-        # Stored != min(candidate, 4).
-        cases.append(self._diag1_both_kinds(
-            usb_evidence_candidate_count=5,
-            usb_evidence_omitted_count=4))
+        cases.append(("incomplete_confirmed_occupied_present",
+                      self._diag1_both_kinds(
+                          t0_occupied_complete=0,
+                          t0_handler_residual_valid=0,
+                          t0_occupied_residual_valid=0,
+                          t0_residual_reason=4)))
+        # Residual valid while incomplete (confirmed occupied
+        # correctly null, reason ok).
+        cases.append(("incomplete_residual_valid",
+                      incomplete(t0_handler_residual_valid=1,
+                                 t0_occupied_residual_valid=1,
+                                 t0_residual_reason=0)))
+        # Stored-count inconsistency: omitted formula broken.
+        cases.append(("stored_count_omitted_formula",
+                      self._diag1_both_kinds(
+                          usb_evidence_candidate_count=2)))
+        # Stored-count inconsistency: stored !=
+        # min(candidate, 4).
+        cases.append(("stored_count_not_min_candidate_4",
+                      self._diag1_both_kinds(
+                          usb_evidence_candidate_count=5,
+                          usb_evidence_omitted_count=4)))
+        # Complete but occupied below handler.
+        cases.append(("complete_occupied_below_handler",
+                      self._diag1_both_kinds(
+                          t0_occupied_overlap_cycles=100,
+                          t0_occupied_overlap_raw_cycles=100)))
         # Unknown residual reason code.
-        cases.append(self._diag1_both_kinds(t0_residual_reason=99))
-        # Residual valid while incomplete.
-        cases.append(self._diag1_both_kinds(
-            t0_occupied_complete=0))
+        cases.append(("unknown_residual_reason_code",
+                      self._diag1_both_kinds(
+                          t0_residual_reason=99)))
         # Required slot missing.
         missing_slot = {}
         missing_slot["_unobserved"] = {
-            f"{kind}_usb0_seq"
-            for kind in ("first_t0_over", "max_t0")}
-        cases.append(missing_slot)
+            f"{kind}_usb0_seq" for kind in kinds}
+        cases.append(("required_slot_missing", missing_slot))
         # Unused slot present (stale).
         stale = self._diag1_both_kinds(usb1_seq=2)
         stale["_observed"] = {
-            f"{kind}_usb1_seq"
-            for kind in ("first_t0_over", "max_t0")}
-        cases.append(stale)
-        for overrides in cases:
-            with self.assertRaises(scan_rate_diag.ProfileError):
-                scan_rate_diag.parse_mux_phase_diag1_record(
-                    mux_phase_diag1_v3_record_bytes(
-                        evidence=True, **overrides), info)
+            f"{kind}_usb1_seq" for kind in kinds}
+        cases.append(("unused_slot_present", stale))
+        for name, overrides in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(
+                        scan_rate_diag.ProfileError):
+                    scan_rate_diag.parse_mux_phase_diag1_record(
+                        mux_phase_diag1_v3_record_bytes(
+                            evidence=True, **overrides), info)
 
     def test_phase_cause_bit_names_and_evidence_nulls(self):
         # Fix1: cause bits decode by name (incl. the new

@@ -1433,6 +1433,16 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   // F1 confirmed residuals: only with a definite class,
   // complete history, no contradiction and valid time+log
   // for every T0 event.  Raw overlaps are kept regardless.
+  // Fix3 F3-1: classification (can the overlap be decided?)
+  // and residuals (can the overlap time be confirmed?) are
+  // independent, so the invalid reason comes from the event
+  // flags, never from the final unknown_reason alone: a
+  // USB priority mismatch with no events is CONTRADICTION
+  // even at zero individual contradictions, and a missing
+  // u2 that may have reached T0 stays LOG_INVALID even when
+  // a later normal event confirms YES.  UNKNOWN_CLASS is
+  // unreachable on a normal incomplete path; the v3 CLI
+  // keeps rejecting it there as corruption.
   const bool residual_ok =
       result->usb_class != MUX_DIAG1_USB_CLASS_UNKNOWN &&
       history_complete && result->occupied_complete &&
@@ -1448,12 +1458,16 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     result->residual_reason = MUX_DIAG1_RESIDUAL_GENERATION_MISMATCH;
   } else if (missing_history) {
     result->residual_reason = MUX_DIAG1_RESIDUAL_MISSING_HISTORY;
-  } else if (result->contradiction_event_count > 0u) {
+  } else if (usb_prio_mismatch ||
+             result->contradiction_event_count > 0u) {
+    // Only the dedicated OTGHS/WKUP mutual-mismatch bit:
+    // a DMA1-only priority anomaly never lands here, and
+    // neither the individual count nor the event list is
+    // inflated to carry the reason.
     result->residual_reason = MUX_DIAG1_RESIDUAL_CONTRADICTION;
   } else if (invalid_time_possible) {
     result->residual_reason = MUX_DIAG1_RESIDUAL_INVALID_TIME;
-  } else if (log_invalid_t0 ||
-             unknown_reason == MUX_DIAG1_UNKNOWN_LOG_END_MISSING) {
+  } else if (log_invalid_t0 || log_missing_possible_t0) {
     result->residual_reason = MUX_DIAG1_RESIDUAL_LOG_INVALID;
   } else if (result->t0_handler_overlap_cycles > result->t0_cycles ||
              result->t0_occupied_overlap_cycles > result->t0_cycles) {

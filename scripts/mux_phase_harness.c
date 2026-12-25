@@ -16,7 +16,10 @@
 // reset_before_op14, reset_mid_op15, unexpected_extra_follow,
 // profile_anomaly.  Diag1 build (-DHMK_MUX_DMA_USB_DIAG=1,
 // linking src/mux_diag1.c) adds: diag1, reset_before_op16,
-// reset_mid_op17 (old_fw also clears the Diag1 feature bit).
+// reset_mid_op17, diag1_contradiction, diag1_missing_u2,
+// diag1_occupied_only, diag1_fix3_prio_mismatch,
+// diag1_fix3_missing_u2_mixed (old_fw also clears the
+// Diag1 feature bit).
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -761,7 +764,10 @@ static uint32_t diag1_mock_log_end;
 static uint32_t diag1_mock_clock(void) { return diag1_mock_log_end; }
 
 // mode: 0 normal, 1 contradiction, 2 missing u2,
-// 3 occupied-only candidate.
+// 3 occupied-only candidate, 4 Fix3 A (OTGHS/WKUP priority
+// mismatch, no USB events, T0 2539), 5 Fix3 B (serial 1
+// u0/u1=-100/-20 with u2 unacquired, serial 2
+// 100/1800/2300 normal, T0 2539).
 static void scenario_diag1_ex(int mode) {
   const bool contradiction = mode == 1;
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
@@ -777,7 +783,7 @@ static void scenario_diag1_ex(int mode) {
   const mux_diag1_nvic_snapshot_t snapshot = {
       .prigroup = 3u,
       .prio_otghs = 0u,
-      .prio_wkup = 0u,
+      .prio_wkup = mode == 4 ? 1u : 0u,
       .prio_dma1_ch1 = 1u,
       .prio_dma2_ch1 = 1u,
       .prio_systick = 15u,
@@ -794,7 +800,35 @@ static void scenario_diag1_ex(int mode) {
       .ms_valid = true,
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
-  if (mode == 3) {
+  if (mode == 4) {
+    // No USB events at all: the mismatch alone makes the
+    // class UNKNOWN and the occupied overlap incomplete.
+  } else if (mode == 5) {
+    // Serial 1 ends before a0 with u2 never acquired (NULL
+    // clock, never 0-substituted); serial 2 is a normal
+    // T0 overlap with the clock restored.
+    mux_diag1_usb_event_input_t event = {
+        .irq_id = MUX_DIAG1_IRQ_OTGHS,
+        .entry_cycle = 99900u,
+        .exit_cycle = 99980u,
+        .gintsts = MUX_DIAG1_GINT_RXFLVL,
+        .gintmsk = 0xFFFFFFFFu,
+        .gint_valid = true,
+        .dma1_active = true,
+        .dma1_valid = true,
+        .retto_base = false,
+        .retto_valid = true,
+        .ms_at_exit = 100u,
+        .ms_valid = true,
+        .clock_fn = NULL,
+    };
+    mux_diag1_usb_publish(&event);
+    event.entry_cycle = 100100u;
+    event.exit_cycle = 101800u;
+    event.clock_fn = diag1_mock_clock;
+    diag1_mock_log_end = 102300u;
+    mux_diag1_usb_publish(&event);
+  } else if (mode == 3) {
     // Occupied-only: handler [entry-100, entry-20), occupied
     // to entry+40.  Event count 0, candidate/stored 1.
     const mux_diag1_usb_event_input_t event = {
@@ -861,11 +895,13 @@ static void scenario_diag1_ex(int mode) {
   }
   mux_diag1_adc_input_t input;
   memset(&input, 0, sizeof(input));
+  const uint32_t t0_cycles =
+      (mode == 4 || mode == 5) ? 2539u : 2037u;
   input.entry_cycle = 100000u;
-  input.first_t0_cycle = 102037u;
-  input.first_gpio_pre_cycle = 102057u;
+  input.first_t0_cycle = input.entry_cycle + t0_cycles;
+  input.first_gpio_pre_cycle = input.first_t0_cycle + 20u;
   input.exit_cycle = 106000u;
-  input.judgement_end_cycle = 102400u;
+  input.judgement_end_cycle = input.first_t0_cycle + 363u;
   input.judgement_end_valid = true;
   input.uptime_ms = 100u;
   input.uptime_valid = true;
@@ -875,8 +911,8 @@ static void scenario_diag1_ex(int mode) {
   input.half_flag = true;
   input.legacy_count = 1u;
   input.total_count = 1u;
-  input.attempts[0].t0_delta = 2037u;
-  input.attempts[0].t1_delta = 2183u;
+  input.attempts[0].t0_delta = t0_cycles;
+  input.attempts[0].t1_delta = t0_cycles + 146u;
   input.attempts[0].adc_before = 49u;
   input.attempts[0].adc_after = 49u;
   input.attempts[0].gpio_before = 7u;
@@ -911,7 +947,38 @@ static void scenario_diag1_ex(int mode) {
         result.usb_event_count != 0u ||
         result.usb_evidence_candidate_count != 1u ||
         result.usb_stored_count != 1u ||
-        result.t0_occupied_overlap_cycles != 40u))) {
+        result.t0_occupied_overlap_cycles != 40u)) ||
+      (mode == 4 &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_UNKNOWN ||
+        result.unknown_reason !=
+            MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT ||
+        result.residual_reason !=
+            MUX_DIAG1_RESIDUAL_CONTRADICTION ||
+        result.contradiction_event_count != 0u ||
+        result.t0_handler_overlap_cycles != 0u ||
+        result.t0_occupied_overlap_cycles != 0u ||
+        result.occupied_complete ||
+        result.handler_residual_valid ||
+        result.occupied_residual_valid ||
+        result.usb_event_count != 0u ||
+        result.usb_evidence_candidate_count != 0u ||
+        result.usb_stored_count != 0u ||
+        result.usb_evidence_omitted_count != 0u)) ||
+      (mode == 5 &&
+       (result.usb_class != MUX_DIAG1_USB_CLASS_YES ||
+        result.unknown_reason != MUX_DIAG1_UNKNOWN_NONE ||
+        result.residual_reason !=
+            MUX_DIAG1_RESIDUAL_LOG_INVALID ||
+        result.contradiction_event_count != 0u ||
+        result.t0_handler_overlap_cycles != 1700u ||
+        result.t0_occupied_overlap_cycles != 2200u ||
+        result.occupied_complete ||
+        result.handler_residual_valid ||
+        result.occupied_residual_valid ||
+        result.usb_event_count != 1u ||
+        result.usb_evidence_candidate_count != 2u ||
+        result.usb_stored_count != 2u ||
+        result.usb_evidence_omitted_count != 0u))) {
     exit(31);
   }
   mux_diag1_adc_finish(&input, &result, input.exit_cycle + 123u,
@@ -1154,6 +1221,14 @@ int main(int argc, char **argv) {
   } else if (strcmp(scenario_name, "diag1_occupied_only") == 0) {
     scenario_step0_confirmed();
     scenario_diag1_ex(3);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix3_prio_mismatch") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(4);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix3_missing_u2_mixed") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(5);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();

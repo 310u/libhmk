@@ -11,7 +11,8 @@
 static uint32_t mock_log_end;
 static bool mock_clock_enabled = true;
 
-static void setup_diag(void) {
+static void setup_diag_prios(uint32_t prio_otghs, uint32_t prio_wkup,
+                             uint32_t prio_dma1_ch1) {
   mock_clock_enabled = true;
   mux_diag1_test_reset();
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
@@ -24,9 +25,9 @@ static void setup_diag(void) {
   mux_diag1_note_c1_start(0u, 0u, true, 2u, 2u, &c1_config);
   const mux_diag1_nvic_snapshot_t snapshot = {
       .prigroup = 3u,
-      .prio_otghs = 0u,
-      .prio_wkup = 0u,
-      .prio_dma1_ch1 = 1u,
+      .prio_otghs = prio_otghs,
+      .prio_wkup = prio_wkup,
+      .prio_dma1_ch1 = prio_dma1_ch1,
       .prio_dma2_ch1 = 1u,
       .prio_systick = 15u,
       .enable_otghs = true,
@@ -43,6 +44,8 @@ static void setup_diag(void) {
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
 }
+
+static void setup_diag(void) { setup_diag_prios(0u, 0u, 1u); }
 
 void setUp(void) { setup_diag(); }
 void tearDown(void) {}
@@ -1444,6 +1447,363 @@ static void test_fix2_missing_u2_and_evidence_counts(void) {
   TEST_ASSERT_EQUAL_UINT32(1u, agg[2]);     // over period
 }
 
+// --- Fix3 F3-1 --------------------------------------------------------------
+// Composite anomalies must keep their residual-invalid reason:
+// classification (can the overlap be decided?) and residuals
+// (can the overlap time be confirmed?) are independent, so a
+// definite class or a zero individual-contradiction count must
+// not drop the reason to UNKNOWN_CLASS (1), which the v3 CLI
+// rejects as corruption.  a0=100000, first_t0=102539, T0
+// [0, 2539) throughout.
+static void test_fix3_a_prio_mismatch_no_usb(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input;
+  const uint32_t *fields;
+  const uint32_t *ev;
+  const uint32_t *usb;
+
+  // A: OTGHS=0 / WKUP=1 mutual mismatch, no USB events.
+  // UNKNOWN/PRIORITY_INCONSISTENT, residual CONTRADICTION
+  // with zero individual contradictions and no invented
+  // events; raw overlaps 0/0, occupied incomplete (confirmed
+  // null), counts 0/0/0/0.
+  setup_diag_prios(0u, 1u, 1u);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT, result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_CONTRADICTION,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+  fields = assemble_fields();
+  // NVIC snapshot as recorded: WKUP prio bit + the dedicated
+  // OTGHS/WKUP mutual-mismatch bit, nothing else.
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, fields[MUX_DIAG1_F_NVIC_PRIGROUP + 2u]); // prio_wkup
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_NVIC_UNEXPECTED_WKUP_PRIO |
+          MUX_DIAG1_NVIC_UNEXPECTED_USB_PRIO_MISMATCH,
+      fields[MUX_DIAG1_F_NVIC_PRIGROUP + 12u]);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, fields[MUX_DIAG1_F_CONTRADICTION_EVENT_COUNT]);
+  ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_CONTRADICTION,
+                           ev[TEV_RESIDUAL_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT,
+      ev[TEV_UNKNOWN_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_CONTRADICTION_EVENTS]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_HANDLER_RESIDUAL_VALID]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_OCCUPIED_RESIDUAL_VALID]);
+  TEST_ASSERT_FALSE(ev_present(fields, MUX_DIAG1_F_MAX_T0_VALID,
+                               TEV_T0_OCCUPIED_OVERLAP));
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_OCCUPIED_RAW]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_OCCUPIED_COMPLETE]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_USB_CANDIDATE]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_USB_STORED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_USB_EVIDENCE_OMITTED]);
+
+}
+
+static void test_fix3_b_missing_u2_mixed_normal(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input;
+  const uint32_t *fields;
+  const uint32_t *ev;
+  const uint32_t *usb;
+
+  // B: serial 1 u0/u1 = -100/-20 with u2 not acquired (clock
+  // callback disabled, never 0-substituted), serial 2
+  // 100/1800/2300 normal.  YES/NONE from serial 2, but the
+  // serial-1 log may have reached T0: residual LOG_INVALID,
+  // handler 1700, occupied raw 2200 incomplete (confirmed
+  // null), counts 1/2/2/0, contradiction 0.
+  setup_diag();
+  mock_clock_enabled = false;
+  publish_usb(99900u, 99980u, MUX_DIAG1_GINT_RXFLVL);
+  mock_clock_enabled = true;
+  publish_usb_log(100100u, 101800u, 102300u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NONE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_LOG_INVALID,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2200u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+  fields = assemble_fields();
+  ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_LOG_INVALID,
+                           ev[TEV_RESIDUAL_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_UNKNOWN_REASON]);
+  TEST_ASSERT_EQUAL_UINT32(1700u, ev[TEV_T0_HANDLER_OVERLAP]);
+  TEST_ASSERT_FALSE(ev_present(fields, MUX_DIAG1_F_MAX_T0_VALID,
+                               TEV_T0_OCCUPIED_OVERLAP));
+  TEST_ASSERT_EQUAL_UINT32(2200u, ev[TEV_OCCUPIED_RAW]);
+  TEST_ASSERT_EQUAL_UINT32(0u, ev[TEV_OCCUPIED_COMPLETE]);
+  usb = &ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS +
+            3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS];
+  // Serial 1 raw times kept, u2 unacquired.
+  TEST_ASSERT_EQUAL_UINT32(1u, usb[0]);
+  TEST_ASSERT_EQUAL_UINT32(99900u, usb[2]);
+  TEST_ASSERT_EQUAL_UINT32(99980u, usb[3]);
+  TEST_ASSERT_TRUE((usb[7] & MUX_DIAG1_USB_FLAG_LOG_END_VALID) == 0u);
+  // Serial 2 raw times kept verbatim.
+  usb += MUX_DIAG1_EVIDENCE_USB_FIELDS;
+  TEST_ASSERT_EQUAL_UINT32(2u, usb[0]);
+  TEST_ASSERT_EQUAL_UINT32(100100u, usb[2]);
+  TEST_ASSERT_EQUAL_UINT32(101800u, usb[3]);
+  TEST_ASSERT_EQUAL_UINT32(102300u, usb[11]); // log_end_cycle
+  TEST_ASSERT_TRUE((usb[7] & MUX_DIAG1_USB_FLAG_LOG_END_VALID) != 0u);
+  TEST_ASSERT_EQUAL_UINT32(1700u, usb[12]);
+  TEST_ASSERT_EQUAL_UINT32(2200u, usb[13]);
+
+  // B serial 1 only: UNKNOWN/LOG_END_MISSING, residual 4.
+  setup_diag();
+  mock_clock_enabled = false;
+  publish_usb(99900u, 99980u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_LOG_END_MISSING,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_LOG_INVALID,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+
+  // B serial 2 only: YES, residuals 839/339, occupied
+  // complete.
+  setup_diag();
+  publish_usb_log(100100u, 101800u, 102300u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NONE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_OK,
+                           result.residual_reason);
+  TEST_ASSERT_TRUE(result.occupied_complete);
+  TEST_ASSERT_TRUE(result.handler_residual_valid);
+  TEST_ASSERT_TRUE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(
+      839u, 2539u - result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(
+      339u, 2539u - result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+
+}
+
+static void test_fix3_residual_reason_extras(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input;
+  const uint32_t *fields;
+  const uint32_t *ev;
+  const uint32_t *usb;
+
+  // A+B combined: the priority mismatch wins over the log
+  // anomaly (residual 2, both residuals invalid).  Serial 2
+  // also fails the per-event NVIC cross-check under the
+  // inconsistent priorities, so the individual count is 1;
+  // it is not inflated beyond the overlapping event.
+  setup_diag_prios(0u, 1u, 1u);
+  mock_clock_enabled = false;
+  publish_usb(99900u, 99980u, MUX_DIAG1_GINT_RXFLVL);
+  mock_clock_enabled = true;
+  publish_usb_log(100100u, 101800u, 102300u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT, result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_CONTRADICTION,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.contradiction_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1700u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(2200u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+
+  // Missing history + priority mismatch: history wins
+  // (residual 7).
+  setup_diag_prios(0u, 1u, 1u);
+  const uint32_t lost_seq = publish_usb_full(
+      MUX_DIAG1_IRQ_OTGHS, 100100u, 100500u, 100500u,
+      MUX_DIAG1_GINT_RXFLVL, true, true, true, false, true);
+  mux_diag1_test_ring_clear_seq(lost_seq);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_MISSING_HISTORY,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_MISSING_HISTORY,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.missing_count);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+
+  // Generation mismatch + priority mismatch: generation
+  // wins (residual 6).
+  setup_diag_prios(0u, 1u, 1u);
+  mux_diag1_note_reset();
+  input = make_input(100000u, 2539u);
+  input.reset_id = 3u;
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_GENERATION_MISMATCH,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_GENERATION_MISMATCH,
+                           result.residual_reason);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+
+  // Normal priorities, no events: NO, both residuals 2539.
+  setup_diag();
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NONE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_OK,
+                           result.residual_reason);
+  TEST_ASSERT_TRUE(result.occupied_complete);
+  TEST_ASSERT_TRUE(result.handler_residual_valid);
+  TEST_ASSERT_TRUE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(
+      2539u, 2539u - result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(
+      2539u, 2539u - result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.usb_evidence_omitted_count);
+
+  // DMA1 priority alone abnormal (OTGHS/WKUP still mutually
+  // equal), no events: unchanged NO with confirmed
+  // residuals; A's mismatch rule must not widen to this.
+  setup_diag_prios(0u, 0u, 2u);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_NO, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NONE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_OK,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+  TEST_ASSERT_TRUE(result.occupied_complete);
+  TEST_ASSERT_TRUE(result.handler_residual_valid);
+  TEST_ASSERT_TRUE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(
+      2539u, 2539u - result.t0_occupied_overlap_cycles);
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_NVIC_UNEXPECTED_DMA1_PRIO,
+      fields[MUX_DIAG1_F_NVIC_PRIGROUP + 12u]);
+
+  // 5th event only contradicts (DMA1 inactive), all times
+  // complete: UNKNOWN, residual 2, occupied stays complete
+  // with its confirmed value, first 4 stored.
+  setup_diag();
+  for (uint32_t i = 0u; i < 5u; i++) {
+    publish_usb_full(MUX_DIAG1_IRQ_OTGHS, 100100u + i * 300u,
+                     100300u + i * 300u, 100300u + i * 300u,
+                     MUX_DIAG1_GINT_RXFLVL, true, i < 4u, true,
+                     false, true);
+  }
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_UNKNOWN,
+                           result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_DMA1_INACTIVE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_CONTRADICTION,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.contradiction_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1000u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(1000u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_TRUE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(5u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(5u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(4u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_evidence_omitted_count);
+  fields = assemble_fields();
+  ev = &fields[MUX_DIAG1_F_MAX_T0_VALID];
+  TEST_ASSERT_TRUE(ev_present(fields, MUX_DIAG1_F_MAX_T0_VALID,
+                              TEV_T0_OCCUPIED_OVERLAP));
+  TEST_ASSERT_EQUAL_UINT32(1000u, ev[TEV_T0_OCCUPIED_OVERLAP]);
+  TEST_ASSERT_EQUAL_UINT32(1u, ev[TEV_OCCUPIED_COMPLETE]);
+  usb = &ev[MUX_DIAG1_EVIDENCE_HEADER_FIELDS +
+            3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS];
+  TEST_ASSERT_EQUAL_UINT32(1u, usb[0]);
+  TEST_ASSERT_EQUAL_UINT32(4u, usb[3u * MUX_DIAG1_EVIDENCE_USB_FIELDS]);
+
+  // 5th event only has u2 missing (handler overlaps T0):
+  // the log anomaly aggregates beyond the 4 stored slots,
+  // so residuals stay LOG_INVALID with the first 4 stored.
+  setup_diag();
+  for (uint32_t i = 0u; i < 4u; i++) {
+    publish_usb_log(100100u + i * 300u, 100300u + i * 300u,
+                    100300u + i * 300u, MUX_DIAG1_GINT_RXFLVL);
+  }
+  mock_clock_enabled = false;
+  publish_usb(101300u, 101500u, MUX_DIAG1_GINT_RXFLVL);
+  input = make_input(100000u, 2539u);
+  finalize_finish(&input, &result, 100u);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_USB_CLASS_YES, result.usb_class);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_UNKNOWN_NONE,
+                           result.unknown_reason);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_RESIDUAL_LOG_INVALID,
+                           result.residual_reason);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.contradiction_event_count);
+  TEST_ASSERT_EQUAL_UINT32(1000u, result.t0_handler_overlap_cycles);
+  TEST_ASSERT_EQUAL_UINT32(800u, result.t0_occupied_overlap_cycles);
+  TEST_ASSERT_FALSE(result.occupied_complete);
+  TEST_ASSERT_FALSE(result.handler_residual_valid);
+  TEST_ASSERT_FALSE(result.occupied_residual_valid);
+  TEST_ASSERT_EQUAL_UINT32(5u, result.usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(5u, result.usb_evidence_candidate_count);
+  TEST_ASSERT_EQUAL_UINT32(4u, result.usb_stored_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.usb_evidence_omitted_count);
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_overlap_table_synthetic);
@@ -1467,5 +1827,8 @@ int main(void) {
   RUN_TEST(test_f5_nvic_cross_check);
   RUN_TEST(test_f5_priority_and_wkup);
   RUN_TEST(test_fix2_missing_u2_and_evidence_counts);
+  RUN_TEST(test_fix3_a_prio_mismatch_no_usb);
+  RUN_TEST(test_fix3_b_missing_u2_mixed_normal);
+  RUN_TEST(test_fix3_residual_reason_extras);
   return UNITY_END();
 }
