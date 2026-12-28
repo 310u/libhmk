@@ -26,6 +26,7 @@
 #include "layout.h"
 #include "matrix.h"
 #include "micro_scheduler.h"
+#include "mux_diag1.h"
 #include "rgb.h"
 #include "scan_lite.h"
 #include "scan_profile.h"
@@ -516,6 +517,9 @@ int main(void) {
       }
       hid_send_reports();
       xinput_task();
+#if HMK_MUX_DMA_USB_DIAG
+      mux_diag1_deferred_task(board_cycle_count);
+#endif
 #if HMK_ENABLE_COMMAND_TASK
       command_task();
 #endif
@@ -524,6 +528,14 @@ int main(void) {
 #endif
     // matrix_task() accounts for itself (parent + fast child) in matrix.c.
     matrix_task();
+#if HMK_MUX_DMA_USB_DIAG
+    // Fix4 deferred Diag1 correlation: after USB service,
+    // fault handling (analog_task) and scan (matrix_task),
+    // before command handling.  Bounded per call, so
+    // pending candidates at OP8 are a normal designed
+    // state (reported explicitly), not a drained guarantee.
+    mux_diag1_deferred_task(board_cycle_count);
+#endif
 
 #if HMK_SCAN_PROFILE
     scan_profile_scope_t profile_diagnostic_scope;

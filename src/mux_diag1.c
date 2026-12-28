@@ -75,6 +75,47 @@ typedef struct {
   mux_diag1_config_t config;
 } mux_diag1_c1_config_snapshot_t;
 
+// Fix4 raw candidate: fixed-length, self-contained (input,
+// generation config copy, captured USB range metadata).
+// Raw record is 416 B (input 324 B + 23 words); worst ISR
+// copy is input 324 B + 16 USB entries x 40 B = 964 B.
+typedef struct {
+  mux_diag1_adc_input_t input;
+  uint32_t adc_seq;
+  uint32_t reason_mask;
+  uint32_t usb_first_seq;
+  uint32_t usb_latest_seq;
+  uint32_t usb_captured_count;
+  uint32_t missing;
+  uint32_t packed; // bit0 generation_mismatch, bit1 pool_incomplete,
+                   // bit2 prev_good_incl_valid, bit3 config_present,
+                   // bit4 config_clock_valid, bit5 usb_prio_mismatch,
+                   // bit6 priority_consistent, bit7 timing_invalid
+                   // (core/post_core/inclusive >= half range; set
+                   // in finish, still published READY)
+  uint32_t core_cycles;
+  uint32_t post_core_cycles;
+  uint32_t inclusive_cycles;
+  uint32_t capture_cycles;
+  uint32_t prev_good_inclusive_cycles;
+  uint32_t c1_config_start_cycle;
+  uint32_t c1_period_n;
+  uint32_t c1_compare_k;
+  uint32_t c1_requested_delay_us;
+  uint32_t c1_hclk_hz;
+  uint32_t c1_pclk1_hz;
+  uint32_t c1_pclk2_hz;
+  uint32_t c1_tmr2_hz;
+  uint32_t c1_adc_hz;
+  uint32_t route;
+  uint32_t enqueue_cycle;
+  volatile uint32_t state; // 0 free, 1 filling, 2 ready, 3 processing
+} mux_diag1_raw_t;
+#define MUX_DIAG1_RAW_FREE 0u
+#define MUX_DIAG1_RAW_FILLING 1u
+#define MUX_DIAG1_RAW_READY 2u
+#define MUX_DIAG1_RAW_PROCESSING 3u
+
 typedef struct {
   // Writer sequence counters: usb_seq is touched only by the
   // USB handlers, adc_seq only by the ADC ISR finalize.  They
@@ -213,6 +254,86 @@ typedef struct {
   mux_diag1_overlap_result_t finalize_overlap;
   mux_diag1_overlap_result_t finalize_occupied_overlap;
   mux_diag1_overlap_result_t finalize_one_overlap;
+
+  // Fix4 deferred queue (ADC producer, main-loop consumer).
+  mux_diag1_raw_t queue[MUX_DIAG1_QUEUE_ENTRIES];
+  mux_diag1_usb_entry_t usb_pool[MUX_DIAG1_USB_POOL_ENTRIES];
+  uint32_t pool_head; // ADC writer (monotonic)
+  volatile uint32_t pool_tail; // main writer (monotonic)
+  uint32_t queue_head; // ADC writer (monotonic slot index)
+  volatile uint32_t queue_tail; // main writer
+  mux_diag1_raw_t dedicated_ht;
+  mux_diag1_usb_entry_t dedicated_ht_usb[MUX_DIAG1_RING_ENTRIES];
+  mux_diag1_raw_t dedicated_fault;
+  mux_diag1_usb_entry_t dedicated_fault_usb[MUX_DIAG1_RING_ENTRIES];
+  bool ht_claimed;
+  bool fault_claimed;
+  bool first_t0_over_claimed;
+  bool first_deadline_claimed;
+  uint32_t isr_max_t0_seen;
+  uint32_t isr_max_no_usb_fast_seen;
+  uint32_t cutoff_start_seq;
+  // Disposition counters (ISR writer).
+  uint32_t disp_fast_no;
+  uint32_t disp_prio_unknown;
+  uint32_t disp_cutoff;
+  uint32_t disp_dropped;
+  uint32_t disp_enqueued;
+  uint32_t pool_incomplete_count;
+  uint32_t queue_max_depth;
+  uint32_t capture_max_cycles;
+  uint32_t capture_last_cycles;
+  // Fast-path sub-aggregates (ISR writer; merged at assemble).
+  uint32_t fast_no_total_lo;
+  uint32_t fast_no_max;
+  uint32_t fast_no_over;
+  uint32_t prio_unknown_total_lo;
+  uint32_t prio_unknown_max;
+  uint32_t prio_unknown_over;
+  // Deferred counters (main writer).
+  volatile uint32_t deferred_seq;
+  uint32_t deferred_processed;
+  uint32_t deferred_expired;
+  uint32_t deferred_calls;
+  uint32_t deferred_budget_exhausted;
+  uint32_t deferred_max_cycles;
+  uint32_t deferred_last_cycles;
+  uint64_t deferred_total_cycles;
+  uint32_t deferred_max_residence_cycles;
+  uint32_t deferred_max_residence_seq_diff;
+  uint32_t processed_through_seq;
+  // First-HT immediate section (ISR writer; class/deferred
+  // fields completed by deferred, main writer).
+  bool first_ht_valid;
+  uint32_t first_ht_adc_seq;
+  uint32_t first_ht_reset_id;
+  uint32_t first_ht_start_serial;
+  uint32_t first_ht_entry_cycle;
+  uint32_t first_ht_first_t0_cycle;
+  uint32_t first_ht_exit_cycle;
+  uint32_t first_ht_t0_cycles;
+  uint32_t first_ht_core_cycles;
+  uint32_t first_ht_post_core_cycles;
+  uint32_t first_ht_inclusive_cycles;
+  uint32_t first_ht_outcome;
+  uint32_t first_ht_route;
+  uint32_t first_ht_reason_mask;
+  uint32_t first_ht_capture_cycles;
+  uint32_t first_ht_period_n;
+  uint32_t first_ht_compare_k;
+  uint32_t first_ht_requested_delay_us;
+  uint32_t first_ht_prev_good_inclusive;
+  bool first_ht_prev_good_valid;
+  bool first_ht_timing_invalid;
+  bool first_ht_processed;
+  uint32_t first_ht_usb_class;
+  uint32_t first_ht_deferred_cycles;
+  // Evidence extension (deferred writer).
+  uint32_t evidence_capture_cycles[MUX_DIAG1_EVIDENCE_COUNT];
+  uint32_t evidence_deferred_cycles[MUX_DIAG1_EVIDENCE_COUNT];
+  uint32_t evidence_reason_mask[MUX_DIAG1_EVIDENCE_COUNT];
+  uint32_t evidence_usb_captured[MUX_DIAG1_EVIDENCE_COUNT];
+  mux_diag1_adc_result_t last_deferred_result;
 
   // OP8-committed snapshot (main-loop writer/reader).
   uint32_t snapshot_fields[MUX_DIAG1_FIELDS];
@@ -798,6 +919,16 @@ void mux_diag1_note_reset(void) {
   // copy fixed at their save time.
   diag1.c1_config.present = false;
   diag1.prev_good_inclusive_valid = false;
+  // Fix4: queued candidates expire (counted, identity kept);
+  // dedicated first-HT/first-fault raw survives RESET.
+  while (diag1.queue_tail != diag1.queue_head) {
+    mux_diag1_raw_t *raw =
+        &diag1.queue[diag1.queue_tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
+    diag1.pool_tail += raw->usb_captured_count;
+    raw->state = MUX_DIAG1_RAW_FREE;
+    diag1.queue_tail++;
+    diag1.deferred_expired++;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -886,9 +1017,10 @@ enum {
 };
 
 static void mux_diag1_fill_evidence(
-    uint32_t kind, const mux_diag1_adc_input_t *input,
+    uint32_t kind, const mux_diag1_raw_t *raw,
     const mux_diag1_adc_result_t *result,
     const mux_diag1_evidence_usb_t *usb_events, uint32_t usb_stored) {
+  const mux_diag1_adc_input_t *input = &raw->input;
   uint32_t *block = diag1.evidence[kind];
   memset(block, 0, sizeof(diag1.evidence[kind]));
   uint32_t mask0 = 0u;
@@ -979,42 +1111,44 @@ static void mux_diag1_fill_evidence(
   EV_SET(EV_CONTRADICTION_EVENTS, result->contradiction_event_count);
   EV_SET(EV_T0_HANDLER_EVENTS, result->t0_handler_event_count);
   EV_SET(EV_T0_OCCUPIED_EVENTS, result->t0_occupied_event_count);
-  // core is known at finalize; post_core/inclusive/finalize
-  // are reflected by finish() for this adc_seq only.
-  EV_SET(EV_CORE_CYCLES, input->exit_cycle - input->entry_cycle);
+  if ((raw->packed & (1u << 7)) == 0u) {
+    EV_SET(EV_CORE_CYCLES, raw->core_cycles);
+    EV_SET(EV_POST_CORE_CYCLES, raw->post_core_cycles);
+    EV_SET(EV_INCLUSIVE_CYCLES, raw->inclusive_cycles);
+  }
+  // Timing-invalid: core/post_core/inclusive stay masked
+  // (null on the host); the class/residual reasons carry
+  // invalid_time, never a half-range span as a measurement.
+  // Fix4: EV_FINALIZE_CYCLES stays masked (null): the v3
+  // finalize meaning does not exist in v4; capture and
+  // deferred times are in the v4 tail evidence extension.
   EV_SET(EV_ROUTE, mux_diag1_route_for(input->publish_outcome,
                                        input->legacy_count,
                                        input->total_count,
                                        input->first_fault_relation));
   EV_SET(EV_RETRY, input->total_count > input->legacy_count ? 1u : 0u);
-  if (diag1.prev_good_inclusive_valid &&
-      diag1.prev_good_inclusive_start_serial == input->start_serial &&
-      diag1.prev_good_inclusive_reset_id == input->reset_id) {
-    EV_SET(EV_PREV_GOOD_INCLUSIVE, diag1.prev_good_inclusive_cycles);
+  if ((raw->packed & (1u << 2)) != 0u) {
+    EV_SET(EV_PREV_GOOD_INCLUSIVE, raw->prev_good_inclusive_cycles);
   }
   EV_SET(EV_UNRESOLVED_DEADLINE_NEXT_START,
          input->deadline_next_start ? 1u : 0u);
   EV_SET(EV_SEGMENT_UNKNOWN, result->segment_unknown ? 1u : 0u);
   // F4: fix this event's C1 configuration at save time; a
   // later generation / slot reuse can never re-point it.
-  if (diag1.c1_config.present &&
-      diag1.c1_config.start_serial == input->start_serial &&
-      diag1.c1_config.reset_id == input->reset_id) {
-    EV_SET(EV_C1_CONFIG_SERIAL, diag1.c1_config.start_serial);
-    EV_SET(EV_C1_CONFIG_RESET_ID, diag1.c1_config.reset_id);
-    EV_SET(EV_C1_CONFIG_START_CYCLE, diag1.c1_config.start_cycle);
-    EV_SET(EV_C1_CONFIG_VALID,
-           diag1.c1_config.config.clock_valid ? 1u : 0u);
-    if (diag1.c1_config.config.clock_valid) {
-      EV_SET(EV_C1_CONFIG_HCLK, diag1.c1_config.config.hclk_hz);
-      EV_SET(EV_C1_CONFIG_PCLK1, diag1.c1_config.config.pclk1_hz);
-      EV_SET(EV_C1_CONFIG_PCLK2, diag1.c1_config.config.pclk2_hz);
-      EV_SET(EV_C1_CONFIG_TMR2, diag1.c1_config.config.tmr2_hz);
-      EV_SET(EV_C1_CONFIG_ADC, diag1.c1_config.config.adc_hz);
-      EV_SET(EV_C1_CONFIG_PERIOD_N, diag1.c1_config.config.period_n);
-      EV_SET(EV_C1_CONFIG_COMPARE_K, diag1.c1_config.config.compare_k);
-      EV_SET(EV_C1_CONFIG_DELAY,
-             diag1.c1_config.config.requested_delay_us);
+  if ((raw->packed & (1u << 3)) != 0u) {
+    EV_SET(EV_C1_CONFIG_SERIAL, input->start_serial);
+    EV_SET(EV_C1_CONFIG_RESET_ID, input->reset_id);
+    EV_SET(EV_C1_CONFIG_START_CYCLE, raw->c1_config_start_cycle);
+    EV_SET(EV_C1_CONFIG_VALID, (raw->packed & (1u << 4)) != 0u ? 1u : 0u);
+    if ((raw->packed & (1u << 4)) != 0u) {
+      EV_SET(EV_C1_CONFIG_HCLK, raw->c1_hclk_hz);
+      EV_SET(EV_C1_CONFIG_PCLK1, raw->c1_pclk1_hz);
+      EV_SET(EV_C1_CONFIG_PCLK2, raw->c1_pclk2_hz);
+      EV_SET(EV_C1_CONFIG_TMR2, raw->c1_tmr2_hz);
+      EV_SET(EV_C1_CONFIG_ADC, raw->c1_adc_hz);
+      EV_SET(EV_C1_CONFIG_PERIOD_N, raw->c1_period_n);
+      EV_SET(EV_C1_CONFIG_COMPARE_K, raw->c1_compare_k);
+      EV_SET(EV_C1_CONFIG_DELAY, raw->c1_requested_delay_us);
     }
   }
   block[EV_VALID_MASK_0] = mask0 | (1u << (EV_VALID_MASK_0 & 31u));
@@ -1106,43 +1240,37 @@ static uint32_t mux_diag1_clip_overlap(int32_t start, int32_t end,
   return e > s ? (uint32_t)(e - s) : 0u;
 }
 
-void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
-                            mux_diag1_adc_result_t *result) {
+// Fix4 deferred correlation: the Fix3 finalize body, run in
+// the main loop over the captured raw record + USB copies.
+// Classification/residual logic unchanged.
+static void mux_diag1_correlate(const mux_diag1_raw_t *raw,
+                                const mux_diag1_usb_entry_t *captured,
+                                mux_diag1_adc_result_t *result) {
+  const mux_diag1_adc_input_t *input = &raw->input;
   memset(result, 0, sizeof(*result));
   result->usb_class = MUX_DIAG1_USB_CLASS_UNKNOWN;
+  result->adc_seq = raw->adc_seq;
   result->t0_cycles = input->first_t0_cycle - input->entry_cycle;
-  // After C0 fallback / both-stopped, C1 aggregates and
-  // evidence stay frozen: diagnostic USB traffic must not
-  // move C1 maxima or first evidence.
-  if (!diag1.c1_active && diag1.c1_end_count > 0u &&
-      diag1.c1_end_count >= diag1.c1_start_count) {
-    return;
-  }
-  mux_diag1_adc_begin();
-  diag1.adc_isr_count++;
-  result->adc_seq = diag1.adc_isr_count;
   const uint32_t exit_rel = input->exit_cycle - input->entry_cycle;
   const int32_t t0_rel = (int32_t)result->t0_cycles;
-  bool missing_history = false;
+  bool missing_history = raw->missing > 0u;
   bool invalid_time_possible = false;
   bool log_missing_possible_t0 = false;
   bool log_invalid_t0 = false;
-  uint32_t missing = 0u;
-  if (exit_rel >= 0x80000000u || result->t0_cycles >= 0x80000000u) {
-    invalid_time_possible = true; // span beyond half a DWT wrap
+  uint32_t missing = raw->missing;
+  if (exit_rel >= 0x80000000u || result->t0_cycles >= 0x80000000u ||
+      (raw->packed & (1u << 7)) != 0u) {
+    // bit7: finish found core/post_core/inclusive at or
+    // past half range (post_core alone can be invalid with
+    // a usable [a0,a1) window); the candidate still reaches
+    // deferred so it terminates as UNKNOWN / invalid_time
+    // with null residuals instead of blocking the queue.
+    invalid_time_possible = true;
   }
-  const bool usb_prio_mismatch =
-      (diag1.nvic_unexpected_mask &
-       MUX_DIAG1_NVIC_UNEXPECTED_USB_PRIO_MISMATCH) != 0u;
-  const bool priority_consistent = mux_diag1_priority_consistent();
-  const bool generation_mismatch =
-      diag1.generation_break_pending ||
-      (diag1.adc_started &&
-       (input->start_serial != diag1.last_start_serial ||
-        input->reset_id != diag1.last_reset_id));
+  const bool usb_prio_mismatch = (raw->packed & (1u << 5)) != 0u;
+  const bool priority_consistent = (raw->packed & (1u << 6)) != 0u;
+  const bool generation_mismatch = (raw->packed & (1u << 0)) != 0u;
   result->generation_mismatch = generation_mismatch;
-  diag1.generation_break_pending = false;
-
   bool segment_unknown = false;
   mux_diag1_interval_t *segments = diag1.finalize_segments;
   const uint32_t segment_count =
@@ -1163,206 +1291,150 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   memset(occupied_ptr, 0, sizeof(*occupied_ptr));
   uint32_t contradiction_reason = MUX_DIAG1_UNKNOWN_NONE;
 
-  const uint32_t latest = diag1.usb_latest_seq;
-  if (generation_mismatch) {
-    diag1.generation_mismatch_count++;
-    // History from the previous generation is not attributed.
-    diag1.consumed_seq = latest;
-  } else {
-    uint32_t first_seq = diag1.consumed_seq + 1u;
-    if (latest >= first_seq &&
-        latest - diag1.consumed_seq > MUX_DIAG1_RING_ENTRIES) {
-      const uint32_t lost =
-          (latest - diag1.consumed_seq) - MUX_DIAG1_RING_ENTRIES;
-      missing += lost;
-      diag1.ring_overwrite_count += lost;
-      missing_history = true;
-      first_seq = latest - MUX_DIAG1_RING_ENTRIES + 1u;
-    }
-    uint32_t consumed = latest;
+  if (!generation_mismatch) {
     uint32_t usb_interval_count = 0u;
     uint32_t occupied_interval_count = 0u;
-    // Judge ALL ring events before trimming evidence to 4:
-    // a contradiction in the 5th event still classifies the
-    // whole T0 UNKNOWN (F5).
-    for (uint32_t seq = first_seq; seq <= latest; seq++) {
-      const mux_diag1_usb_entry_t *slot =
-          &diag1.ring[(seq - 1u) & (MUX_DIAG1_RING_ENTRIES - 1u)];
-      const uint32_t seq_before =
-          __atomic_load_n((uint32_t *)&slot->seq, __ATOMIC_ACQUIRE);
-      mux_diag1_usb_entry_t entry;
-      entry.seq = seq_before;
-      entry.irq_id = slot->irq_id;
-      entry.entry_cycle = slot->entry_cycle;
-      entry.exit_cycle = slot->exit_cycle;
-      entry.log_end_cycle = slot->log_end_cycle;
-      entry.gintsts = slot->gintsts;
-      entry.gintmsk = slot->gintmsk;
-      entry.pending = slot->pending;
-      entry.flags = slot->flags;
-      entry.ms_at_exit = slot->ms_at_exit;
-      const uint32_t seq_after =
-          __atomic_load_n((uint32_t *)&slot->seq, __ATOMIC_ACQUIRE);
-      if (seq_before != seq || seq_after != seq) {
-        // Missing is never treated as zero / no-USB.
-        missing++;
-        missing_history = true;
-        if (seq_after != seq_before) {
-          diag1.read_race_count++;
-        } else if (seq_before > seq) {
-          diag1.ring_overwrite_count++;
-        } else {
-          diag1.incomplete_event_count++;
-        }
-        continue;
-      }
-      const int32_t rel_start =
-          (int32_t)(entry.entry_cycle - input->entry_cycle);
-      if (rel_start >= (int32_t)exit_rel) {
-        // Started at/after a1 (e.g. during correlation): not
-        // this ISR's cause and not consumed; the next ISR
-        // judges it.  Entry times are seq-monotonic.
-        consumed = seq - 1u;
-        break;
-      }
-      const uint32_t duration = entry.exit_cycle - entry.entry_cycle;
-      const bool handler_valid =
-          (entry.flags & MUX_DIAG1_USB_FLAG_HANDLER_END_VALID) != 0u &&
-          duration < 0x80000000u;
-      const int32_t rel_end =
-          (int32_t)(entry.exit_cycle - input->entry_cycle);
-      const bool log_valid =
-          (entry.flags & MUX_DIAG1_USB_FLAG_LOG_END_VALID) != 0u &&
-          (entry.log_end_cycle - entry.exit_cycle) < 0x80000000u &&
-          (entry.log_end_cycle - entry.entry_cycle) < 0x80000000u;
-      const int32_t rel_log_end =
-          (int32_t)(entry.log_end_cycle - input->entry_cycle);
-      if (!handler_valid) {
-        // Raw times are kept in evidence; the interval cannot
-        // be placed, so this ISR cannot be confirmed.  Fix2:
-        // an in-scope time anomaly is an evidence candidate,
-        // counted before the storage cap check.
-        invalid_time_possible = true;
-        diag1.incomplete_event_count++;
-        evidence_candidates++;
-        if (evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
-          evidence_usb[evidence_stored].entry = entry;
-          evidence_usb[evidence_stored].overlap_t0 = 0u;
-          evidence_usb[evidence_stored].overlap_total = 0u;
-          evidence_usb[evidence_stored].overlap_t0_occupied = 0u;
-          evidence_stored++;
-        }
-        continue;
-      }
-      const uint32_t handler_t0 = mux_diag1_clip_overlap(
-          rel_start, rel_end, 0, t0_rel);
-      const uint32_t occupied_t0 =
-          log_valid ? mux_diag1_clip_overlap(rel_start, rel_log_end, 0,
-                                             t0_rel)
-                    : 0u;
-      if (handler_t0 > 0u) {
-        result->t0_handler_event_count++;
-      }
-      if (occupied_t0 > 0u) {
-        result->t0_occupied_event_count++;
-      }
-      bool log_anomaly_candidate = false;
-      if (!log_valid && rel_start < t0_rel) {
-        // Occupied extent unknown.  Fix2: this accumulates
-        // over all events and is never cleared by a later
-        // normal event.  When the handler itself overlaps
-        // T0 (even if u1 is at/after the T0 end) the class
-        // can still be confirmed by u1, but both residuals
-        // stay invalid and the confirmed occupied overlap
-        // is not issued.  With no handler overlap, an
-        // occupied interval that could still reach T0 makes
-        // the overlap itself unknown.  Events starting
-        // at/after the T0 end cannot affect T0 and are
-        // excluded.
-        if (handler_t0 > 0u) {
-          log_invalid_t0 = true;
-          log_anomaly_candidate = true;
-        } else if (rel_end < t0_rel) {
-          log_missing_possible_t0 = true;
-          log_anomaly_candidate = true;
-        }
-      }
-      if (handler_t0 > 0u || occupied_t0 > 0u) {
-        // F5 NVIC cross-check for this event.
-        uint32_t reason = MUX_DIAG1_UNKNOWN_NONE;
-        if ((entry.flags & MUX_DIAG1_USB_FLAG_DMA1_VALID) == 0u ||
-            (entry.flags & MUX_DIAG1_USB_FLAG_RETTO_VALID) == 0u ||
-            !diag1.nvic_taken) {
-          reason = MUX_DIAG1_UNKNOWN_NVIC_STATE_MISSING;
-        } else if ((entry.flags & MUX_DIAG1_USB_FLAG_DMA1_ACTIVE) ==
-                   0u) {
-          reason = MUX_DIAG1_UNKNOWN_DMA1_INACTIVE;
-        } else if ((entry.flags & MUX_DIAG1_USB_FLAG_RETTO_BASE) !=
-                   0u) {
-          reason = MUX_DIAG1_UNKNOWN_RETTO_BASE;
-        } else if (!priority_consistent) {
-          reason = MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT;
-        }
-        if (reason != MUX_DIAG1_UNKNOWN_NONE) {
-          result->contradiction_event_count++;
-          if (contradiction_reason == MUX_DIAG1_UNKNOWN_NONE) {
-            contradiction_reason = reason;
-          }
-        }
-      }
-      const bool handler_in_window =
-          rel_end > 0 && rel_start < (int32_t)exit_rel;
-      const bool occupied_in_window =
-          log_valid && rel_log_end > 0 &&
-          rel_start < (int32_t)exit_rel;
-      if (handler_in_window &&
-          usb_interval_count < MUX_DIAG1_RING_ENTRIES) {
-        usb_intervals[usb_interval_count].start = rel_start;
-        usb_intervals[usb_interval_count].end = rel_end;
-        usb_intervals[usb_interval_count].segment = 0u;
-        usb_interval_count++;
-      }
-      if (occupied_in_window &&
-          occupied_interval_count < MUX_DIAG1_RING_ENTRIES) {
-        occupied_intervals[occupied_interval_count].start = rel_start;
-        occupied_intervals[occupied_interval_count].end = rel_log_end;
-        occupied_intervals[occupied_interval_count].segment = 0u;
-        occupied_interval_count++;
-      }
-      // Fix2 candidate: positive handler overlap with the
-      // correlation window [a0,a1), positive occupied-only
-      // overlap, or an in-scope time anomaly -- once per
-      // serial, counted before the storage cap check.
-      // Events beyond the cap still contribute to the
-      // unions, contradiction, missing and classification
-      // above; the cap alone never invalidates residuals.
-      const bool candidate =
-          mux_diag1_clip_overlap(rel_start, rel_end, 0,
-                                 (int32_t)exit_rel) > 0u ||
-          (log_valid &&
-           mux_diag1_clip_overlap(rel_start, rel_log_end, 0,
-                                  (int32_t)exit_rel) > 0u) ||
-          log_anomaly_candidate;
-      if (candidate) {
-        evidence_candidates++;
-      }
-      if (candidate &&
-          evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
-        mux_diag1_interval_t one = {rel_start, rel_end, 0u};
-        mux_diag1_overlap_result_t *one_result =
-            &diag1.finalize_one_overlap;
-        mux_diag1_overlap(segments, segment_count, &one, 1u,
-                          (int32_t)exit_rel, one_result);
+    for (uint32_t ci = 0u; ci < raw->usb_captured_count; ci++) {
+      mux_diag1_usb_entry_t entry = captured[ci];
+    const int32_t rel_start =
+        (int32_t)(entry.entry_cycle - input->entry_cycle);
+    const uint32_t duration = entry.exit_cycle - entry.entry_cycle;
+    const bool handler_valid =
+        (entry.flags & MUX_DIAG1_USB_FLAG_HANDLER_END_VALID) != 0u &&
+        duration < 0x80000000u;
+    const int32_t rel_end =
+        (int32_t)(entry.exit_cycle - input->entry_cycle);
+    const bool log_valid =
+        (entry.flags & MUX_DIAG1_USB_FLAG_LOG_END_VALID) != 0u &&
+        (entry.log_end_cycle - entry.exit_cycle) < 0x80000000u &&
+        (entry.log_end_cycle - entry.entry_cycle) < 0x80000000u;
+    const int32_t rel_log_end =
+        (int32_t)(entry.log_end_cycle - input->entry_cycle);
+    if (!handler_valid) {
+      // Raw times are kept in evidence; the interval cannot
+      // be placed, so this ISR cannot be confirmed.  Fix2:
+      // an in-scope time anomaly is an evidence candidate,
+      // counted before the storage cap check.
+      invalid_time_possible = true;
+      diag1.incomplete_event_count++;
+      evidence_candidates++;
+      if (evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
         evidence_usb[evidence_stored].entry = entry;
-        evidence_usb[evidence_stored].overlap_t0 = handler_t0;
-        evidence_usb[evidence_stored].overlap_total =
-            one_result->total_overlap_cycles;
-        evidence_usb[evidence_stored].overlap_t0_occupied =
-            occupied_t0;
+        evidence_usb[evidence_stored].overlap_t0 = 0u;
+        evidence_usb[evidence_stored].overlap_total = 0u;
+        evidence_usb[evidence_stored].overlap_t0_occupied = 0u;
         evidence_stored++;
       }
+      continue;
     }
-    diag1.consumed_seq = consumed;
+    const uint32_t handler_t0 = mux_diag1_clip_overlap(
+        rel_start, rel_end, 0, t0_rel);
+    const uint32_t occupied_t0 =
+        log_valid ? mux_diag1_clip_overlap(rel_start, rel_log_end, 0,
+                                           t0_rel)
+                  : 0u;
+    if (handler_t0 > 0u) {
+      result->t0_handler_event_count++;
+    }
+    if (occupied_t0 > 0u) {
+      result->t0_occupied_event_count++;
+    }
+    bool log_anomaly_candidate = false;
+    if (!log_valid && rel_start < t0_rel) {
+      // Occupied extent unknown.  Fix2: this accumulates
+      // over all events and is never cleared by a later
+      // normal event.  When the handler itself overlaps
+      // T0 (even if u1 is at/after the T0 end) the class
+      // can still be confirmed by u1, but both residuals
+      // stay invalid and the confirmed occupied overlap
+      // is not issued.  With no handler overlap, an
+      // occupied interval that could still reach T0 makes
+      // the overlap itself unknown.  Events starting
+      // at/after the T0 end cannot affect T0 and are
+      // excluded.
+      if (handler_t0 > 0u) {
+        log_invalid_t0 = true;
+        log_anomaly_candidate = true;
+      } else if (rel_end < t0_rel) {
+        log_missing_possible_t0 = true;
+        log_anomaly_candidate = true;
+      }
+    }
+    if (handler_t0 > 0u || occupied_t0 > 0u) {
+      // F5 NVIC cross-check for this event.
+      uint32_t reason = MUX_DIAG1_UNKNOWN_NONE;
+      if ((entry.flags & MUX_DIAG1_USB_FLAG_DMA1_VALID) == 0u ||
+          (entry.flags & MUX_DIAG1_USB_FLAG_RETTO_VALID) == 0u ||
+          !diag1.nvic_taken) {
+        reason = MUX_DIAG1_UNKNOWN_NVIC_STATE_MISSING;
+      } else if ((entry.flags & MUX_DIAG1_USB_FLAG_DMA1_ACTIVE) ==
+                 0u) {
+        reason = MUX_DIAG1_UNKNOWN_DMA1_INACTIVE;
+      } else if ((entry.flags & MUX_DIAG1_USB_FLAG_RETTO_BASE) !=
+                 0u) {
+        reason = MUX_DIAG1_UNKNOWN_RETTO_BASE;
+      } else if (!priority_consistent) {
+        reason = MUX_DIAG1_UNKNOWN_PRIORITY_INCONSISTENT;
+      }
+      if (reason != MUX_DIAG1_UNKNOWN_NONE) {
+        result->contradiction_event_count++;
+        if (contradiction_reason == MUX_DIAG1_UNKNOWN_NONE) {
+          contradiction_reason = reason;
+        }
+      }
+    }
+    const bool handler_in_window =
+        rel_end > 0 && rel_start < (int32_t)exit_rel;
+    const bool occupied_in_window =
+        log_valid && rel_log_end > 0 &&
+        rel_start < (int32_t)exit_rel;
+    if (handler_in_window &&
+        usb_interval_count < MUX_DIAG1_RING_ENTRIES) {
+      usb_intervals[usb_interval_count].start = rel_start;
+      usb_intervals[usb_interval_count].end = rel_end;
+      usb_intervals[usb_interval_count].segment = 0u;
+      usb_interval_count++;
+    }
+    if (occupied_in_window &&
+        occupied_interval_count < MUX_DIAG1_RING_ENTRIES) {
+      occupied_intervals[occupied_interval_count].start = rel_start;
+      occupied_intervals[occupied_interval_count].end = rel_log_end;
+      occupied_intervals[occupied_interval_count].segment = 0u;
+      occupied_interval_count++;
+    }
+    // Fix2 candidate: positive handler overlap with the
+    // correlation window [a0,a1), positive occupied-only
+    // overlap, or an in-scope time anomaly -- once per
+    // serial, counted before the storage cap check.
+    // Events beyond the cap still contribute to the
+    // unions, contradiction, missing and classification
+    // above; the cap alone never invalidates residuals.
+    const bool candidate =
+        mux_diag1_clip_overlap(rel_start, rel_end, 0,
+                               (int32_t)exit_rel) > 0u ||
+        (log_valid &&
+         mux_diag1_clip_overlap(rel_start, rel_log_end, 0,
+                                (int32_t)exit_rel) > 0u) ||
+        log_anomaly_candidate;
+    if (candidate) {
+      evidence_candidates++;
+    }
+    if (candidate &&
+        evidence_stored < MUX_DIAG1_EVIDENCE_USB_MAX) {
+      mux_diag1_interval_t one = {rel_start, rel_end, 0u};
+      mux_diag1_overlap_result_t *one_result =
+          &diag1.finalize_one_overlap;
+      mux_diag1_overlap(segments, segment_count, &one, 1u,
+                        (int32_t)exit_rel, one_result);
+      evidence_usb[evidence_stored].entry = entry;
+      evidence_usb[evidence_stored].overlap_t0 = handler_t0;
+      evidence_usb[evidence_stored].overlap_total =
+          one_result->total_overlap_cycles;
+      evidence_usb[evidence_stored].overlap_t0_occupied =
+          occupied_t0;
+      evidence_stored++;
+    }
+    }
     mux_diag1_overlap(segments, segment_count, usb_intervals,
                       usb_interval_count, (int32_t)exit_rel,
                       overlap_ptr);
@@ -1370,7 +1442,6 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
                       occupied_interval_count, (int32_t)exit_rel,
                       occupied_ptr);
   }
-
   result->missing_count = missing;
   result->usb_event_count = overlap.total_event_count;
   result->t0_overlap_cycles =
@@ -1485,9 +1556,6 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
         result->contradiction_event_count;
     diag1.contradiction_adc_isr_count++;
   }
-  if (input->deadline_next_start) {
-    diag1.unresolved_deadline_next_start_count++;
-  }
   if (segment_unknown) {
     diag1.segment_unknown_count++;
   }
@@ -1531,13 +1599,12 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   }
 #define D1_FILL(kind)                                                          \
   do {                                                                         \
-    mux_diag1_fill_evidence((kind), input, result, evidence_usb,               \
+    mux_diag1_fill_evidence((kind), raw, result, evidence_usb,               \
                             evidence_stored);                                  \
     result->evidence_filled_mask |= 1u << (kind);                              \
   } while (0)
   if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
     diag1.t0_group_over[group]++;
-    diag1.t0_over_count++;
     if (!diag1.evidence_valid[MUX_DIAG1_EVIDENCE_FIRST_T0_OVER]) {
       D1_FILL(MUX_DIAG1_EVIDENCE_FIRST_T0_OVER);
     }
@@ -1572,13 +1639,308 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
 #undef D1_FILL
 #undef overlap
 #undef occupied_overlap
+}
+
+// Fix4 ISR capture: disposition + bounded raw/USB copy only.
+// No ring-wide correlation, interval union, evidence
+// expansion or mask building runs here.
+void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
+                            mux_diag1_adc_result_t *result) {
+  memset(result, 0, sizeof(*result));
+  result->usb_class = MUX_DIAG1_USB_CLASS_UNKNOWN;
+  result->t0_cycles = input->first_t0_cycle - input->entry_cycle;
+  if (!diag1.c1_active && diag1.c1_end_count > 0u &&
+      diag1.c1_end_count >= diag1.c1_start_count) {
+    return; // frozen after C0 fallback / both-stopped
+  }
+  mux_diag1_adc_begin();
+  diag1.adc_isr_count++;
+  result->adc_seq = diag1.adc_isr_count;
+  result->route = mux_diag1_route_for(
+      input->publish_outcome, input->legacy_count, input->total_count,
+      input->first_fault_relation);
+  result->retry = input->total_count > input->legacy_count;
+  const bool usb_prio_mismatch =
+      (diag1.nvic_unexpected_mask &
+       MUX_DIAG1_NVIC_UNEXPECTED_USB_PRIO_MISMATCH) != 0u;
+  const bool priority_consistent = mux_diag1_priority_consistent();
+  const bool generation_mismatch =
+      diag1.generation_break_pending ||
+      (diag1.adc_started &&
+       (input->start_serial != diag1.last_start_serial ||
+        input->reset_id != diag1.last_reset_id));
+  result->generation_mismatch = generation_mismatch;
+  diag1.generation_break_pending = false;
+  if (generation_mismatch) {
+    diag1.generation_mismatch_count++;
+  }
+  if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
+    diag1.t0_over_count++;
+  }
+  if (input->deadline_next_start) {
+    diag1.unresolved_deadline_next_start_count++;
+  }
   diag1.adc_started = true;
   diag1.last_start_serial = input->start_serial;
   diag1.last_reset_id = input->reset_id;
   diag1.last_adc_exit_cycle = input->exit_cycle;
   diag1.last_adc_uptime_ms = input->uptime_ms;
   diag1.last_adc_uptime_valid = input->uptime_valid;
-  // adc_seq bracket stays open until finish() (a2).
+
+  const uint32_t latest = diag1.usb_latest_seq;
+  const bool outcome_fault =
+      input->publish_outcome == MUX_DIAG1_OUTCOME_FAULT ||
+      input->publish_outcome == MUX_DIAG1_OUTCOME_GUARD_FAULT ||
+      input->publish_outcome == MUX_DIAG1_OUTCOME_COMMIT_FAIL;
+  const bool deadline_fail =
+      input->deadline_next_start ||
+      input->early_action == MUX_DMA_EARLY_DEADLINE_BEFORE_START ||
+      (input->early_cause_bits & MUX_DMA_EARLY_BIT_TIME_LIMIT) != 0u;
+  uint32_t reasons = 0u;
+  if (diag1.consumed_seq != latest) {
+    reasons |= MUX_DIAG1_REASON_USB_UNCONSUMED;
+  }
+  const bool first_ht = input->publish_outcome == MUX_DIAG1_OUTCOME_HELD &&
+                        !diag1.ht_claimed &&
+                        diag1.dedicated_ht.state == MUX_DIAG1_RAW_FREE;
+  if (first_ht) {
+    reasons |= MUX_DIAG1_REASON_FIRST_HT;
+  }
+  const bool first_fault = outcome_fault && !diag1.fault_claimed;
+  if (first_fault) {
+    reasons |= MUX_DIAG1_REASON_FIRST_FAULT;
+  }
+  if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES &&
+      !diag1.first_t0_over_claimed) {
+    reasons |= MUX_DIAG1_REASON_FIRST_T0_OVER;
+  }
+  if (result->t0_cycles > diag1.isr_max_t0_seen) {
+    reasons |= MUX_DIAG1_REASON_MAX_T0;
+  }
+  const bool fast_eligible = !generation_mismatch && priority_consistent &&
+                             !usb_prio_mismatch &&
+                             diag1.consumed_seq == latest;
+  if (fast_eligible &&
+      result->t0_cycles > diag1.isr_max_no_usb_fast_seen) {
+    reasons |= MUX_DIAG1_REASON_MAX_T0_NO_USB;
+  }
+  if (deadline_fail && !diag1.first_deadline_claimed) {
+    reasons |= MUX_DIAG1_REASON_FIRST_DEADLINE_FAIL;
+  }
+  if (generation_mismatch) {
+    reasons |= MUX_DIAG1_REASON_GENERATION_MISMATCH;
+  }
+  if (usb_prio_mismatch) {
+    reasons |= MUX_DIAG1_REASON_PRIO_MISMATCH;
+  }
+  result->reason_mask = reasons;
+  // isr_max_t0_seen is consumed only when the candidate is
+  // actually captured below (queued/dedicated): a queue-full
+  // drop must not swallow the max reason, so the next-best
+  // ISR still earns MAX_T0 and the max evidence stays the
+  // max of processed candidates, with the dropped count
+  // marking the loss.  First-come ties are kept (strict >).
+
+  // Cutoff: after the first fault is claimed, secondary
+  // faults (and later ISRs) get immediate counters only.
+  // First-HT / first-fault dedicated capture is exempt.
+  if (diag1.fault_claimed && !first_fault && !first_ht &&
+      (reasons & (MUX_DIAG1_REASON_FIRST_T0_OVER |
+                  MUX_DIAG1_REASON_FIRST_DEADLINE_FAIL |
+                  MUX_DIAG1_REASON_MAX_T0)) == 0u) {
+    result->disposition = MUX_DIAG1_DISP_CUTOFF;
+    diag1.disp_cutoff++;
+    diag1.consumed_seq = latest;
+    return;
+  }
+  if (reasons == 0u && fast_eligible) {
+    // NO proof: USB (prio 0) preempts ADC (prio 1) and
+    // publishes before ADC resumes, so any T0-overlapping
+    // event would be unconsumed at a1.  None is.
+    result->disposition = MUX_DIAG1_DISP_FAST_NO;
+    result->usb_class = MUX_DIAG1_USB_CLASS_NO;
+    diag1.disp_fast_no++;
+    diag1.fast_no_total_lo += result->t0_cycles;
+    if (result->t0_cycles > diag1.fast_no_max) {
+      diag1.fast_no_max = result->t0_cycles;
+    }
+    if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
+      diag1.fast_no_over++;
+    }
+    if (result->t0_cycles > diag1.isr_max_no_usb_fast_seen) {
+      diag1.isr_max_no_usb_fast_seen = result->t0_cycles;
+    }
+    return;
+  }
+  if (reasons == MUX_DIAG1_REASON_PRIO_MISMATCH) {
+    result->disposition = MUX_DIAG1_DISP_PRIO_UNKNOWN;
+    diag1.disp_prio_unknown++;
+    diag1.prio_unknown_total_lo += result->t0_cycles;
+    if (result->t0_cycles > diag1.prio_unknown_max) {
+      diag1.prio_unknown_max = result->t0_cycles;
+    }
+    if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
+      diag1.prio_unknown_over++;
+    }
+    diag1.consumed_seq = latest;
+    return;
+  }
+
+  // Candidate: dedicated slot or queue.
+  mux_diag1_raw_t *raw;
+  mux_diag1_usb_entry_t *usb_dst;
+  bool use_pool = false;
+  if (first_ht) {
+    raw = &diag1.dedicated_ht;
+    usb_dst = diag1.dedicated_ht_usb;
+    result->disposition = MUX_DIAG1_DISP_DEDICATED_HT;
+  } else if (first_fault) {
+    raw = &diag1.dedicated_fault;
+    usb_dst = diag1.dedicated_fault_usb;
+    result->disposition = MUX_DIAG1_DISP_DEDICATED_FAULT;
+  } else {
+    const uint32_t depth = diag1.queue_head - diag1.queue_tail;
+    if (depth >= MUX_DIAG1_QUEUE_ENTRIES) {
+      result->disposition = MUX_DIAG1_DISP_DROPPED;
+      diag1.disp_dropped++;
+      return; // consumed not advanced: next candidate recaptures
+    }
+    result->slot_index = diag1.queue_head & (MUX_DIAG1_QUEUE_ENTRIES - 1u);
+    raw = &diag1.queue[result->slot_index];
+    usb_dst = NULL;
+    use_pool = true;
+    result->disposition = MUX_DIAG1_DISP_QUEUED;
+    if (depth + 1u > diag1.queue_max_depth) {
+      diag1.queue_max_depth = depth + 1u;
+    }
+  }
+  if (first_ht) {
+    diag1.ht_claimed = true;
+  }
+  if (first_fault) {
+    diag1.fault_claimed = true;
+    diag1.cutoff_start_seq = result->adc_seq;
+  }
+  if ((reasons & MUX_DIAG1_REASON_FIRST_T0_OVER) != 0u) {
+    diag1.first_t0_over_claimed = true;
+  }
+  if ((reasons & MUX_DIAG1_REASON_FIRST_DEADLINE_FAIL) != 0u) {
+    diag1.first_deadline_claimed = true;
+  }
+  if (result->t0_cycles > diag1.isr_max_t0_seen) {
+    diag1.isr_max_t0_seen = result->t0_cycles;
+  }
+  diag1.disp_enqueued++;
+
+  raw->state = MUX_DIAG1_RAW_FILLING;
+  raw->input = *input;
+  raw->adc_seq = result->adc_seq;
+  raw->reason_mask = reasons;
+  raw->route = result->route;
+  raw->enqueue_cycle = input->exit_cycle;
+  raw->packed = (generation_mismatch ? (1u << 0) : 0u) |
+                (usb_prio_mismatch ? (1u << 5) : 0u) |
+                (priority_consistent ? (1u << 6) : 0u);
+  if (diag1.prev_good_inclusive_valid &&
+      diag1.prev_good_inclusive_start_serial == input->start_serial &&
+      diag1.prev_good_inclusive_reset_id == input->reset_id) {
+    raw->packed |= 1u << 2;
+    raw->prev_good_inclusive_cycles = diag1.prev_good_inclusive_cycles;
+  }
+  if (diag1.c1_config.present &&
+      diag1.c1_config.start_serial == input->start_serial &&
+      diag1.c1_config.reset_id == input->reset_id) {
+    raw->packed |= 1u << 3;
+    raw->c1_config_start_cycle = diag1.c1_config.start_cycle;
+    if (diag1.c1_config.config.clock_valid) {
+      raw->packed |= 1u << 4;
+      raw->c1_hclk_hz = diag1.c1_config.config.hclk_hz;
+      raw->c1_pclk1_hz = diag1.c1_config.config.pclk1_hz;
+      raw->c1_pclk2_hz = diag1.c1_config.config.pclk2_hz;
+      raw->c1_tmr2_hz = diag1.c1_config.config.tmr2_hz;
+      raw->c1_adc_hz = diag1.c1_config.config.adc_hz;
+      raw->c1_period_n = diag1.c1_config.config.period_n;
+      raw->c1_compare_k = diag1.c1_config.config.compare_k;
+      raw->c1_requested_delay_us =
+          diag1.c1_config.config.requested_delay_us;
+    }
+  }
+  // Bounded USB capture copy (candidate-related events).
+  raw->missing = 0u;
+  raw->usb_captured_count = 0u;
+  raw->usb_first_seq = diag1.consumed_seq + 1u;
+  raw->usb_latest_seq = latest;
+  if (generation_mismatch) {
+    diag1.consumed_seq = latest;
+    raw->usb_first_seq = latest + 1u;
+  } else {
+    uint32_t first_seq = diag1.consumed_seq + 1u;
+    if (latest >= first_seq &&
+        latest - diag1.consumed_seq > MUX_DIAG1_RING_ENTRIES) {
+      const uint32_t lost =
+          (latest - diag1.consumed_seq) - MUX_DIAG1_RING_ENTRIES;
+      raw->missing += lost;
+      diag1.ring_overwrite_count += lost;
+      first_seq = latest - MUX_DIAG1_RING_ENTRIES + 1u;
+      raw->usb_first_seq = first_seq;
+    }
+    uint32_t consumed = latest;
+    const uint32_t exit_rel = input->exit_cycle - input->entry_cycle;
+    for (uint32_t seq = first_seq; seq <= latest; seq++) {
+      const mux_diag1_usb_entry_t *slot =
+          &diag1.ring[(seq - 1u) & (MUX_DIAG1_RING_ENTRIES - 1u)];
+      const uint32_t seq_before =
+          __atomic_load_n((uint32_t *)&slot->seq, __ATOMIC_ACQUIRE);
+      mux_diag1_usb_entry_t entry;
+      entry.seq = seq_before;
+      entry.irq_id = slot->irq_id;
+      entry.entry_cycle = slot->entry_cycle;
+      entry.exit_cycle = slot->exit_cycle;
+      entry.log_end_cycle = slot->log_end_cycle;
+      entry.gintsts = slot->gintsts;
+      entry.gintmsk = slot->gintmsk;
+      entry.pending = slot->pending;
+      entry.flags = slot->flags;
+      entry.ms_at_exit = slot->ms_at_exit;
+      const uint32_t seq_after =
+          __atomic_load_n((uint32_t *)&slot->seq, __ATOMIC_ACQUIRE);
+      if (seq_before != seq || seq_after != seq) {
+        raw->missing++;
+        if (seq_after != seq_before) {
+          diag1.read_race_count++;
+        } else if (seq_before > seq) {
+          diag1.ring_overwrite_count++;
+        } else {
+          diag1.incomplete_event_count++;
+        }
+        continue;
+      }
+      if ((int32_t)(entry.entry_cycle - input->entry_cycle) >=
+          (int32_t)exit_rel) {
+        consumed = seq - 1u;
+        break;
+      }
+      if (use_pool) {
+        if (diag1.pool_head - diag1.pool_tail >=
+            MUX_DIAG1_USB_POOL_ENTRIES) {
+          raw->packed |= 1u << 1;
+          raw->missing++;
+          diag1.pool_incomplete_count++;
+          continue;
+        }
+        diag1.usb_pool[diag1.pool_head &
+                       (MUX_DIAG1_USB_POOL_ENTRIES - 1u)] = entry;
+        diag1.pool_head++;
+      } else {
+        usb_dst[raw->usb_captured_count] = entry;
+      }
+      raw->usb_captured_count++;
+    }
+    diag1.consumed_seq = consumed;
+  }
+  if (use_pool) {
+    diag1.queue_head++;
+  }
 }
 
 void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
@@ -1586,7 +1948,7 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
                           uint32_t inclusive_end_cycle,
                           uint32_t finalize_cycles) {
   if (result->adc_seq == 0u) {
-    return; // frozen finalize: no bracket was opened
+    return;
   }
   const uint32_t core = input->exit_cycle - input->entry_cycle;
   const uint32_t post_core = inclusive_end_cycle - input->exit_cycle;
@@ -1594,17 +1956,21 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
   const bool timing_valid = core < 0x80000000u &&
                             post_core < 0x80000000u &&
                             inclusive < 0x80000000u;
+  // finalize_cycles is now the ISR capture time (a1 -> end
+  // of capture); deferred time is measured separately.
+  diag1.capture_last_cycles = finalize_cycles;
+  if (finalize_cycles > diag1.capture_max_cycles) {
+    diag1.capture_max_cycles = finalize_cycles;
+  }
   diag1.adc_finalize_last_cycles = finalize_cycles;
   diag1.adc_finalize_measured = true;
   if (finalize_cycles > diag1.adc_finalize_max_cycles) {
     diag1.adc_finalize_max_cycles = finalize_cycles;
   }
+  const uint32_t route = result->route;
   if (!timing_valid) {
     diag1.adc_timing_invalid_count++;
   } else {
-    // Route/retry were decided in finalize, before a2.
-    const uint32_t route = result->route;
-    const bool retry = result->retry;
     const bool over = mux_dma_phase_isr_over_period(inclusive);
     if (core > diag1.adc_core_max_cycles) {
       diag1.adc_core_max_cycles = core;
@@ -1619,7 +1985,7 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
     if (over) {
       diag1.adc_inclusive_over_period_count++;
     }
-    if (retry) {
+    if (result->retry) {
       diag1.adc_retry_count++;
       if (inclusive > diag1.adc_retry_inclusive_max_cycles) {
         diag1.adc_retry_inclusive_max_cycles = inclusive;
@@ -1644,34 +2010,206 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
       diag1.prev_good_inclusive_start_serial = input->start_serial;
       diag1.prev_good_inclusive_reset_id = input->reset_id;
     }
-    // Reflect a2 only into evidence blocks filled by this
-    // ISR and still carrying its adc_seq.
-    for (uint32_t kind = 0u; kind < MUX_DIAG1_EVIDENCE_COUNT; kind++) {
-      if ((result->evidence_filled_mask & (1u << kind)) == 0u ||
-          !diag1.evidence_valid[kind] ||
-          diag1.evidence[kind][EV_ADC_SEQ] != result->adc_seq) {
-        continue;
+  }
+  // Slot completion + first-HT section, then release --
+  // also when timing-invalid.  A captured candidate must
+  // always reach a terminal state: leaving it FILLING
+  // would block the queue head (and the pool) forever, and
+  // a dedicated slot would stay claimed with an empty
+  // section.  Instead it is published READY with packed
+  // bit7; deferred reports UNKNOWN / invalid_time with
+  // null residuals and masked core/post/inclusive, and
+  // adc_timing_invalid_count carries the explicit count.
+  {
+    mux_diag1_raw_t *raw = NULL;
+    if (result->disposition == MUX_DIAG1_DISP_QUEUED) {
+      raw = &diag1.queue[result->slot_index];
+    } else if (result->disposition == MUX_DIAG1_DISP_DEDICATED_HT) {
+      raw = &diag1.dedicated_ht;
+    } else if (result->disposition == MUX_DIAG1_DISP_DEDICATED_FAULT) {
+      raw = &diag1.dedicated_fault;
+    }
+    if (raw != NULL) {
+      raw->core_cycles = core;
+      raw->post_core_cycles = post_core;
+      raw->inclusive_cycles = inclusive;
+      raw->capture_cycles = finalize_cycles;
+      if (!timing_valid) {
+        raw->packed |= 1u << 7;
       }
-      uint32_t *block = diag1.evidence[kind];
-      block[EV_POST_CORE_CYCLES] = post_core;
-      block[EV_INCLUSIVE_CYCLES] = inclusive;
-      block[EV_FINALIZE_CYCLES] = finalize_cycles;
-      const uint32_t indices[3] = {EV_POST_CORE_CYCLES,
-                                   EV_INCLUSIVE_CYCLES,
-                                   EV_FINALIZE_CYCLES};
-      for (uint32_t i = 0u; i < 3u; i++) {
-        const uint32_t index = indices[i];
-        if (index < 32u) {
-          block[EV_VALID_MASK_0] |= 1u << index;
-        } else if (index < 64u) {
-          block[EV_VALID_MASK_1] |= 1u << (index - 32u);
-        } else {
-          block[EV_VALID_MASK_2] |= 1u << (index - 64u);
-        }
+      if (result->disposition == MUX_DIAG1_DISP_DEDICATED_HT) {
+        diag1.first_ht_valid = true;
+        diag1.first_ht_adc_seq = result->adc_seq;
+        diag1.first_ht_reset_id = input->reset_id;
+        diag1.first_ht_start_serial = input->start_serial;
+        diag1.first_ht_entry_cycle = input->entry_cycle;
+        diag1.first_ht_first_t0_cycle = input->first_t0_cycle;
+        diag1.first_ht_exit_cycle = input->exit_cycle;
+        diag1.first_ht_t0_cycles = result->t0_cycles;
+        diag1.first_ht_core_cycles = core;
+        diag1.first_ht_post_core_cycles = post_core;
+        diag1.first_ht_inclusive_cycles = inclusive;
+        diag1.first_ht_outcome = input->publish_outcome;
+        diag1.first_ht_route = route;
+        diag1.first_ht_reason_mask = result->reason_mask;
+        diag1.first_ht_capture_cycles = finalize_cycles;
+        diag1.first_ht_period_n = raw->c1_period_n;
+        diag1.first_ht_compare_k = raw->c1_compare_k;
+        diag1.first_ht_requested_delay_us = raw->c1_requested_delay_us;
+        diag1.first_ht_prev_good_valid = (raw->packed & (1u << 2)) != 0u;
+        diag1.first_ht_prev_good_inclusive =
+            raw->prev_good_inclusive_cycles;
+        diag1.first_ht_timing_invalid = !timing_valid;
+        diag1.first_ht_processed = false;
       }
+      __atomic_store_n(&raw->state, MUX_DIAG1_RAW_READY,
+                       __ATOMIC_RELEASE);
     }
   }
   mux_diag1_adc_end();
+}
+
+// Fix4 deferred processing (main loop): bounded per call,
+// adc_seq order across queue + dedicated slots.
+static uint32_t mux_diag1_pending_count(void) {
+  uint32_t pending = diag1.queue_head - diag1.queue_tail;
+  if (diag1.dedicated_ht.state == MUX_DIAG1_RAW_READY) {
+    pending++;
+  }
+  if (diag1.dedicated_fault.state == MUX_DIAG1_RAW_READY) {
+    pending++;
+  }
+  return pending;
+}
+
+static bool mux_diag1_deferred_one(mux_diag1_clock_fn clock_fn) {
+  // Pick smallest adc_seq among ready heads.
+  mux_diag1_raw_t *raw = NULL;
+  const mux_diag1_usb_entry_t *captured = NULL;
+  uint32_t kind = 0u; // 0 queue, 1 ht, 2 fault
+  uint32_t best_seq = 0xFFFFFFFFu;
+  if (diag1.queue_tail != diag1.queue_head) {
+    mux_diag1_raw_t *head =
+        &diag1.queue[diag1.queue_tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
+    if (__atomic_load_n(&head->state, __ATOMIC_ACQUIRE) ==
+        MUX_DIAG1_RAW_READY) {
+      raw = head;
+      best_seq = head->adc_seq;
+      kind = 0u;
+    }
+  }
+  if (__atomic_load_n(&diag1.dedicated_ht.state, __ATOMIC_ACQUIRE) ==
+          MUX_DIAG1_RAW_READY &&
+      diag1.dedicated_ht.adc_seq < best_seq) {
+    raw = &diag1.dedicated_ht;
+    captured = diag1.dedicated_ht_usb;
+    best_seq = raw->adc_seq;
+    kind = 1u;
+  }
+  if (__atomic_load_n(&diag1.dedicated_fault.state, __ATOMIC_ACQUIRE) ==
+          MUX_DIAG1_RAW_READY &&
+      diag1.dedicated_fault.adc_seq < best_seq) {
+    raw = &diag1.dedicated_fault;
+    captured = diag1.dedicated_fault_usb;
+    best_seq = raw->adc_seq;
+    kind = 2u;
+  }
+  if (raw == NULL) {
+    return false; // head still FILLING in the ISR; retry later
+  }
+  raw->state = MUX_DIAG1_RAW_PROCESSING;
+  // Pool entries for queued candidates are contiguous from
+  // pool_tail in adc_seq order; copy out before correlate
+  // (pool slots are freed only after processing).
+  static mux_diag1_usb_entry_t captured_copy[MUX_DIAG1_RING_ENTRIES];
+  if (kind == 0u) {
+    for (uint32_t i = 0u; i < raw->usb_captured_count; i++) {
+      captured_copy[i] =
+          diag1.usb_pool[(diag1.pool_tail + i) &
+                         (MUX_DIAG1_USB_POOL_ENTRIES - 1u)];
+    }
+    captured = captured_copy;
+  }
+  const uint32_t start = clock_fn != NULL ? clock_fn() : 0u;
+  if (clock_fn != NULL) {
+    const uint32_t residence = start - raw->enqueue_cycle;
+    if (residence < 0x80000000u &&
+        residence > diag1.deferred_max_residence_cycles) {
+      diag1.deferred_max_residence_cycles = residence;
+    }
+  }
+  const uint32_t seq_diff = diag1.adc_isr_count - raw->adc_seq;
+  if (seq_diff > diag1.deferred_max_residence_seq_diff) {
+    diag1.deferred_max_residence_seq_diff = seq_diff;
+  }
+  mux_diag1_adc_result_t result;
+  mux_diag1_correlate(raw, captured, &result);
+  diag1.last_deferred_result = result;
+  const uint32_t duration = clock_fn != NULL ? clock_fn() - start : 0u;
+  diag1.deferred_last_cycles = duration;
+  diag1.deferred_total_cycles += duration;
+  if (duration > diag1.deferred_max_cycles) {
+    diag1.deferred_max_cycles = duration;
+  }
+  for (uint32_t k = 0u; k < MUX_DIAG1_EVIDENCE_COUNT; k++) {
+    if ((result.evidence_filled_mask & (1u << k)) != 0u) {
+      diag1.evidence_capture_cycles[k] = raw->capture_cycles;
+      diag1.evidence_deferred_cycles[k] = duration;
+      diag1.evidence_reason_mask[k] = raw->reason_mask;
+      diag1.evidence_usb_captured[k] = raw->usb_captured_count;
+    }
+  }
+  if (diag1.first_ht_valid && raw->adc_seq == diag1.first_ht_adc_seq) {
+    diag1.first_ht_processed = true;
+    diag1.first_ht_usb_class = result.usb_class;
+    diag1.first_ht_deferred_cycles = duration;
+  }
+  diag1.deferred_processed++;
+  diag1.processed_through_seq = raw->adc_seq;
+  if (kind == 0u) {
+    diag1.pool_tail += raw->usb_captured_count;
+    diag1.queue_tail++;
+  }
+  __atomic_store_n(&raw->state, MUX_DIAG1_RAW_FREE, __ATOMIC_RELEASE);
+  return true;
+}
+
+void mux_diag1_deferred_task(mux_diag1_clock_fn clock_fn) {
+  if (mux_diag1_pending_count() == 0u) {
+    return;
+  }
+  diag1.deferred_calls++;
+  (void)__atomic_fetch_add((uint32_t *)&diag1.deferred_seq, 1u,
+                           __ATOMIC_ACQ_REL);
+  const uint32_t start = clock_fn != NULL ? clock_fn() : 0u;
+  uint32_t done = 0u;
+  while (done < MUX_DIAG1_DEFERRED_PER_CALL_MAX &&
+         mux_diag1_pending_count() > 0u) {
+    if (done > 0u && clock_fn != NULL &&
+        clock_fn() - start >= MUX_DIAG1_DEFERRED_BUDGET_CYCLES) {
+      diag1.deferred_budget_exhausted++;
+      break;
+    }
+    if (!mux_diag1_deferred_one(clock_fn)) {
+      break; // no READY head; never spin on a FILLING slot
+    }
+    done++;
+  }
+  (void)__atomic_fetch_add((uint32_t *)&diag1.deferred_seq, 1u,
+                           __ATOMIC_RELEASE);
+}
+
+void mux_diag1_deferred_drain(mux_diag1_clock_fn clock_fn) {
+  // Terminates: every captured candidate is published READY
+  // by finish (timing-invalid included), and a call that
+  // makes no progress stops the drain instead of spinning.
+  while (mux_diag1_pending_count() > 0u) {
+    const uint32_t before = diag1.deferred_processed;
+    mux_diag1_deferred_task(clock_fn);
+    if (diag1.deferred_processed == before) {
+      break;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1681,7 +2219,10 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
 bool mux_diag1_snapshot_seqs(uint32_t *adc_seq, uint32_t *usb_seq) {
   *adc_seq = __atomic_load_n((uint32_t *)&diag1.adc_seq, __ATOMIC_ACQUIRE);
   *usb_seq = __atomic_load_n((uint32_t *)&diag1.usb_seq, __ATOMIC_ACQUIRE);
-  return ((*adc_seq & 1u) == 0u) && ((*usb_seq & 1u) == 0u);
+  const uint32_t deferred_seq =
+      __atomic_load_n((uint32_t *)&diag1.deferred_seq, __ATOMIC_ACQUIRE);
+  return ((*adc_seq & 1u) == 0u) && ((*usb_seq & 1u) == 0u) &&
+         ((deferred_seq & 1u) == 0u);
 }
 
 static void mux_diag1_put_u16(uint8_t *dst, uint16_t value) {
@@ -1992,14 +2533,31 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     D1_SET64(diag1.segment_overlap_cycles[seg]);
   }
   for (uint32_t group = 0u; group < 3u; group++) {
-    D1_SET(diag1.t0_group_count[group]);
-    D1_SET64(diag1.t0_group_total[group]);
-    if (diag1.t0_group_count[group] > 0u) {
-      D1_SET(diag1.t0_group_max[group]);
+    // Fix4: merge ISR fast-path sub-aggregates (NO=1,
+    // UNKNOWN=2) with deferred group aggregates.
+    uint32_t gcount = diag1.t0_group_count[group];
+    uint64_t gtotal = diag1.t0_group_total[group];
+    uint32_t gmax = diag1.t0_group_max[group];
+    uint32_t gover = diag1.t0_group_over[group];
+    if (group == 1u) {
+      gcount += diag1.disp_fast_no;
+      gtotal += diag1.fast_no_total_lo;
+      if (diag1.fast_no_max > gmax) gmax = diag1.fast_no_max;
+      gover += diag1.fast_no_over;
+    } else if (group == 2u) {
+      gcount += diag1.disp_prio_unknown;
+      gtotal += diag1.prio_unknown_total_lo;
+      if (diag1.prio_unknown_max > gmax) gmax = diag1.prio_unknown_max;
+      gover += diag1.prio_unknown_over;
+    }
+    D1_SET(gcount);
+    D1_SET64(gtotal);
+    if (gcount > 0u) {
+      D1_SET(gmax);
     } else {
       D1_SKIP();
     }
-    D1_SET(diag1.t0_group_over[group]);
+    D1_SET(gover);
   }
   D1_SET(diag1.t0_over_count);
   D1_SET(diag1.usb_log_max_cycles);
@@ -2093,6 +2651,117 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
       }
     }
   }
+
+  // Fix4 v4 tail (71 fields; own mask words first).
+  {
+    uint32_t tail_mask[3] = {0u, 0u, 0u};
+    const uint32_t tail_start = index;
+#define D1_TAIL(value)                                                         \
+  do {                                                                         \
+    fields[index] = (value);                                                   \
+    tail_mask[(index - tail_start) / 32u] |=                                   \
+        1u << ((index - tail_start) % 32u);                                    \
+    index++;                                                                   \
+  } while (0)
+#define D1_TAIL_SKIP() (index++)
+    D1_TAIL(0u);
+    D1_TAIL(0u);
+    D1_TAIL(0u);
+    D1_TAIL(MUX_DIAG1_QUEUE_ENTRIES);
+    D1_TAIL(MUX_DIAG1_DEFERRED_PER_CALL_MAX);
+    D1_TAIL(MUX_DIAG1_DEFERRED_BUDGET_CYCLES);
+    D1_TAIL(diag1.disp_enqueued);
+    D1_TAIL(diag1.deferred_processed);
+    D1_TAIL(mux_diag1_pending_count());
+    D1_TAIL(diag1.disp_dropped);
+    D1_TAIL(diag1.pool_incomplete_count);
+    D1_TAIL(diag1.deferred_expired);
+    D1_TAIL(diag1.disp_cutoff);
+    D1_TAIL(diag1.cutoff_start_seq);
+    D1_TAIL(diag1.disp_fast_no);
+    D1_TAIL(diag1.disp_prio_unknown);
+    D1_TAIL(diag1.queue_max_depth);
+    D1_TAIL(diag1.processed_through_seq);
+    D1_TAIL(diag1.adc_isr_count);
+    D1_TAIL(diag1.deferred_calls);
+    D1_TAIL(diag1.deferred_budget_exhausted);
+    D1_TAIL(diag1.deferred_max_cycles);
+    D1_TAIL(diag1.deferred_last_cycles);
+    D1_TAIL((uint32_t)(diag1.deferred_total_cycles & 0xFFFFFFFFu));
+    D1_TAIL((uint32_t)(diag1.deferred_total_cycles >> 32u));
+    D1_TAIL(diag1.deferred_max_residence_cycles);
+    D1_TAIL(diag1.deferred_max_residence_seq_diff);
+    D1_TAIL(diag1.capture_max_cycles);
+    D1_TAIL(diag1.capture_last_cycles);
+    // first-HT section (22)
+    if (diag1.first_ht_valid) {
+      D1_TAIL(1u);
+      D1_TAIL(diag1.first_ht_adc_seq);
+      D1_TAIL(diag1.first_ht_reset_id);
+      D1_TAIL(diag1.first_ht_start_serial);
+      D1_TAIL(diag1.first_ht_entry_cycle);
+      D1_TAIL(diag1.first_ht_first_t0_cycle);
+      D1_TAIL(diag1.first_ht_exit_cycle);
+      D1_TAIL(diag1.first_ht_t0_cycles);
+      if (diag1.first_ht_timing_invalid) {
+        // Section still filled (identity/class), but the
+        // half-range spans are null, never measurements.
+        D1_TAIL_SKIP();
+        D1_TAIL_SKIP();
+        D1_TAIL_SKIP();
+      } else {
+        D1_TAIL(diag1.first_ht_core_cycles);
+        D1_TAIL(diag1.first_ht_post_core_cycles);
+        D1_TAIL(diag1.first_ht_inclusive_cycles);
+      }
+      D1_TAIL(diag1.first_ht_outcome);
+      D1_TAIL(diag1.first_ht_route);
+      if (diag1.first_ht_processed) {
+        D1_TAIL(diag1.first_ht_usb_class);
+      } else {
+        D1_TAIL_SKIP();
+      }
+      D1_TAIL(diag1.first_ht_capture_cycles);
+      if (diag1.first_ht_processed) {
+        D1_TAIL(diag1.first_ht_deferred_cycles);
+      } else {
+        D1_TAIL_SKIP();
+      }
+      D1_TAIL(diag1.first_ht_reason_mask);
+      D1_TAIL(diag1.first_ht_processed ? 1u : 0u);
+      D1_TAIL(diag1.first_ht_period_n);
+      D1_TAIL(diag1.first_ht_compare_k);
+      D1_TAIL(diag1.first_ht_requested_delay_us);
+      if (diag1.first_ht_prev_good_valid) {
+        D1_TAIL(diag1.first_ht_prev_good_inclusive);
+      } else {
+        D1_TAIL_SKIP();
+      }
+    } else {
+      for (uint32_t i = 0u; i < 22u; i++) {
+        D1_TAIL_SKIP();
+      }
+    }
+    // evidence extension 5 x 4
+    for (uint32_t kind = 0u; kind < MUX_DIAG1_EVIDENCE_COUNT; kind++) {
+      if (diag1.evidence_valid[kind]) {
+        D1_TAIL(diag1.evidence_capture_cycles[kind]);
+        D1_TAIL(diag1.evidence_deferred_cycles[kind]);
+        D1_TAIL(diag1.evidence_reason_mask[kind]);
+        D1_TAIL(diag1.evidence_usb_captured[kind]);
+      } else {
+        D1_TAIL_SKIP();
+        D1_TAIL_SKIP();
+        D1_TAIL_SKIP();
+        D1_TAIL_SKIP();
+      }
+    }
+    fields[tail_start] = tail_mask[0] | 0x7u;
+    fields[tail_start + 1u] = tail_mask[1];
+    fields[tail_start + 2u] = tail_mask[2];
+#undef D1_TAIL_SKIP
+#undef D1_TAIL
+  }
 #undef D1_SET64
 #undef D1_SKIP
 #undef D1_SET
@@ -2185,6 +2854,12 @@ void mux_diag1_test_set_usb_seq_odd(bool odd) {
 }
 uint32_t mux_diag1_test_latest_seq(void) { return diag1.usb_latest_seq; }
 uint32_t mux_diag1_test_consumed_seq(void) { return diag1.consumed_seq; }
+uint32_t mux_diag1_test_pending_count(void) {
+  return mux_diag1_pending_count();
+}
+const mux_diag1_adc_result_t *mux_diag1_test_last_result(void) {
+  return &diag1.last_deferred_result;
+}
 #endif
 
 #endif // HMK_MUX_DMA_USB_DIAG

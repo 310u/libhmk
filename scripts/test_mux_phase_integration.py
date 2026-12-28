@@ -39,7 +39,8 @@ def build_harness(tmp, profile=False, diag=False):
          "-DHMK_ADC_MUX_TIMER_DMA=1",
          "-DHMK_16K_EXPERIMENT_BOARD=1",
          *(["-DMUX_DMA_PHASE_PROFILE_ENABLED=1"] if profile else []),
-         *([ "-DHMK_MUX_DMA_USB_DIAG=1"] if diag else []),
+         *([ "-DHMK_MUX_DMA_USB_DIAG=1",
+             "-DMUX_DIAG1_TEST_HOOKS=1"] if diag else []),
          os.path.join(ROOT, "scripts", "mux_phase_harness.c"),
          os.path.join(ROOT, "src", "mux_dma.c"),
          os.path.join(ROOT, "src", "mux_diag1.c"),
@@ -565,7 +566,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
         self.assertEqual(r["nvic_unexpected_mask"], 0)
         self.assertEqual(r["mount_count"], 1)
-        self.assertEqual(diag1["info"]["version"], 3)
+        self.assertEqual(diag1["info"]["version"], 4)
         self.assertEqual(r["c1_config"]["period_n"], 1944)
         self.assertEqual(r["c1_config"]["compare_k"], 540)
         self.assertEqual(r["current_config"]["start_serial"], 2)
@@ -595,6 +596,15 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
         self.assertIn("phase_diag1", stdout)
         self.assertIn("evidence max_t0", stdout)
+        self.assertIsNone(ev["finalize_cycles"])
+        self.assertIsNotNone(ev["capture_cycles"])
+        self.assertIsNotNone(ev["deferred_cycles"])
+        d = r["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 1)
+        self.assertEqual(d["processed_count"], 1)
+        self.assertEqual(d["pending_count"], 0)
+        self.assertTrue(d["complete"])
+        self.assertIsNone(r["diag1_first_ht"])
 
     def test_diag1_contradiction_unknown(self):
         # 5th T0 event contradicts NVIC state: UNKNOWN,
@@ -634,7 +644,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_missing_u2", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 3)
+        self.assertEqual(obj["diag1"]["info"]["version"], 4)
         ev = obj["diag1"]["record"]["diag1_evidence"]["max_t0"]
         self.assertEqual(ev["usb_class"], "usb")
         self.assertEqual(ev["t0_handler_overlap_cycles"], 1698)
@@ -681,7 +691,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_prio_mismatch", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 3)
+        self.assertEqual(obj["diag1"]["info"]["version"], 4)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -737,7 +747,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_missing_u2_mixed", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 3)
+        self.assertEqual(obj["diag1"]["info"]["version"], 4)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -791,6 +801,115 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             device.ops.count(
                 scan_rate_diag.MUX_OP_PHASE_DIAG1_PAGE),
             scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT)
+
+    def test_diag1_pending_explicit_incomplete(self):
+        # Fix4: deferred never runs before OP8; the frozen
+        # record states pending/unprocessed explicitly, has
+        # no evidence yet, and is not fake-complete.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_pending", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["info"]["version"], 4)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["adc_isr_count"], 1)
+        d = r["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 1)
+        self.assertEqual(d["processed_count"], 0)
+        self.assertEqual(d["pending_count"], 1)
+        self.assertEqual(d["unprocessed_count"], 1)
+        self.assertFalse(d["complete"])
+        self.assertEqual(d["final_adc_seq"], 1)
+        self.assertIsNone(r["diag1_evidence"]["max_t0"])
+        self.assertIn("pending/unprocessed=1", stdout)
+
+    def test_diag1_first_ht_dedicated(self):
+        # Fix4: first HT readable from its dedicated section
+        # with core/post/inclusive, no USB class NO after
+        # deferred processing.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_first_ht", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        ht = r["diag1_first_ht"]
+        self.assertIsNotNone(ht)
+        self.assertEqual(ht["adc_seq"], 1)
+        self.assertEqual(ht["t0_cycles"], 2539)
+        self.assertEqual(ht["core_cycles"], 6000)
+        self.assertEqual(ht["post_core_cycles"], 900)
+        self.assertEqual(ht["inclusive_cycles"], 6900)
+        self.assertFalse(ht["period_overrun"])
+        self.assertEqual(ht["outcome"], "held")
+        self.assertEqual(ht["route"], "ht_hold")
+        self.assertEqual(ht["usb_class"], "no_usb")
+        self.assertTrue(ht["processed"])
+        self.assertIn("first_ht adc_seq=1", stdout)
+
+    def test_diag1_timing_invalid_queued_then_normal(self):
+        # Timing-invalid queued candidate terminates as
+        # UNKNOWN/invalid_time (null residuals/trio); the
+        # normal candidate behind it still processes.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_timing_invalid", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["adc_timing_invalid_count"], 1)
+        d = r["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 2)
+        self.assertEqual(d["processed_count"], 2)
+        self.assertEqual(d["pending_count"], 0)
+        self.assertTrue(d["complete"])
+        ev = r["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["adc_seq"], 1)
+        self.assertEqual(ev["usb_class"], "unknown")
+        self.assertEqual(ev["usb_unknown_reason"],
+                         "invalid_time")
+        self.assertEqual(ev["t0_residual_status"],
+                         "invalid_time")
+        self.assertIsNone(ev["t0_handler_residual_cycles"])
+        self.assertIsNone(ev["core_cycles"])
+        self.assertIsNone(ev["post_core_cycles"])
+        self.assertIsNone(ev["inclusive_cycles"])
+
+    def test_diag1_dropped_max_next_best(self):
+        # Queue-full dropped T0 3000 does not consume the
+        # max; next-best 2500 earns MAX_T0 evidence, dropped
+        # count marks the loss.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_dropped_max", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        d = r["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 9)
+        self.assertEqual(d["processed_count"], 9)
+        self.assertEqual(d["dropped_count"], 1)
+        self.assertEqual(d["pending_count"], 0)
+        ev = r["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["adc_seq"], 10)
+        self.assertEqual(ev["t0_cycles"], 2500)
+        self.assertTrue(ev["reason_mask"] & (1 << 4))
+
+    def test_diag1_first_ht_timing_invalid(self):
+        # Dedicated first HT timing-invalid: section filled
+        # and processed UNKNOWN, trio/period_overrun null.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_first_ht_timing_invalid", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["adc_timing_invalid_count"], 1)
+        ht = r["diag1_first_ht"]
+        self.assertIsNotNone(ht)
+        self.assertEqual(ht["adc_seq"], 1)
+        self.assertIsNone(ht["core_cycles"])
+        self.assertIsNone(ht["post_core_cycles"])
+        self.assertIsNone(ht["inclusive_cycles"])
+        self.assertIsNone(ht["period_overrun"])
+        self.assertTrue(ht["processed"])
+        self.assertEqual(ht["usb_class"], "unknown")
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)

@@ -2548,13 +2548,15 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
                                     bool comparison_retry) {
   ANALOG_MUX_PROFILE_FINISH(entry_cycle);
 #if HMK_MUX_DMA_USB_DIAG
-  // Diag1 Fix1 F2: a1 is the existing exit sample and fixes
-  // the correlation window [a0,a1); correlation + evidence
-  // run after it, then the existing ISR-time statistics,
-  // then a2 is sampled just before return and finish()
-  // derives core/post_core/inclusive for this same ISR.
-  // USB during correlation is inside inclusive but is never
-  // added to the T0 cause and the ring is not rescanned.
+  // Diag1 Fix1 F2 / Fix4: a1 is the existing exit sample
+  // and fixes the correlation window [a0,a1); only the
+  // lightweight raw capture runs after it (detailed
+  // correlation/evidence is deferred to the main loop),
+  // then the existing ISR-time statistics, then a2 is
+  // sampled just before return and finish() derives
+  // core/post_core/inclusive for this same ISR.  USB after
+  // a1 is inside inclusive but is never added to the T0
+  // cause and the ring is not rescanned.
   const uint32_t diag1_exit_cycle = board_cycle_count();
   mux_diag1_adc_result_t diag1_result;
   uint32_t diag1_finalize_cycles = 0u;

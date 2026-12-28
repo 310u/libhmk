@@ -3558,6 +3558,32 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
         adc_route_normal_count=total,
         adc_route_normal_inclusive_max_cycles=6500,
     )
+    if version >= 4:
+        fields.update(
+            deferred_queue_capacity=8, deferred_per_call_max=2,
+            deferred_budget_cycles=8000,
+            deferred_enqueued_count=1 if evidence else 0,
+            deferred_processed_count=1 if evidence else 0,
+            deferred_pending_count=0, deferred_dropped_count=0,
+            deferred_pool_incomplete_count=0,
+            deferred_expired_count=0, deferred_cutoff_count=0,
+            deferred_cutoff_start_seq=0,
+            deferred_fast_no_count=total - 1 if evidence else total,
+            deferred_prio_unknown_count=0,
+            deferred_queue_max_depth=1 if evidence else 0,
+            deferred_processed_through_seq=total if evidence else 0,
+            deferred_final_adc_seq=total,
+            deferred_calls=1 if evidence else 0,
+            deferred_budget_exhausted_count=0,
+            deferred_max_cycles=900 if evidence else 0,
+            deferred_last_cycles=800 if evidence else 0,
+            deferred_total_lo=900 if evidence else 0,
+            deferred_total_hi=0,
+            deferred_max_residence_cycles=5000 if evidence else 0,
+            deferred_max_residence_seq_diff=3 if evidence else 0,
+            deferred_capture_max_cycles=400,
+            deferred_capture_last_cycles=300,
+        )
     unobserved = {
         "last_adc_exit_cycle", "last_adc_uptime_ms", "last_adc_seq",
         "adc_retry_inclusive_max_cycles",
@@ -3583,6 +3609,9 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
         name for name in names
         if any(name.startswith(f"{kind}_")
                for kind in scan_rate_diag.MUX_DIAG1_EVIDENCE_KINDS))
+    if version >= 4:
+        unobserved.update(
+            name for name in names if name.startswith("first_ht_"))
     if evidence:
         fields.update(
             usb_hs_count=1, usb_total_count=1, usb_max_cycles=1700,
@@ -3691,10 +3720,21 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
             for name, value in block.items():
                 fields[f"{kind}_{name}"] = value
                 unobserved.discard(f"{kind}_{name}")
+            if version >= 4:
+                for name, value in (
+                        ("capture_cycles", 350),
+                        ("deferred_cycles", 900),
+                        ("reason_mask", 0x19),
+                        ("usb_captured_count", 1)):
+                    fields[f"{kind}_{name}"] = value
+                    unobserved.discard(f"{kind}_{name}")
             header = layout[4]
             masks = [0, 0, 0]
             for index, name in enumerate(header):
-                if name in block or name.startswith("valid_mask_"):
+                if (name in block
+                        and not (version >= 4
+                                 and name == "finalize_cycles")) \
+                        or name.startswith("valid_mask_"):
                     masks[index // 32] |= 1 << (index % 32)
             for i in range(3):
                 fields[f"{kind}_valid_mask_{i}"] = masks[i]
@@ -3703,11 +3743,23 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
     unobserved.difference_update(overrides.pop("_observed", ()))
     fields.update(overrides)
     masks = [0] * layout[3]
+    tail_start = (len(names)
+                  - len(scan_rate_diag.MUX_PHASE_DIAG1_V4_TAIL_FIELDS)
+                  if version >= 4 else len(names))
+    tail_masks = [0, 0, 0]
     for index, name in enumerate(names):
-        if name not in unobserved:
+        if name in unobserved:
+            continue
+        if index >= tail_start:
+            offset = index - tail_start
+            tail_masks[offset // 32] |= 1 << (offset % 32)
+        else:
             masks[index // 32] |= 1 << (index % 32)
     for i in range(layout[3]):
         fields[f"valid_mask_{i}"] = masks[i]
+    if version >= 4:
+        for i in range(3):
+            fields[f"deferred_tail_mask_{i}"] = tail_masks[i]
     return struct.pack(
         "<" + "I" * len(names),
         *[fields[name] & 0xFFFFFFFF for name in names],
@@ -3717,6 +3769,11 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
 def mux_phase_diag1_v3_record_bytes(evidence=False, **overrides):
     return mux_phase_diag1_v2_record_bytes(
         evidence=evidence, version=3, **overrides)
+
+
+def mux_phase_diag1_v4_record_bytes(evidence=False, **overrides):
+    return mux_phase_diag1_v2_record_bytes(
+        evidence=evidence, version=4, **overrides)
 
 
 class FakeMuxPhaseDevice:
@@ -4875,13 +4932,14 @@ int main(void) {
         self.assertEqual(fields[311], "first_t0_over_valid")
         self.assertEqual(fields[1019],
                          "first_retry_deadline_fail_valid")
-        # Fix2 v3 anchors.
+        # Fix2 v3 anchors (prefix preserved in v4).
         self.assertEqual(
-            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1222)
-        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 4888)
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V3_FIELDS), 1222)
         self.assertEqual(
-            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 104)
-        fields = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+            scan_rate_diag.MUX_PHASE_DIAG1_V3_BYTES, 4888)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_V3_PAGE_COUNT, 104)
+        fields = scan_rate_diag.MUX_PHASE_DIAG1_V3_FIELDS
         self.assertEqual(fields[42], "diag_enabled")
         self.assertEqual(fields[46], "reset_id")
         self.assertEqual(fields[93], "nvic_prigroup")
@@ -4890,6 +4948,19 @@ int main(void) {
         self.assertEqual(fields[312], "first_t0_over_valid")
         self.assertEqual(fields[1040],
                          "first_retry_deadline_fail_valid")
+        # Fix4 v4 anchors: 71-field tail after the v3 prefix.
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1293)
+        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 5172)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 111)
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V4_TAIL_FIELDS), 71)
+        fields = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
+        self.assertEqual(fields[1222], "deferred_tail_mask_0")
+        self.assertEqual(fields[1251], "first_ht_valid")
+        self.assertEqual(fields[1292],
+                         "first_retry_deadline_fail_usb_captured_count")
         self.assertEqual(
             len(scan_rate_diag.MUX_DIAG1_EVIDENCE_HEADER_FIELDS), 75)
         header = os.path.join(
@@ -4899,7 +4970,8 @@ int main(void) {
             text = f.read()
         self.assertIn("MUX_DIAG1_FIELDS = 1222", text)
         self.assertIn("MUX_DIAG1_VALID_MASKS 39", text)
-        self.assertIn("MUX_DIAG1_VERSION 3", text)
+        self.assertIn("MUX_DIAG1_VERSION 4", text)
+        self.assertIn("MUX_DIAG1_V4_TAIL_FIELDS 71", text)
         mux_header = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..",
             "include", "mux_dma.h")
@@ -5002,7 +5074,7 @@ int main(void) {
             ext="ok", retry="ok", b13="ok", diag1="ok",
             b13_record=mux_phase_b13_record_bytes(profile=False),
             b13_profile=0, query_features=features,
-            diag1_version=4)
+            diag1_version=5)
         with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
             scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(ctx.exception.reason,
@@ -5146,6 +5218,124 @@ int main(void) {
             scan_rate_diag.parse_mux_phase_diag1_record(
                 mux_phase_diag1_v2_record_bytes(
                     evidence=True, **overrides), info)
+
+    def test_phase_diag1_v4_deferred_first_ht_and_corruption(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 4}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v4_record_bytes(evidence=True), info)
+        self.assertEqual(record["diag1_version"], 4)
+        ev = record["diag1_evidence"]["max_t0"]
+        # Residuals unchanged; v3 finalize meaning is null in
+        # v4, capture/deferred are separate explicit fields.
+        self.assertEqual(ev["t0_handler_residual_cycles"], 839)
+        self.assertEqual(ev["t0_occupied_residual_cycles"], 339)
+        self.assertIsNone(ev["finalize_cycles"])
+        self.assertEqual(ev["capture_cycles"], 350)
+        self.assertEqual(ev["deferred_cycles"], 900)
+        self.assertEqual(ev["usb_captured_count"], 1)
+        d = record["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 1)
+        self.assertEqual(d["processed_count"], 1)
+        self.assertEqual(d["pending_count"], 0)
+        self.assertTrue(d["complete"])
+        self.assertEqual(d["final_adc_seq"],
+                         record["adc_isr_count"])
+        self.assertIsNone(record["diag1_first_ht"])
+        # First-HT dedicated section, unprocessed: class and
+        # deferred time null, core/post/inclusive explicit.
+        ht = {
+            "first_ht_valid": 1, "first_ht_adc_seq": 1,
+            "first_ht_reset_id": 2, "first_ht_start_serial": 2,
+            "first_ht_entry_cycle": 1000,
+            "first_ht_first_t0_cycle": 1253,
+            "first_ht_exit_cycle": 10936,
+            "first_ht_t0_cycles": 253,
+            "first_ht_core_cycles": 9936,
+            "first_ht_post_core_cycles": 900,
+            "first_ht_inclusive_cycles": 10836,
+            "first_ht_outcome": 2, "first_ht_route": 2,
+            "first_ht_capture_cycles": 700,
+            "first_ht_reason_mask": 0x1A,
+            "first_ht_processed": 0,
+            "first_ht_period_n": 1944,
+            "first_ht_compare_k": 540,
+            "first_ht_requested_delay_us": 1,
+            "_observed": {
+                "first_ht_valid", "first_ht_adc_seq",
+                "first_ht_reset_id", "first_ht_start_serial",
+                "first_ht_entry_cycle", "first_ht_first_t0_cycle",
+                "first_ht_exit_cycle", "first_ht_t0_cycles",
+                "first_ht_core_cycles", "first_ht_post_core_cycles",
+                "first_ht_inclusive_cycles", "first_ht_outcome",
+                "first_ht_route", "first_ht_capture_cycles",
+                "first_ht_reason_mask", "first_ht_processed",
+                "first_ht_period_n", "first_ht_compare_k",
+                "first_ht_requested_delay_us",
+            },
+        }
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v4_record_bytes(evidence=True, **ht),
+            info)
+        first_ht = record["diag1_first_ht"]
+        self.assertEqual(first_ht["core_cycles"], 9936)
+        self.assertEqual(first_ht["post_core_cycles"], 900)
+        self.assertFalse(first_ht["period_overrun"])
+        self.assertIsNone(first_ht["usb_class"])
+        self.assertIsNone(first_ht["deferred_cycles"])
+        self.assertFalse(first_ht["processed"])
+        # Pending candidate: explicit incomplete, identities
+        # still reconcile (one fewer classified NO).
+        total = record["adc_isr_count"]
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v4_record_bytes(
+                evidence=True,
+                deferred_enqueued_count=2,
+                deferred_pending_count=1,
+                deferred_fast_no_count=total - 2,
+                t0_no_usb_count=total - 2,
+                t0_no_usb_total_lo=((total - 2) * 300)
+                & 0xFFFFFFFF,
+                t0_no_usb_total_hi=((total - 2) * 300) >> 32),
+            info)
+        self.assertEqual(
+            record["diag1_deferred"]["unprocessed_count"], 1)
+        self.assertFalse(record["diag1_deferred"]["complete"])
+        # Corruption: each breaks exactly one v4 rule.
+        cases = [
+            {"deferred_enqueued_count": 2},
+            {"deferred_processed_through_seq": total + 1},
+            {"deferred_queue_max_depth": 9},
+            {"deferred_capture_max_cycles": 299},
+            {"first_fault_capture_cycles": 1,
+             "_observed": {"first_fault_capture_cycles"}},
+        ]
+        ht_bad = dict(ht)
+        ht_bad["first_ht_usb_class"] = 2
+        ht_bad["_observed"] = set(ht["_observed"]) | {
+            "first_ht_usb_class"}
+        cases.append(ht_bad)
+        # Timing-invalid first HT: trio all null is a normal
+        # incomplete record; a partial trio is corruption.
+        ht_ti = dict(ht)
+        ht_ti["_observed"] = set(ht["_observed"]) - {
+            "first_ht_core_cycles", "first_ht_post_core_cycles",
+            "first_ht_inclusive_cycles"}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v4_record_bytes(evidence=True, **ht_ti),
+            info)
+        self.assertIsNone(record["diag1_first_ht"]["core_cycles"])
+        self.assertIsNone(
+            record["diag1_first_ht"]["period_overrun"])
+        ht_partial = dict(ht)
+        ht_partial["_observed"] = set(ht["_observed"]) - {
+            "first_ht_inclusive_cycles"}
+        cases.append(ht_partial)
+        for overrides in cases:
+            with self.assertRaises(
+                    scan_rate_diag.ProfileError, msg=str(overrides)):
+                scan_rate_diag.parse_mux_phase_diag1_record(
+                    mux_phase_diag1_v4_record_bytes(
+                        evidence=True, **overrides), info)
 
     def test_phase_diag1_v3_corruption_still_rejected(self):
         # Corruption only, kept separate from the normal

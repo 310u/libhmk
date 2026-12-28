@@ -19,11 +19,31 @@
 //     the USB ring and the USB totals.  They bracket those
 //     updates with usb_seq (odd while writing) and publish each
 //     ring entry by release-storing its sequence number last.
-//   * The ADC DMA ISR (priority 1) is the only writer of the
-//     correlation aggregates and evidence blocks, bracketed by
-//     adc_seq.  It reads the USB ring without waiting: an entry
-//     whose sequence is missing, overwritten or changed during
-//     the copy makes that ISR "unknown", never "no USB".
+//   * Fix4: the ADC DMA ISR (priority 1) only captures.
+//     It decides one disposition per counted ISR (fast NO /
+//     prio UNKNOWN / cutoff / queued / dedicated first-HT /
+//     dedicated first-fault / dropped), copies a fixed raw
+//     candidate record plus a bounded USB range (queue pool
+//     or dedicated inline storage), and updates immediate
+//     counters, bracketed by adc_seq.  It reads the USB ring
+//     without waiting: an entry whose sequence is missing,
+//     overwritten or changed during the copy is counted
+//     missing, never "no USB".
+//   * Deferred correlation/evidence shaping runs only in
+//     the main loop (mux_diag1_deferred_task, at most
+//     MUX_DIAG1_DEFERRED_PER_CALL_MAX candidates and an
+//     MUX_DIAG1_DEFERRED_BUDGET_CYCLES budget per call),
+//     bracketed by deferred_seq.  It is the only writer of
+//     correlation aggregates and evidence blocks.  Raw slots
+//     are single-writer: ADC ISR fills (FILLING) and
+//     release-publishes READY in finish; deferred claims,
+//     correlates from its own copies, then frees.  Queue
+//     capacity 8, USB pool 32 entries, dedicated first-HT /
+//     first-fault slots survive queue-full, C0 fallback and
+//     diagnostic RESET (queued candidates expire on RESET).
+//     After the first fault, secondary ISRs are cutoff to
+//     immediate counters unless they carry a first/max
+//     reason; the cutoff count and start seq are reported.
 //   * OP8 (main loop) freezes the Diag1 record in the same
 //     generation as the OP8/10/12/14 records by requiring the
 //     phase aggregate sequence, adc_seq and usb_seq to all be
@@ -42,17 +62,23 @@
 // cause/NVIC reads, so it is not TinyUSB alone.  An ADC ISR
 // carries a0 (existing entry), a1 (existing diag1 exit
 // sample; the correlation window is fixed [a0,a1)) and a2
-// (after correlation, evidence and the existing ISR-time
-// statistics, just before return): core=a1-a0 keeps the
+// (Fix4: after the lightweight capture and the existing
+// ISR-time statistics, just before return; detailed
+// correlation/evidence expansion is deferred to the main
+// loop and never counted in post_core): core=a1-a0 keeps the
 // existing ISR-time definition, inclusive=a2-a0 is the
 // diagnostic-inclusive time judged against the period.
-// USB during correlation counts in inclusive but is never
-// added to the T0 cause, and the ring is not rescanned
-// after a1.  USB time is never subtracted from observation
-// deadlines or publish judgement; host residuals are
-// analysis-only.  Diag1 v3 (Fix2) is explicit in the OP16
-// info record; the host CLI also reads v1 (no u2: occupied
-// residual null, never u1-substituted) and v2.  Fix2: a
+// USB after a1 counts in inclusive but is never added to
+// the T0 cause, and the ring is not rescanned after a1.
+// USB time is never subtracted from observation deadlines
+// or publish judgement; host residuals are analysis-only.
+// Diag1 v4 (Fix4) is explicit in the OP16 info record: the
+// v3 prefix is byte-identical, a 71-field tail carries
+// deferred/first-HT/evidence-extension data, evidence
+// finalize_cycles is masked (null; ISR capture and deferred
+// times are separate tail fields), and the host CLI reads
+// v1-v4 (v1 no u2: occupied residual null, never
+// u1-substituted).  Fix2: a
 // missing/invalid u2 never rejects the record -- the
 // occupied union of obtained intervals is kept raw, the
 // confirmed occupied overlap is masked out (null on the
@@ -63,7 +89,11 @@
 // per serial), usb_stored_count (first-come, max 4) and
 // usb_evidence_omitted_count = candidate - stored.
 
-#define MUX_DIAG1_VERSION 3u
+#define MUX_DIAG1_VERSION 4u
+#define MUX_DIAG1_QUEUE_ENTRIES 8u
+#define MUX_DIAG1_USB_POOL_ENTRIES 32u
+#define MUX_DIAG1_DEFERRED_PER_CALL_MAX 2u
+#define MUX_DIAG1_DEFERRED_BUDGET_CYCLES 8000u
 #define MUX_DIAG1_RING_ENTRIES 16u
 #define MUX_DIAG1_TRANSITION_ENTRIES 8u
 #define MUX_DIAG1_EVIDENCE_USB_MAX 4u
@@ -417,7 +447,33 @@ typedef struct {
   uint32_t route;
   bool retry;
   uint32_t evidence_filled_mask; // kinds filled by this ISR
+  // Fix4 capture disposition (ISR -> finish hand-off).
+  uint32_t disposition;
+  uint32_t slot_index;
+  uint32_t reason_mask;
 } mux_diag1_adc_result_t;
+
+// Fix4 capture disposition: exactly one per counted ISR.
+enum {
+  MUX_DIAG1_DISP_NONE = 0,
+  MUX_DIAG1_DISP_FAST_NO,
+  MUX_DIAG1_DISP_PRIO_UNKNOWN,
+  MUX_DIAG1_DISP_CUTOFF,
+  MUX_DIAG1_DISP_QUEUED,
+  MUX_DIAG1_DISP_DEDICATED_HT,
+  MUX_DIAG1_DISP_DEDICATED_FAULT,
+  MUX_DIAG1_DISP_DROPPED,
+};
+// Fix4 candidate save reasons (bits, one raw record).
+#define MUX_DIAG1_REASON_USB_UNCONSUMED (1u << 0)
+#define MUX_DIAG1_REASON_FIRST_HT (1u << 1)
+#define MUX_DIAG1_REASON_FIRST_FAULT (1u << 2)
+#define MUX_DIAG1_REASON_FIRST_T0_OVER (1u << 3)
+#define MUX_DIAG1_REASON_MAX_T0 (1u << 4)
+#define MUX_DIAG1_REASON_MAX_T0_NO_USB (1u << 5)
+#define MUX_DIAG1_REASON_FIRST_DEADLINE_FAIL (1u << 6)
+#define MUX_DIAG1_REASON_GENERATION_MISMATCH (1u << 7)
+#define MUX_DIAG1_REASON_PRIO_MISMATCH (1u << 8)
 
 // Build the Diag1 segment intervals for one ADC ISR.
 // Returns the interval count (<= MUX_DIAG1_SEG_INTERVAL_MAX).
@@ -538,26 +594,25 @@ bool mux_diag1_nvic_snapshot_taken(void);
 
 // Diagnostic RESET: invalidates the committed Diag1 snapshot
 // and breaks the correlation generation.  Counters and
-// evidence survive (since boot, like the other aggregates).
+// evidence survive (since boot, like the other aggregates);
+// queued raw candidates expire, dedicated first-HT /
+// first-fault raw records survive.
 void mux_diag1_note_reset(void);
 
-// ADC ISR finalize: correlate this ISR with the USB history
-// (including events that started before any ADC-side flag
-// could be set, via the ring + DMA-active evidence), update
-// aggregates and evidence exactly once.  Runs after the exit
-// sample; USB time is not subtracted from any deadline.
-// finalize() opens the adc_seq bracket and runs the
-// correlation over the fixed [a0,a1) window; finish() must
-// follow in the same ISR with a2 (sampled after correlation,
-// evidence and the existing ISR-time statistics, just before
-// return).  The bracket stays open across both, so evidence
+// ADC ISR capture (Fix4): finalize() opens the adc_seq
+// bracket, decides the disposition and captures the raw
+// candidate (if any) for the fixed [a0,a1) window; finish()
+// must follow in the same ISR with a2 (sampled after the
+// lightweight capture and the existing ISR-time statistics,
+// just before return; finalize_cycles is that ISR capture
+// time).  The bracket stays open across both, so a raw slot
 // is never readable before its a2 fields are final.  finish
 // derives core=a1-a0, post_core=a2-a1, inclusive=a2-a0 for
-// the same ISR, updates the F2 route/retry period counters
+// the same ISR, updates the route/retry period counters
 // (over = mux_dma_phase_isr_over_period, >= 15552) and
-// reflects a2 only into evidence blocks whose adc_seq is
-// this ISR.  A frozen finalize (adc_seq 0) makes finish a
-// no-op.
+// release-publishes the raw slot.  Correlation, evidence
+// expansion and mask building never run here.  A frozen
+// finalize (adc_seq 0) makes finish a no-op.
 void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
                             mux_diag1_adc_result_t *result);
 void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
@@ -566,6 +621,12 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
                           uint32_t finalize_cycles);
 // Route of one ISR from its outcome (F2); shared by the ISR
 // and the host tests.
+// Fix4 deferred correlation/evidence (main loop only,
+// bounded per call; clock_fn samples DWT cycles, may be
+// NULL in host tests for count-only budgeting).
+void mux_diag1_deferred_task(mux_diag1_clock_fn clock_fn);
+// Drain all pending candidates (host tests / harness).
+void mux_diag1_deferred_drain(mux_diag1_clock_fn clock_fn);
 uint32_t mux_diag1_route_for(uint32_t publish_outcome,
                              uint32_t legacy_count, uint32_t total_count,
                              uint32_t first_fault_relation);
@@ -646,6 +707,11 @@ bool mux_diag1_command_page(uint16_t page_index,
    3u * MUX_DIAG1_EVIDENCE_ATTEMPT_FIELDS +                                     \
    MUX_DIAG1_EVIDENCE_USB_MAX * MUX_DIAG1_EVIDENCE_USB_FIELDS)
 
+// Fix4 v4 tail (appended after v3 evidence; own mask words
+// at tail offsets 0..2 cover tail fields, main masks keep
+// covering the v3 prefix).  Layout documented in
+// scripts/scan_rate_diag.py MUX_PHASE_DIAG1_V4_TAIL_FIELDS.
+#define MUX_DIAG1_V4_TAIL_FIELDS 71u
 #define MUX_DIAG1_VALID_MASKS 39u
 enum {
   MUX_DIAG1_F_VERSION = 0,
@@ -674,19 +740,20 @@ enum {
   MUX_DIAG1_F_MAX_T0_NO_USB_VALID = 676,
   MUX_DIAG1_F_FIRST_FAULT_VALID = 858,
   MUX_DIAG1_F_FIRST_RETRY_DEADLINE_FAIL_VALID = 1040,
-  MUX_DIAG1_FIELDS = 1222,
+  MUX_DIAG1_F_V4_TAIL = 1222,
+  MUX_DIAG1_FIELDS = 1222 + MUX_DIAG1_V4_TAIL_FIELDS,
 };
 #define MUX_DIAG1_RECORD_BYTES (MUX_DIAG1_FIELDS * 4u)
 #define MUX_DIAG1_RECORD_PAGES                                                 \
   ((MUX_DIAG1_RECORD_BYTES + MUX_DMA_PAGE_DATA_BYTES - 1u) /                    \
    MUX_DMA_PAGE_DATA_BYTES)
-_Static_assert(MUX_DIAG1_VALID_MASKS * 32u >= MUX_DIAG1_FIELDS,
+_Static_assert(MUX_DIAG1_VALID_MASKS * 32u >= MUX_DIAG1_F_V4_TAIL,
                "diag1 valid masks cover the field table");
 _Static_assert(MUX_DIAG1_F_FIRST_T0_OVER_VALID +
                        MUX_DIAG1_EVIDENCE_COUNT *
                            MUX_DIAG1_EVIDENCE_BLOCK_FIELDS ==
-                   MUX_DIAG1_FIELDS,
-               "diag1 evidence blocks end the field table");
+                   MUX_DIAG1_F_V4_TAIL,
+               "diag1 v4 tail follows evidence blocks");
 _Static_assert(MUX_DIAG1_EVIDENCE_BLOCK_FIELDS == 182u,
                "diag1 evidence block size");
 
@@ -701,4 +768,6 @@ void mux_diag1_test_ring_bump_started(uint32_t count);
 void mux_diag1_test_set_usb_seq_odd(bool odd);
 uint32_t mux_diag1_test_latest_seq(void);
 uint32_t mux_diag1_test_consumed_seq(void);
+uint32_t mux_diag1_test_pending_count(void);
+const mux_diag1_adc_result_t *mux_diag1_test_last_result(void);
 #endif

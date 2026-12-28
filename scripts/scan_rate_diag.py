@@ -1113,7 +1113,8 @@ MUX_PHASE_B13_AGG_PAGE_COUNT = -(
 # generation mismatched.
 MUX_OP_PHASE_DIAG1_SNAPSHOT = 16
 MUX_OP_PHASE_DIAG1_PAGE = 17
-MUX_PHASE_DIAG1_VERSION = 3
+MUX_PHASE_DIAG1_VERSION = 4
+MUX_PHASE_DIAG1_V3_VERSION = 3
 MUX_PHASE_DIAG1_V2_VERSION = 2
 MUX_PHASE_DIAG1_V1_VERSION = 1
 MUX_DIAG1_ROUTE_NAMES = (
@@ -1527,6 +1528,45 @@ MUX_DIAG1_EVIDENCE_USB_FIELDS = MUX_DIAG1_V1_EVIDENCE_USB_FIELDS + (
 )
 
 
+# Diag1 v4 (Fix4): v3 prefix byte-identical, then a 71-field
+# tail with its own 3 mask words (main 39 masks cover only
+# the 1222-field v3 prefix).  finalize_cycles in evidence is
+# masked out (null) in v4; ISR capture and deferred times
+# are separate tail/evidence-extension fields.
+MUX_PHASE_DIAG1_V4_TAIL_FIELDS = (
+    "deferred_tail_mask_0", "deferred_tail_mask_1",
+    "deferred_tail_mask_2",
+    "deferred_queue_capacity", "deferred_per_call_max",
+    "deferred_budget_cycles", "deferred_enqueued_count",
+    "deferred_processed_count", "deferred_pending_count",
+    "deferred_dropped_count", "deferred_pool_incomplete_count",
+    "deferred_expired_count", "deferred_cutoff_count",
+    "deferred_cutoff_start_seq", "deferred_fast_no_count",
+    "deferred_prio_unknown_count", "deferred_queue_max_depth",
+    "deferred_processed_through_seq", "deferred_final_adc_seq",
+    "deferred_calls", "deferred_budget_exhausted_count",
+    "deferred_max_cycles", "deferred_last_cycles",
+    "deferred_total_lo", "deferred_total_hi",
+    "deferred_max_residence_cycles",
+    "deferred_max_residence_seq_diff",
+    "deferred_capture_max_cycles", "deferred_capture_last_cycles",
+    "first_ht_valid", "first_ht_adc_seq", "first_ht_reset_id",
+    "first_ht_start_serial", "first_ht_entry_cycle",
+    "first_ht_first_t0_cycle", "first_ht_exit_cycle",
+    "first_ht_t0_cycles", "first_ht_core_cycles",
+    "first_ht_post_core_cycles", "first_ht_inclusive_cycles",
+    "first_ht_outcome", "first_ht_route", "first_ht_usb_class",
+    "first_ht_capture_cycles", "first_ht_deferred_cycles",
+    "first_ht_reason_mask", "first_ht_processed",
+    "first_ht_period_n", "first_ht_compare_k",
+    "first_ht_requested_delay_us",
+    "first_ht_prev_good_inclusive_cycles",
+) + tuple(
+    f"{kind}_{name}" for kind in MUX_DIAG1_EVIDENCE_KINDS
+    for name in ("capture_cycles", "deferred_cycles",
+                 "reason_mask", "usb_captured_count")
+)
+
 def _diag1_fields(mask_words, evidence_header_fields):
     fields = ["version", "byte_length", "snapshot_id"]
     fields += [f"valid_mask_{i}" for i in range(mask_words)]
@@ -1638,11 +1678,19 @@ MUX_PHASE_DIAG1_V2_FIELDS = _diag1_fields(
 MUX_PHASE_DIAG1_V2_BYTES = len(MUX_PHASE_DIAG1_V2_FIELDS) * 4
 MUX_PHASE_DIAG1_V2_PAGE_COUNT = -(
     -MUX_PHASE_DIAG1_V2_BYTES // MUX_PAGE_DATA_SIZE)
-MUX_PHASE_DIAG1_FIELDS = _diag1_fields(
+MUX_PHASE_DIAG1_V3_FIELDS = _diag1_fields(
     39, MUX_DIAG1_EVIDENCE_HEADER_FIELDS)
-MUX_PHASE_DIAG1_BYTES = len(MUX_PHASE_DIAG1_FIELDS) * 4
-MUX_PHASE_DIAG1_PAGE_COUNT = -(
-    -MUX_PHASE_DIAG1_BYTES // MUX_PAGE_DATA_SIZE)
+MUX_PHASE_DIAG1_V3_BYTES = len(MUX_PHASE_DIAG1_V3_FIELDS) * 4
+MUX_PHASE_DIAG1_V3_PAGE_COUNT = -(
+    -MUX_PHASE_DIAG1_V3_BYTES // MUX_PAGE_DATA_SIZE)
+MUX_PHASE_DIAG1_V4_FIELDS = (
+    MUX_PHASE_DIAG1_V3_FIELDS + MUX_PHASE_DIAG1_V4_TAIL_FIELDS)
+MUX_PHASE_DIAG1_V4_BYTES = len(MUX_PHASE_DIAG1_V4_FIELDS) * 4
+MUX_PHASE_DIAG1_V4_PAGE_COUNT = -(
+    -MUX_PHASE_DIAG1_V4_BYTES // MUX_PAGE_DATA_SIZE)
+MUX_PHASE_DIAG1_FIELDS = MUX_PHASE_DIAG1_V4_FIELDS
+MUX_PHASE_DIAG1_BYTES = MUX_PHASE_DIAG1_V4_BYTES
+MUX_PHASE_DIAG1_PAGE_COUNT = MUX_PHASE_DIAG1_V4_PAGE_COUNT
 # version -> (fields, bytes, pages, valid-mask words,
 #             evidence header fields, evidence usb fields)
 MUX_PHASE_DIAG1_LAYOUTS = {
@@ -1654,8 +1702,12 @@ MUX_PHASE_DIAG1_LAYOUTS = {
         MUX_PHASE_DIAG1_V2_PAGE_COUNT, 38,
         MUX_DIAG1_V2_EVIDENCE_HEADER_FIELDS,
         MUX_DIAG1_EVIDENCE_USB_FIELDS),
-    3: (MUX_PHASE_DIAG1_FIELDS, MUX_PHASE_DIAG1_BYTES,
-        MUX_PHASE_DIAG1_PAGE_COUNT, 39,
+    3: (MUX_PHASE_DIAG1_V3_FIELDS, MUX_PHASE_DIAG1_V3_BYTES,
+        MUX_PHASE_DIAG1_V3_PAGE_COUNT, 39,
+        MUX_DIAG1_EVIDENCE_HEADER_FIELDS,
+        MUX_DIAG1_EVIDENCE_USB_FIELDS),
+    4: (MUX_PHASE_DIAG1_V4_FIELDS, MUX_PHASE_DIAG1_V4_BYTES,
+        MUX_PHASE_DIAG1_V4_PAGE_COUNT, 39,
         MUX_DIAG1_EVIDENCE_HEADER_FIELDS,
         MUX_DIAG1_EVIDENCE_USB_FIELDS),
 }
@@ -5589,9 +5641,18 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             "Mux DMA phase Diag1 body disagrees with its info",
         )
     masks = [raw[f"valid_mask_{i}"] for i in range(mask_words)]
+    tail_start = (len(field_names)
+                  - len(MUX_PHASE_DIAG1_V4_TAIL_FIELDS)
+                  if version >= 4 else None)
+    tail_masks = ([raw[field_names[tail_start + i]]
+                   for i in range(3)] if version >= 4 else [])
     fields = {}
     for index, name in enumerate(field_names):
-        observed = masks[index // 32] & (1 << (index % 32))
+        if tail_start is not None and index >= tail_start:
+            offset = index - tail_start
+            observed = tail_masks[offset // 32] & (1 << (offset % 32))
+        else:
+            observed = masks[index // 32] & (1 << (index % 32))
         fields[name] = raw[name] if observed else None
     fields["diag1_version"] = version
 
@@ -5630,6 +5691,181 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             if fields[name] is None:
                 corrupt(f"Mux DMA phase Diag1 {name} is "
                         "unmeasured")
+    v4_unclassified = 0
+    v4_prio_unknown = 0
+    if version >= 4:
+        # Main masks cover only the 1222-field v3 prefix;
+        # spare bits and tail-mask spare bits must be zero.
+        if masks[-1] >> 6:
+            corrupt("Mux DMA phase Diag1 v4 main valid-mask "
+                    "spare bits are set")
+        if tail_masks[2] >> 7 or not tail_masks[0] & 0x7 == 0x7:
+            corrupt("Mux DMA phase Diag1 v4 tail valid-mask "
+                    "is inconsistent")
+        tail_required = (
+            "deferred_queue_capacity", "deferred_per_call_max",
+            "deferred_budget_cycles", "deferred_enqueued_count",
+            "deferred_processed_count", "deferred_pending_count",
+            "deferred_dropped_count",
+            "deferred_pool_incomplete_count",
+            "deferred_expired_count", "deferred_cutoff_count",
+            "deferred_cutoff_start_seq", "deferred_fast_no_count",
+            "deferred_prio_unknown_count",
+            "deferred_queue_max_depth",
+            "deferred_processed_through_seq",
+            "deferred_final_adc_seq", "deferred_calls",
+            "deferred_budget_exhausted_count",
+            "deferred_max_cycles", "deferred_last_cycles",
+            "deferred_total_lo", "deferred_total_hi",
+            "deferred_max_residence_cycles",
+            "deferred_max_residence_seq_diff",
+            "deferred_capture_max_cycles",
+            "deferred_capture_last_cycles",
+        )
+        for name in tail_required:
+            if fields[name] is None:
+                corrupt(f"Mux DMA phase Diag1 v4 {name} is "
+                        "unmeasured")
+        if (fields["deferred_queue_capacity"],
+                fields["deferred_per_call_max"],
+                fields["deferred_budget_cycles"]) != (8, 2, 8000):
+            corrupt("Mux DMA phase Diag1 v4 deferred capacity / "
+                    "per-call cap / budget is inconsistent")
+        enqueued = fields["deferred_enqueued_count"]
+        processed = fields["deferred_processed_count"]
+        pending = fields["deferred_pending_count"]
+        dropped = fields["deferred_dropped_count"]
+        expired = fields["deferred_expired_count"]
+        cutoff = fields["deferred_cutoff_count"]
+        fast_no = fields["deferred_fast_no_count"]
+        v4_prio_unknown = fields["deferred_prio_unknown_count"]
+        v4_unclassified = pending + dropped + cutoff + expired
+        if enqueued != processed + pending + expired:
+            corrupt("Mux DMA phase Diag1 v4 enqueued != "
+                    "processed + pending + expired")
+        if fields["adc_isr_count"] != (fast_no + v4_prio_unknown
+                                        + cutoff + dropped
+                                        + enqueued):
+            corrupt("Mux DMA phase Diag1 v4 disposition counts "
+                    "do not sum to the ADC ISR count")
+        if fields["deferred_final_adc_seq"] != \
+                fields["adc_isr_count"]:
+            corrupt("Mux DMA phase Diag1 v4 final ADC seq "
+                    "disagrees with the ADC ISR count")
+        if fields["deferred_processed_through_seq"] > \
+                fields["deferred_final_adc_seq"]:
+            corrupt("Mux DMA phase Diag1 v4 processed-through "
+                    "seq exceeds the final ADC seq")
+        if fields["deferred_queue_max_depth"] > 8 or pending > 10:
+            corrupt("Mux DMA phase Diag1 v4 queue depth / "
+                    "pending count exceeds capacity")
+        if fields["deferred_cutoff_start_seq"] > \
+                fields["deferred_final_adc_seq"] or \
+                (cutoff > 0 and
+                 fields["deferred_cutoff_start_seq"] == 0):
+            corrupt("Mux DMA phase Diag1 v4 cutoff start seq "
+                    "is inconsistent")
+        fields["deferred_total_cycles"] = (
+            fields["deferred_total_lo"]
+            | (fields["deferred_total_hi"] << 32))
+        if fields["deferred_max_cycles"] < \
+                fields["deferred_last_cycles"] or \
+                fields["deferred_total_cycles"] < \
+                fields["deferred_max_cycles"] or \
+                fields["deferred_budget_exhausted_count"] > \
+                fields["deferred_calls"] or \
+                (processed > 0 and fields["deferred_calls"] == 0):
+            corrupt("Mux DMA phase Diag1 v4 deferred time / "
+                    "call counts are inconsistent")
+        if fields["deferred_capture_max_cycles"] < \
+                fields["deferred_capture_last_cycles"]:
+            corrupt("Mux DMA phase Diag1 v4 capture max/last "
+                    "is inconsistent")
+        if fields["adc_finalize_max_cycles"] is not None and \
+                (fields["adc_finalize_max_cycles"] !=
+                 fields["deferred_capture_max_cycles"] or
+                 fields["adc_finalize_last_cycles"] !=
+                 fields["deferred_capture_last_cycles"]):
+            corrupt("Mux DMA phase Diag1 v4 capture time "
+                    "disagrees with the prefix finalize fields")
+        # First-HT dedicated section.
+        if fields["first_ht_valid"] is None:
+            if any(fields[f"first_ht_{n}"] is not None for n in (
+                    "adc_seq", "reset_id", "start_serial",
+                    "entry_cycle", "first_t0_cycle", "exit_cycle",
+                    "t0_cycles", "core_cycles", "post_core_cycles",
+                    "inclusive_cycles", "outcome", "route",
+                    "usb_class", "capture_cycles",
+                    "deferred_cycles", "reason_mask", "processed",
+                    "period_n", "compare_k", "requested_delay_us",
+                    "prev_good_inclusive_cycles")):
+                corrupt("Mux DMA phase Diag1 v4 first-HT fields "
+                        "present without a first HT")
+        else:
+            if fields["first_ht_valid"] != 1:
+                corrupt("Mux DMA phase Diag1 v4 first-HT valid "
+                        "flag is not 1")
+            for name in ("adc_seq", "reset_id", "start_serial",
+                         "entry_cycle", "first_t0_cycle",
+                         "exit_cycle", "t0_cycles",
+                         "outcome", "route", "capture_cycles",
+                         "reason_mask", "processed", "period_n",
+                         "compare_k", "requested_delay_us"):
+                if fields[f"first_ht_{name}"] is None:
+                    corrupt(f"Mux DMA phase Diag1 v4 first-HT "
+                            f"{name} is unmeasured")
+            # Timing-invalid first HT: the section is filled
+            # but core/post_core/inclusive are all null
+            # (half-range spans are not measurements).  A
+            # partial trio is corruption.
+            ht_trio = [fields[f"first_ht_{n}"] for n in (
+                "core_cycles", "post_core_cycles",
+                "inclusive_cycles")]
+            if any(v is None for v in ht_trio) and \
+                    not all(v is None for v in ht_trio):
+                corrupt("Mux DMA phase Diag1 v4 first-HT "
+                        "timing trio is partially unmeasured")
+            if ht_trio[0] is not None and \
+                    ht_trio[0] + ht_trio[1] != ht_trio[2]:
+                corrupt("Mux DMA phase Diag1 v4 first-HT "
+                        "core+post_core disagrees with inclusive")
+            if fields["first_ht_outcome"] != 2 or \
+                    fields["first_ht_route"] != 2 or \
+                    fields["first_ht_adc_seq"] == 0 or \
+                    fields["first_ht_adc_seq"] > \
+                    fields["deferred_final_adc_seq"] or \
+                    not fields["first_ht_reason_mask"] & (1 << 1) or \
+                    fields["first_ht_reason_mask"] & ~0x1FF:
+                corrupt("Mux DMA phase Diag1 v4 first-HT "
+                        "outcome/route/seq/reason is inconsistent")
+            if fields["first_ht_processed"] not in (0, 1):
+                corrupt("Mux DMA phase Diag1 v4 first-HT "
+                        "processed flag is inconsistent")
+            if fields["first_ht_processed"] == 1:
+                if fields["first_ht_usb_class"] not in (0, 1, 2) \
+                        or fields["first_ht_deferred_cycles"] \
+                        is None:
+                    corrupt("Mux DMA phase Diag1 v4 processed "
+                            "first-HT class/deferred time is "
+                            "missing")
+            elif fields["first_ht_usb_class"] is not None or \
+                    fields["first_ht_deferred_cycles"] is not None:
+                corrupt("Mux DMA phase Diag1 v4 unprocessed "
+                        "first-HT carries a class/deferred time")
+        # Evidence extension presence mirrors evidence blocks.
+        for kind in MUX_DIAG1_EVIDENCE_KINDS:
+            ext = [fields[f"{kind}_{n}"] for n in (
+                "capture_cycles", "deferred_cycles",
+                "reason_mask", "usb_captured_count")]
+            if fields[f"{kind}_valid"] is None:
+                if any(v is not None for v in ext):
+                    corrupt(f"Mux DMA phase Diag1 v4 evidence "
+                            f"{kind} extension present without "
+                            "evidence")
+            elif any(v is None for v in ext) or \
+                    ext[3] > 16 or ext[2] & ~0x1FF:
+                corrupt(f"Mux DMA phase Diag1 v4 evidence "
+                        f"{kind} extension is inconsistent")
     if fields["diag_enabled"] != 1 or fields["allow_one_step"] != 0 \
             or fields["allow_step0_complete"] != 0 \
             or fields["profile_enabled"] != 0:
@@ -5783,13 +6019,22 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     "total / maximum is inconsistent")
         group_counts.append(count)
         group_overs.append(over)
-    if sum(group_counts) != fields["adc_isr_count"]:
+    if sum(group_counts) + v4_unclassified != \
+            fields["adc_isr_count"]:
         corrupt("Mux DMA phase Diag1 T0 yes+no+unknown does not "
                 "equal the ADC ISR count")
-    if sum(group_overs) != fields["t0_over_count"]:
+    if version >= 4:
+        if sum(group_overs) > fields["t0_over_count"] or \
+                fields["t0_over_count"] - sum(group_overs) > \
+                v4_unclassified:
+            corrupt("Mux DMA phase Diag1 T0 over-threshold "
+                    "groups are inconsistent with the "
+                    "unclassified dispositions")
+    elif sum(group_overs) != fields["t0_over_count"]:
         corrupt("Mux DMA phase Diag1 T0 over-threshold groups "
                 "do not sum to t0_over_count")
-    if fields["adc_isr_unknown"] != fields["t0_unknown_count"]:
+    if fields["adc_isr_unknown"] + v4_prio_unknown != \
+            fields["t0_unknown_count"]:
         corrupt("Mux DMA phase Diag1 unknown ISR count disagrees "
                 "with the T0 unknown group")
     if version == 1 and \
@@ -6277,8 +6522,17 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                                 if version >= 2 else None,
             "inclusive_cycles": get("inclusive_cycles")
                                 if version >= 2 else None,
-            "finalize_cycles": get("finalize_cycles")
-                               if version >= 2 else None,
+            "finalize_cycles": (get("finalize_cycles")
+                                if 2 <= version < 4 else None),
+            "capture_cycles": (fields[f"{kind}_capture_cycles"]
+                               if version >= 4 else None),
+            "deferred_cycles": (fields[f"{kind}_deferred_cycles"]
+                                if version >= 4 else None),
+            "reason_mask": (fields[f"{kind}_reason_mask"]
+                            if version >= 4 else None),
+            "usb_captured_count": (
+                fields[f"{kind}_usb_captured_count"]
+                if version >= 4 else None),
             "route": (MUX_DIAG1_ROUTE_NAMES[route_code]
                       if route_code is not None and
                       route_code < len(MUX_DIAG1_ROUTE_NAMES)
@@ -6310,7 +6564,12 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
     group_maxima = [fields[f"t0_{g}_max_cycles"] for g in groups
                     if fields[f"t0_{g}_max_cycles"] is not None]
     if evidence["max_t0"] is not None and group_maxima and \
-            evidence["max_t0"]["t0_cycles"] != max(group_maxima):
+            (evidence["max_t0"]["t0_cycles"] > max(group_maxima)
+             or (evidence["max_t0"]["t0_cycles"] !=
+                 max(group_maxima)
+                 and not (version >= 4 and
+                          (v4_unclassified > 0 or
+                           v4_prio_unknown > 0)))):
         corrupt("Mux DMA phase Diag1 max T0 evidence disagrees "
                 "with the T0 group maxima")
     if evidence["max_t0_no_usb"] is not None and \
@@ -6319,6 +6578,90 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
         corrupt("Mux DMA phase Diag1 max T0 no-USB evidence "
                 "disagrees with the no-USB group maximum")
     fields["diag1_evidence"] = evidence
+    if version >= 4:
+        fields["diag1_deferred"] = {
+            "queue_capacity": fields["deferred_queue_capacity"],
+            "per_call_max": fields["deferred_per_call_max"],
+            "budget_cycles": fields["deferred_budget_cycles"],
+            "enqueued_count": fields["deferred_enqueued_count"],
+            "processed_count": fields["deferred_processed_count"],
+            "pending_count": fields["deferred_pending_count"],
+            "unprocessed_count": fields["deferred_pending_count"],
+            "dropped_count": fields["deferred_dropped_count"],
+            "pool_incomplete_count":
+                fields["deferred_pool_incomplete_count"],
+            "expired_count": fields["deferred_expired_count"],
+            "cutoff_count": fields["deferred_cutoff_count"],
+            "cutoff_start_seq":
+                fields["deferred_cutoff_start_seq"],
+            "fast_no_count": fields["deferred_fast_no_count"],
+            "prio_unknown_count":
+                fields["deferred_prio_unknown_count"],
+            "queue_max_depth": fields["deferred_queue_max_depth"],
+            "processed_through_seq":
+                fields["deferred_processed_through_seq"],
+            "final_adc_seq": fields["deferred_final_adc_seq"],
+            "calls": fields["deferred_calls"],
+            "budget_exhausted_count":
+                fields["deferred_budget_exhausted_count"],
+            "max_cycles": fields["deferred_max_cycles"],
+            "last_cycles": fields["deferred_last_cycles"],
+            "total_cycles": fields["deferred_total_cycles"],
+            "max_residence_cycles":
+                fields["deferred_max_residence_cycles"],
+            "max_residence_seq_diff":
+                fields["deferred_max_residence_seq_diff"],
+            "capture_max_cycles":
+                fields["deferred_capture_max_cycles"],
+            "capture_last_cycles":
+                fields["deferred_capture_last_cycles"],
+            "complete": fields["deferred_pending_count"] == 0,
+        }
+        if fields["first_ht_valid"] is None:
+            fields["diag1_first_ht"] = None
+        else:
+            fields["diag1_first_ht"] = {
+                "adc_seq": fields["first_ht_adc_seq"],
+                "reset_id": fields["first_ht_reset_id"],
+                "start_serial": fields["first_ht_start_serial"],
+                "entry_cycle": fields["first_ht_entry_cycle"],
+                "first_t0_cycle":
+                    fields["first_ht_first_t0_cycle"],
+                "exit_cycle": fields["first_ht_exit_cycle"],
+                "t0_cycles": fields["first_ht_t0_cycles"],
+                "core_cycles": fields["first_ht_core_cycles"],
+                "post_core_cycles":
+                    fields["first_ht_post_core_cycles"],
+                "inclusive_cycles":
+                    fields["first_ht_inclusive_cycles"],
+                "period_overrun": (
+                    fields["first_ht_inclusive_cycles"] >= 15552
+                    if fields["first_ht_inclusive_cycles"]
+                    is not None else None),
+                "outcome": MUX_DIAG1_OUTCOME_NAMES.get(
+                    fields["first_ht_outcome"],
+                    fields["first_ht_outcome"]),
+                "route": MUX_DIAG1_ROUTE_NAMES[
+                    fields["first_ht_route"]],
+                "usb_class": (MUX_DIAG1_USB_CLASS_NAMES[
+                    fields["first_ht_usb_class"]]
+                    if fields["first_ht_usb_class"] is not None
+                    else None),
+                "capture_cycles": fields["first_ht_capture_cycles"],
+                "deferred_cycles":
+                    fields["first_ht_deferred_cycles"],
+                "reason_mask": fields["first_ht_reason_mask"],
+                "processed": bool(fields["first_ht_processed"]),
+                "period_n": fields["first_ht_period_n"],
+                "compare_k": fields["first_ht_compare_k"],
+                "requested_delay_us":
+                    fields["first_ht_requested_delay_us"],
+                "prev_good_inclusive_cycles":
+                    fields["first_ht_prev_good_inclusive_cycles"],
+            }
+    else:
+        fields["diag1_deferred"] = None
+        fields["diag1_first_ht"] = None
     return fields
 
 
@@ -6654,6 +6997,54 @@ def _print_mux_phase_diag1(result: dict):
             f"unresolved_deadline_next_start="
             f"{r['unresolved_deadline_next_start_count']}"
         )
+    if r.get("diag1_version", 1) >= 4:
+        d = r.get("diag1_deferred") or {}
+        print(
+            f"  diag1 v4 deferred enqueued={d.get('enqueued_count')} "
+            f"processed={d.get('processed_count')} "
+            f"pending/unprocessed={d.get('pending_count')} "
+            f"dropped={d.get('dropped_count')} "
+            f"pool_incomplete={d.get('pool_incomplete_count')} "
+            f"expired={d.get('expired_count')} "
+            f"cutoff={d.get('cutoff_count')} "
+            f"(from seq {d.get('cutoff_start_seq')}) "
+            f"fast_no={d.get('fast_no_count')} "
+            f"prio_unknown={d.get('prio_unknown_count')} "
+            f"max_depth={d.get('queue_max_depth')} "
+            f"processed_through={d.get('processed_through_seq')} "
+            f"final_adc_seq={d.get('final_adc_seq')} "
+            f"complete={d.get('complete')}"
+        )
+        print(
+            f"  diag1 v4 deferred time max/last/total="
+            f"{d.get('max_cycles')}/{d.get('last_cycles')}/"
+            f"{d.get('total_cycles')} calls={d.get('calls')} "
+            f"budget_exhausted={d.get('budget_exhausted_count')} "
+            f"max_residence={d.get('max_residence_cycles')}cy/"
+            f"{d.get('max_residence_seq_diff')}seq "
+            f"capture_max/last={d.get('capture_max_cycles')}/"
+            f"{d.get('capture_last_cycles')}"
+        )
+        ht = r.get("diag1_first_ht")
+        if ht is None:
+            print("  first_ht: none")
+        else:
+            print(
+                f"  first_ht adc_seq={ht['adc_seq']} "
+                f"start_serial={ht['start_serial']} "
+                f"t0={ht['t0_cycles']} core/post/inclusive="
+                f"{ht['core_cycles']}/{ht['post_core_cycles']}/"
+                f"{ht['inclusive_cycles']} "
+                f"period_overrun={ht['period_overrun']} "
+                f"outcome={ht['outcome']} route={ht['route']} "
+                f"class={ht['usb_class']} "
+                f"capture={ht['capture_cycles']} "
+                f"deferred={ht['deferred_cycles']} "
+                f"reason_mask=0x{ht['reason_mask']:03X} "
+                f"processed={ht['processed']} "
+                f"N/K={ht['period_n']}/{ht['compare_k']} "
+                f"requested={ht['requested_delay_us']}us"
+            )
     for kind in MUX_DIAG1_EVIDENCE_KINDS:
         ev = r["diag1_evidence"][kind]
         if ev is None:

@@ -3949,11 +3949,14 @@ bool mux_dma_command_phase_snapshot(uint32_t current_start_serial,
       continue;
     }
 #if HMK_MUX_DMA_USB_DIAG
-    // Diag1 has two more writers (USB handlers, ADC finalize)
-    // with their own sequence counters; the same generation
-    // freeze requires all three sequences even and unchanged.
-    // No writer ever touches another writer's counter, and
-    // USB never waits for this reader.
+    // Diag1 has more writers (USB handlers, ADC capture,
+    // main-loop deferred correlation) with their own sequence
+    // counters; the same generation freeze requires the ADC
+    // and USB sequences even and unchanged and the deferred
+    // sequence even (deferred and OP8 share the main loop, so
+    // it cannot advance during assembly).  No writer ever
+    // touches another writer's counter, and USB never waits
+    // for this reader.
     uint32_t diag_adc_seq_before = 0u;
     uint32_t diag_usb_seq_before = 0u;
     if (!mux_diag1_snapshot_seqs(&diag_adc_seq_before,
