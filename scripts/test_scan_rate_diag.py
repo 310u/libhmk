@@ -3619,6 +3619,14 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
             (name.startswith("path_") and not name.startswith("path_tail_mask_") and
              not name.endswith(("_count",
                                 "_over_period_count"))))
+    if version >= 6:
+        unobserved.update(
+            name for name in names
+            if name.startswith("occ_") or
+            (name.startswith("post_a2_") and
+             name != "post_a2_enabled") or
+            (name.startswith("primary_relation_") and
+             name != "primary_relation_state"))
     if evidence:
         fields.update(
             usb_hs_count=1, usb_total_count=1, usb_max_cycles=1700,
@@ -3761,6 +3769,11 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
             len(scan_rate_diag.MUX_PHASE_DIAG1_V4_FIELDS),
             len(scan_rate_diag.MUX_PHASE_DIAG1_V5_TAIL_FIELDS),
             [0, 0, 0, 0], "path_tail_mask_"))
+    if version >= 6:
+        segments.append((
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V5_FIELDS),
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V6_TAIL_FIELDS),
+            [0] * 9, "fix7_tail_mask_"))
     for index, name in enumerate(names):
         if name in unobserved:
             continue
@@ -3797,6 +3810,11 @@ def mux_phase_diag1_v4_record_bytes(evidence=False, **overrides):
 def mux_phase_diag1_v5_record_bytes(evidence=False, **overrides):
     return mux_phase_diag1_v2_record_bytes(
         evidence=evidence, version=5, **overrides)
+
+
+def mux_phase_diag1_v6_record_bytes(evidence=False, **overrides):
+    return mux_phase_diag1_v2_record_bytes(
+        evidence=evidence, version=6, **overrides)
 
 
 class FakeMuxPhaseDevice:
@@ -4980,10 +4998,23 @@ int main(void) {
             scan_rate_diag.MUX_PHASE_DIAG1_V4_PAGE_COUNT, 111)
         # Fix6 v5 anchors: 100-field tail after the v4 prefix.
         self.assertEqual(
-            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1393)
-        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 5572)
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V5_FIELDS), 1393)
         self.assertEqual(
-            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 119)
+            scan_rate_diag.MUX_PHASE_DIAG1_V5_BYTES, 5572)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_V5_PAGE_COUNT, 119)
+        # Fix7 v6 anchors: 267-field tail after the v5 prefix;
+        # max page index 141 fits the u16LE comm spec.
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1660)
+        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 6640)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 142)
+        self.assertLess(
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT - 1, 65536)
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V6_TAIL_FIELDS),
+            267)
         self.assertEqual(
             len(scan_rate_diag.MUX_PHASE_DIAG1_V5_TAIL_FIELDS),
             100)
@@ -4998,6 +5029,11 @@ int main(void) {
         self.assertEqual(fields[1297], "path_startup_ht_count")
         self.assertEqual(fields[1392],
                          "event_primary_fault_entry_cycle")
+        self.assertEqual(fields[1393], "fix7_tail_mask_0")
+        self.assertEqual(
+            fields[1659],
+            "post_a2_secondary_fault_max_entry_to_a3_"
+            "next_entry_interval")
         self.assertEqual(
             len(scan_rate_diag.MUX_DIAG1_EVIDENCE_HEADER_FIELDS), 75)
         header = os.path.join(
@@ -5007,7 +5043,8 @@ int main(void) {
             text = f.read()
         self.assertIn("MUX_DIAG1_FIELDS = 1222", text)
         self.assertIn("MUX_DIAG1_VALID_MASKS 39", text)
-        self.assertIn("MUX_DIAG1_VERSION 5", text)
+        self.assertIn("MUX_DIAG1_VERSION 6", text)
+        self.assertIn("MUX_DIAG1_V6_TAIL_FIELDS 267", text)
         self.assertIn("MUX_DIAG1_V5_TAIL_FIELDS 100", text)
         self.assertIn("MUX_DIAG1_V4_TAIL_FIELDS 71", text)
         mux_header = os.path.join(
@@ -5145,6 +5182,306 @@ int main(void) {
                 mux_phase_diag1_v5_record_bytes(
                     evidence=True, **bad), info)
 
+    def test_phase_diag1_fix7_event_semantics(self):
+        # F7-4: one-side corruptions name event+field.
+        base = {}
+        for name, value in (
+                ("valid", 1), ("start_serial", 2),
+                ("reset_id", 2), ("adc_seq", 10), ("path", 3),
+                ("reason_mask", 0x20), ("disposition", 4),
+                ("t0_cycles", 274), ("core_cycles", 6000),
+                ("capture_cycles", 100),
+                ("post_core_cycles", 900),
+                ("inclusive_cycles", 6900),
+                ("next_entry_interval", 15552),
+                ("next_state", 1), ("entry_cycle", 100000)):
+            base[f"event_normal_max_{name}"] = value
+        base["_observed"] = set(base)
+        for version, builder in (
+                (5, mux_phase_diag1_v5_record_bytes),
+                (6, mux_phase_diag1_v6_record_bytes)):
+            info = {"snapshot_id": 5, "reset_id": 2,
+                    "version": version}
+            record = scan_rate_diag.parse_mux_phase_diag1_record(
+                builder(evidence=True, **base), info)
+            self.assertEqual(
+                record["diag1_events"]["normal_max"]["path"],
+                "normal_detailed")
+            for field, value in (("reset_id", 99), ("path", 4)):
+                bad = dict(base)
+                bad[f"event_normal_max_{field}"] = value
+                with self.assertRaises(
+                        scan_rate_diag.ProfileError) as ctx:
+                    scan_rate_diag.parse_mux_phase_diag1_record(
+                        builder(evidence=True, **bad), info)
+                self.assertIn("normal_max", str(ctx.exception))
+                self.assertIn(field, str(ctx.exception))
+        # Dedicated HT kind checks in v6.
+        occ = {}
+        for name, value in (
+                ("valid", 1), ("timing_valid", 1),
+                ("capture_valid", 1), ("start_serial", 2),
+                ("reset_id", 2), ("adc_seq", 1), ("path", 0),
+                ("reason_mask", 0x10), ("disposition", 5),
+                ("t0_cycles", 260), ("core_cycles", 6000),
+                ("capture_cycles", 100),
+                ("post_core_cycles", 900),
+                ("inclusive_cycles", 6900),
+                ("next_state", 0), ("entry_cycle", 100000)):
+            occ[f"occ_startup_ht_{name}"] = value
+        occ["_observed"] = set(occ)
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 6}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v6_record_bytes(
+                evidence=True, **occ), info)
+        self.assertEqual(
+            record["diag1_events"]["startup_ht"]["path"],
+            "startup_ht")
+        for field, value in (("reset_id", 99), ("path", 1)):
+            bad = dict(occ)
+            bad[f"occ_startup_ht_{field}"] = value
+            with self.assertRaises(
+                    scan_rate_diag.ProfileError) as ctx:
+                scan_rate_diag.parse_mux_phase_diag1_record(
+                    mux_phase_diag1_v6_record_bytes(
+                        evidence=True, **bad), info)
+            self.assertIn("startup_ht", str(ctx.exception))
+            self.assertIn(field, str(ctx.exception))
+
+    def test_phase_diag1_fix7_path_validity(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 6}
+        # All-invalid startup HT: max inclusive null, capture
+        # 100 kept, overrun evidence unmeasured.
+        overrides = {
+            "path_startup_ht_count": 1,
+            "path_startup_ht_inclusive_invalid_count": 1,
+            "path_startup_ht_capture_valid_count": 1,
+            "path_startup_ht_max_capture_cycles": 100,
+            "path_startup_ht_max_capture_seq": 1,
+            "_observed": {
+                "path_startup_ht_max_capture_cycles",
+                "path_startup_ht_max_capture_seq"},
+        }
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v6_record_bytes(
+                evidence=True, **overrides), info)
+        path = record["diag1_paths"]["startup_ht"]
+        self.assertIsNone(path["max_inclusive_cycles"])
+        self.assertIsNone(path["max_inclusive_seq"])
+        self.assertEqual(path["max_capture_cycles"], 100)
+        self.assertEqual(path["overrun_evidence"], "unmeasured")
+        # Invalid -> valid 0 at seq 0.
+        overrides.update(
+            path_startup_ht_count=2,
+            path_startup_ht_inclusive_valid_count=1,
+            path_startup_ht_capture_valid_count=2,
+            path_startup_ht_max_inclusive_cycles=0,
+            path_startup_ht_max_inclusive_seq=0)
+        overrides["_observed"] |= {
+            "path_startup_ht_max_inclusive_cycles",
+            "path_startup_ht_max_inclusive_seq"}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v6_record_bytes(
+                evidence=True, **overrides), info)
+        path = record["diag1_paths"]["startup_ht"]
+        self.assertEqual(path["max_inclusive_cycles"], 0)
+        self.assertEqual(path["max_inclusive_seq"], 0)
+        # One-side masked max pair is corruption.
+        bad = dict(overrides)
+        bad["_unobserved"] = {
+            "path_startup_ht_max_inclusive_seq"}
+        bad["_observed"] = set(overrides["_observed"]) - {
+            "path_startup_ht_max_inclusive_seq"}
+        with self.assertRaises(
+                scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_mux_phase_diag1_record(
+                mux_phase_diag1_v6_record_bytes(
+                    evidence=True, **bad), info)
+        self.assertIn("max_inclusive", str(ctx.exception))
+        # Count mismatch in validity sums is corruption.
+        bad = dict(overrides)
+        bad["path_startup_ht_inclusive_invalid_count"] = 2
+        with self.assertRaises(scan_rate_diag.ProfileError):
+            scan_rate_diag.parse_mux_phase_diag1_record(
+                mux_phase_diag1_v6_record_bytes(
+                    evidence=True, **bad), info)
+        # Old v5 0/0 is not inferred invalid.
+        info5 = {"snapshot_id": 5, "reset_id": 2, "version": 5}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v5_record_bytes(
+                evidence=True,
+                path_startup_ht_count=1,
+                path_startup_ht_max_inclusive_cycles=0,
+                path_startup_ht_max_inclusive_seq=0,
+                path_startup_ht_max_capture_cycles=100,
+                path_startup_ht_max_capture_seq=1,
+                _observed={
+                    "path_startup_ht_max_inclusive_cycles",
+                    "path_startup_ht_max_inclusive_seq",
+                    "path_startup_ht_max_capture_cycles",
+                    "path_startup_ht_max_capture_seq"}),
+            info5)
+        path = record["diag1_paths"]["startup_ht"]
+        self.assertEqual(path["max_inclusive_cycles"], 0)
+        self.assertEqual(
+            path["max_validity_status"],
+            "unknown_old_v5_no_validity_counts")
+
+    def test_phase_diag1_fix7_long_retained_first_ht(self):
+        ht = {
+            "first_ht_valid": 1, "first_ht_adc_seq": 1,
+            "first_ht_reset_id": 2, "first_ht_start_serial": 2,
+            "first_ht_entry_cycle": 1000,
+            "first_ht_first_t0_cycle": 1253,
+            "first_ht_exit_cycle": 10936,
+            "first_ht_t0_cycles": 253,
+            "first_ht_core_cycles": 9936,
+            "first_ht_post_core_cycles": 900,
+            "first_ht_inclusive_cycles": 10836,
+            "first_ht_outcome": 2, "first_ht_route": 2,
+            "first_ht_capture_cycles": 700,
+            "first_ht_reason_mask": 0x1A,
+            "first_ht_processed": 0,
+            "first_ht_period_n": 1944,
+            "first_ht_compare_k": 540,
+            "first_ht_requested_delay_us": 2,
+            "_observed": {
+                "first_ht_valid", "first_ht_adc_seq",
+                "first_ht_reset_id", "first_ht_start_serial",
+                "first_ht_entry_cycle", "first_ht_first_t0_cycle",
+                "first_ht_exit_cycle", "first_ht_t0_cycles",
+                "first_ht_core_cycles", "first_ht_post_core_cycles",
+                "first_ht_inclusive_cycles", "first_ht_outcome",
+                "first_ht_route", "first_ht_capture_cycles",
+                "first_ht_reason_mask", "first_ht_processed",
+                "first_ht_period_n", "first_ht_compare_k",
+                "first_ht_requested_delay_us"},
+        }
+
+        def total_overrides(total):
+            return {
+                "adc_isr_count": total,
+                "t0_no_usb_count": (total - 1) & 0xFFFFFFFF,
+                "t0_no_usb_total_lo":
+                    ((total - 1) * 300) & 0xFFFFFFFF,
+                "t0_no_usb_total_hi":
+                    ((total - 1) * 300) >> 32 & 0xFFFFFFFF,
+                "adc_inclusive_max_adc_seq": total,
+                "adc_route_normal_count": total,
+                "deferred_final_adc_seq": total,
+                "deferred_fast_no_count":
+                    (total - 1) & 0xFFFFFFFF,
+                "deferred_processed_through_seq": total,
+                "first_t0_over_adc_seq": total,
+                "max_t0_adc_seq": total,
+            }
+
+        for version, builder in (
+                (4, mux_phase_diag1_v4_record_bytes),
+                (5, mux_phase_diag1_v5_record_bytes),
+                (6, mux_phase_diag1_v6_record_bytes)):
+            info = {"snapshot_id": 5, "reset_id": 2,
+                    "version": version}
+            for total in (0x7FFFFFFF, 0x80000000,
+                          0x80000001, 0xFFFFFFFF):
+                record = \
+                    scan_rate_diag.parse_mux_phase_diag1_record(
+                        builder(evidence=True, **ht,
+                                **total_overrides(total)),
+                        info)
+                self.assertEqual(
+                    record["diag1_first_ht"]["adc_seq"], 1)
+                self.assertEqual(
+                    record["diag1_first_ht"]
+                    ["seq_distance_mod_2_32"], total - 1)
+            # Count mismatch still rejected.
+            bad = dict(ht)
+            bad.update(total_overrides(0x80000001))
+            bad["deferred_fast_no_count"] = 12345
+            with self.assertRaises(
+                    scan_rate_diag.ProfileError):
+                scan_rate_diag.parse_mux_phase_diag1_record(
+                    builder(evidence=True, **bad), info)
+        # v4 forbidden seq 0 / seq after final; v5 seq 0 real
+        # and M->0->1 / full-turn retained simulation.
+        info4 = {"snapshot_id": 5, "reset_id": 2, "version": 4}
+        for seq, total in ((0, 10), (11, 10)):
+            bad = dict(ht)
+            bad["first_ht_adc_seq"] = seq
+            bad.update(total_overrides(total))
+            with self.assertRaises(
+                    scan_rate_diag.ProfileError):
+                scan_rate_diag.parse_mux_phase_diag1_record(
+                    mux_phase_diag1_v4_record_bytes(
+                        evidence=True, **bad), info4)
+        info5 = {"snapshot_id": 5, "reset_id": 2, "version": 5}
+        for seq, total in ((0, 1), (0xFFFFFFFF, 1), (1, 1)):
+            good = dict(ht)
+            good["first_ht_adc_seq"] = seq
+            good.update(total_overrides(total))
+            record = scan_rate_diag.parse_mux_phase_diag1_record(
+                mux_phase_diag1_v5_record_bytes(
+                    evidence=True, **good), info5)
+            self.assertEqual(
+                record["diag1_first_ht"]["seq_order_status"],
+                "modulo_unknown_full_turn")
+
+    def test_phase_diag1_fix7_post_a2_synthetic(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 6}
+        overrides = {"post_a2_enabled": 1}
+        observed = set()
+        for path in scan_rate_diag.MUX_DIAG1_PATH_NAMES:
+            for name in ("count", "invalid_count",
+                         "missing_count", "over_period_count"):
+                overrides[f"post_a2_{path}_{name}"] = 0
+                observed.add(f"post_a2_{path}_{name}")
+        overrides.update(
+            post_a2_normal_fast_no_count=1,
+            post_a2_normal_fast_no_max_post_a2_cycles=321,
+            post_a2_normal_fast_no_max_post_a2_seq=7,
+            post_a2_normal_fast_no_max_entry_to_a3_cycles=7221,
+            post_a2_normal_fast_no_max_entry_to_a3_seq=7)
+        observed |= {
+            "post_a2_normal_fast_no_max_post_a2_cycles",
+            "post_a2_normal_fast_no_max_post_a2_seq",
+            "post_a2_normal_fast_no_max_entry_to_a3_cycles",
+            "post_a2_normal_fast_no_max_entry_to_a3_seq"}
+        for record_name in ("max_inclusive", "max_entry_to_a3"):
+            prefix = f"post_a2_normal_fast_no_{record_name}_"
+            for name, value in (
+                    ("valid", 1), ("reset_id", 2),
+                    ("start_serial", 2), ("adc_seq", 7),
+                    ("inclusive_cycles", 6900),
+                    ("post_a2_cycles", 321),
+                    ("entry_to_a3_cycles", 7221),
+                    ("remaining_cycles", 8331),
+                    ("next_entry_interval", 15552)):
+                overrides[prefix + name] = value
+                observed.add(prefix + name)
+        overrides["_observed"] = observed
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v6_record_bytes(
+                evidence=True, **overrides), info)
+        post = record["diag1_post_a2"]
+        self.assertTrue(post["enabled"])
+        entry = post["paths"]["normal_fast_no"]
+        self.assertEqual(entry["max_post_a2_cycles"], 321)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["remaining_cycles"], 8331)
+        self.assertEqual(
+            entry["return_margin_status"],
+            "pending_unmeasured_post_a3")
+        # One-side corrupt remaining_cycles names the field.
+        bad = dict(overrides)
+        bad["post_a2_normal_fast_no_max_entry_to_a3_"
+            "remaining_cycles"] = 1
+        with self.assertRaises(
+                scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_mux_phase_diag1_record(
+                mux_phase_diag1_v6_record_bytes(
+                    evidence=True, **bad), info)
+        self.assertIn("remaining_cycles", str(ctx.exception))
+
     def test_phase_diag1_unknown_version_unsupported(self):
         features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
                     | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
@@ -5154,7 +5491,7 @@ int main(void) {
             ext="ok", retry="ok", b13="ok", diag1="ok",
             b13_record=mux_phase_b13_record_bytes(profile=False),
             b13_profile=0, query_features=features,
-            diag1_version=6)
+            diag1_version=7)
         with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
             scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(ctx.exception.reason,

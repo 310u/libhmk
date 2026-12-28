@@ -307,7 +307,7 @@ jobs:
           for suffix in hw dma hw_dma hw_profile hw_dma_profile \
               hw_dma_lite_irq hw_dma_lite_fg hw_dma_lite \
               hw_dma_audit hw_dma_mux hw_dma_mux_profile hw_dma_mux_onestep \
-              hw_dma_mux_diag1; do
+              hw_dma_mux_diag1 hw_dma_mux_diag1_post_a2; do
             env="mochiko40he_matrix_16k_${suffix}"
             staging=".pio/artifacts/${env}"
             mkdir -p "$staging"
@@ -333,6 +333,7 @@ jobs:
               hw_dma_mux_profile) identifier=C1-P; dma_stride=n/a; fg_stride=n/a ;;
               hw_dma_mux_onestep) identifier=C1-B2; dma_stride=n/a; fg_stride=n/a ;;
               hw_dma_mux_diag1) identifier=D01; dma_stride=n/a; fg_stride=n/a ;;
+              hw_dma_mux_diag1_post_a2) identifier=D01-ON; dma_stride=n/a; fg_stride=n/a ;;
               *) echo "unknown matrix 16k suffix: $suffix" >&2; exit 1 ;;
             esac
             {
@@ -513,6 +514,20 @@ jobs:
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1/SHA256SUMS
             .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1/build-info.txt
 
+      # Fix7 F7-5 post-a2 measurement build (D01-ON):
+      # separate diagnostic artifact, excluded from release.
+      - name: Archive Matrix 16k HW+DMA Mux Diag1 Post-A2 Diagnostic Artifact
+        if: matrix.keyboard == 'mochiko40he'
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-mochiko40he-matrix-16k-hw-dma-mux-diag1-post-a2-diagnostic
+          if-no-files-found: error
+          path: |
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2.bin
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2.elf
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2/SHA256SUMS
+            .pio/artifacts/mochiko40he_matrix_16k_hw_dma_mux_diag1_post_a2/build-info.txt
+
   release:
     name: Create Releast Draft
     if: github.ref_type == 'tag'
@@ -538,7 +553,8 @@ jobs:
             firmware-mochiko40he-matrix-16k-hw-dma-lite \
             firmware-mochiko40he-matrix-16k-hw-dma-mux-profile \
             firmware-mochiko40he-matrix-16k-hw-dma-mux-onestep-experiment \
-            firmware-mochiko40he-matrix-16k-hw-dma-mux-diag1-diagnostic
+            firmware-mochiko40he-matrix-16k-hw-dma-mux-diag1-diagnostic \
+            firmware-mochiko40he-matrix-16k-hw-dma-mux-diag1-post-a2-diagnostic
           zip -r firmware.zip firmware-*
 
       - name: Create Release Draft

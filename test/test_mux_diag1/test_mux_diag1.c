@@ -133,6 +133,8 @@ static void finalize_finish(mux_diag1_adc_input_t *input,
   mux_diag1_adc_finalize(input, result);
   mux_diag1_adc_finish(input, result, input->exit_cycle + post_core,
                        50u);
+  // Native env is the post-a2 ON build: a3 = a2 + 321.
+  mux_diag1_post_a2_finish(input->exit_cycle + post_core + 321u);
   const uint32_t disposition = result->disposition;
   mux_diag1_deferred_drain(NULL);
   if (disposition == MUX_DIAG1_DISP_QUEUED ||
@@ -156,6 +158,7 @@ static void capture_only(mux_diag1_adc_input_t *input,
   mux_diag1_adc_finalize(input, result);
   mux_diag1_adc_finish(input, result, input->exit_cycle + post_core,
                        50u);
+  mux_diag1_post_a2_finish(input->exit_cycle + post_core + 321u);
 }
 
 // V4 tail offsets (see scan_rate_diag.py tail field order).
@@ -177,8 +180,33 @@ static bool tail_present(const uint32_t *fields, uint32_t offset) {
   return (tail[offset / 32u] & (1u << (offset % 32u))) != 0u;
 }
 
+// Fix7 v6 tail offsets: 9 masks, 10 header, occ 4x17,
+// path validity 6x4, post agg 6x8, post records 6x2x9.
+enum {
+  V6_POST_ENABLED = 9,
+  V6_RESTART_REPLACEMENTS = 10,
+  V6_RELATION_STATE = 11,
+  V6_RELATION_INTERVENING = 12,
+  V6_RELATION_GENERATION = 13,
+  V6_RELATION_PREV_PATH = 14,
+  V6_RELATION_PREV_SEQ = 15,
+  V6_OCC = 19,
+  V6_PATH_VALIDITY = 19 + 4 * 17,
+  V6_POST_AGG = 19 + 4 * 17 + 6 * 4,
+  V6_POST_RECORD = 19 + 4 * 17 + 6 * 4 + 6 * 8,
+};
+static bool v6_present(const uint32_t *fields, uint32_t offset) {
+  const uint32_t *tail = &fields[MUX_DIAG1_F_V6_TAIL];
+  return (tail[offset / 32u] & (1u << (offset % 32u))) != 0u;
+}
+static uint32_t v6_field(const uint32_t *fields, uint32_t offset) {
+  return fields[MUX_DIAG1_F_V6_TAIL + offset];
+}
+
 static uint32_t fields_buf[MUX_DIAG1_FIELDS];
 
+static uint32_t assemble_reset_id = 2u;
+static uint32_t assemble_start_serial = 2u;
 static const uint32_t *assemble_fields(void) {
   const mux_diag1_config_t config = {
       .hclk_hz = 216000000u,
@@ -191,7 +219,8 @@ static const uint32_t *assemble_fields(void) {
       .requested_delay_us = 2u,
       .clock_valid = true,
   };
-  mux_diag1_assemble(7u, 2u, 2u, &config);
+  mux_diag1_assemble(7u, assemble_reset_id,
+                     assemble_start_serial, &config);
   mux_diag1_publish_snapshot(7u);
   uint8_t payload[MUX_DMA_PAYLOAD_BYTES];
   TEST_ASSERT_TRUE(mux_diag1_command_snapshot(payload));
@@ -2887,6 +2916,416 @@ static void test_fix6_valid_attempts_only(void) {
       2000u, fields[MUX_DIAG1_F_MAX_T0_VALID + 75u]);
 }
 
+// Fix7 F7-1 derived scenario: M-1 startup HT (serial 1),
+// M normal (serial 1), 0 restart HT (serial 2), 1 primary
+// fault (serial 2).  The normal next-entry interval stays
+// M->0; the fault relation is intervening + generation
+// change, and startup/restart HT are separate slots.
+static void test_fix7_restart_intervening_rollover(void) {
+  mux_diag1_test_arm_adc_rollover(SEQ_M - 2u);
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input = make_input(100000u, 260u);
+  input.start_serial = 1u;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u); // seq M-1 startup
+  input = make_input(115552u, 260u);
+  input.start_serial = 1u;
+  capture_only(&input, &result, 900u); // seq M normal
+  input = make_input(131104u, 260u);
+  input.start_serial = 2u;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u); // seq 0 restart
+  input = make_input(146656u, 260u);
+  input.start_serial = 2u;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
+  capture_only(&input, &result, 900u); // seq 1 primary
+  input = make_input(162208u, 260u);
+  input.start_serial = 2u;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_AFTER;
+  capture_only(&input, &result, 900u); // secondary: no update
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  // Startup occ: seq M-1 serial 1; restart occ: seq 0 s2.
+  TEST_ASSERT_EQUAL_UINT32(
+      SEQ_M - 1u, v6_field(fields, V6_OCC + 0u * 17u + 5u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 0u * 17u + 3u));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_OCC + 1u * 17u + 5u));
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, v6_field(fields, V6_OCC + 1u * 17u + 3u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 1u * 17u + 6u)); // path
+  // Normal-before occ: seq M, next interval 15552 imm.
+  TEST_ASSERT_EQUAL_UINT32(
+      SEQ_M, v6_field(fields, V6_OCC + 2u * 17u + 5u));
+  TEST_ASSERT_EQUAL_UINT32(
+      15552u, v6_field(fields, V6_OCC + 2u * 17u + 14u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 2u * 17u + 15u));
+  // Primary occ seq 1 (secondary did not overwrite).
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 3u * 17u + 5u));
+  // Relation: intervening, count 1, generation change,
+  // previous event restart HT seq 0.
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PRIMARY_RELATION_INTERVENING,
+      v6_field(fields, V6_RELATION_STATE));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_RELATION_INTERVENING));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_RELATION_GENERATION));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PATH_RESTART_HT,
+      v6_field(fields, V6_RELATION_PREV_PATH));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RELATION_PREV_SEQ));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RESTART_REPLACEMENTS));
+}
+
+static void feed_primary(uint32_t entry) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input = make_input(entry, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
+  capture_only(&input, &result, 900u);
+}
+
+static void test_fix7_relation_cases(void) {
+  mux_diag1_adc_result_t result;
+  // No preceding normal.
+  feed_primary(100000u);
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PRIMARY_RELATION_NO_PRECEDING_NORMAL,
+      v6_field(fields, V6_RELATION_STATE));
+  TEST_ASSERT_FALSE(v6_present(fields, V6_OCC + 2u * 17u));
+  TEST_ASSERT_FALSE(
+      v6_present(fields, V6_RELATION_INTERVENING));
+
+  // Normal -> primary immediate, entry interval 17512.
+  setup_diag();
+  mux_diag1_adc_input_t input = make_input(100000u, 274u);
+  capture_only(&input, &result, 5803u);
+  feed_primary(117512u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PRIMARY_RELATION_IMMEDIATE,
+      v6_field(fields, V6_RELATION_STATE));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RELATION_INTERVENING));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RELATION_GENERATION));
+  TEST_ASSERT_EQUAL_UINT32(
+      17512u, v6_field(fields, V6_OCC + 2u * 17u + 14u));
+
+  // Normal -> timing-invalid HT -> primary: intervening,
+  // previous timing_valid 0, no generation change.
+  setup_diag();
+  input = make_input(100000u, 260u);
+  capture_only(&input, &result, 900u);
+  input = make_input(115552u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result, input.entry_cycle - 1u,
+                       100u);
+  mux_diag1_post_a2_finish(input.entry_cycle + 1000u);
+  feed_primary(131104u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PRIMARY_RELATION_INTERVENING,
+      v6_field(fields, V6_RELATION_STATE));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_RELATION_INTERVENING));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RELATION_GENERATION));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PATH_STARTUP_HT,
+      v6_field(fields, V6_RELATION_PREV_PATH));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_RELATION_PREV_PATH + 4u));
+  // Startup occ identity kept, timing fields masked.
+  TEST_ASSERT_TRUE(v6_present(fields, V6_OCC));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_OCC + 1u)); // timing_valid
+  TEST_ASSERT_FALSE(v6_present(fields, V6_OCC + 13u));
+  TEST_ASSERT_EQUAL_UINT32(
+      100u, v6_field(fields, V6_OCC + 11u)); // capture
+
+  // Multiple restarts: startup fixed, restart slot is the
+  // first HT of the latest serial, replacements counted.
+  setup_diag();
+  const uint32_t serials[5] = {1u, 2u, 2u, 3u, 4u};
+  for (uint32_t i = 0u; i < 5u; i++) {
+    input = make_input(100000u + i * 15552u, 260u);
+    input.start_serial = serials[i];
+    input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+    capture_only(&input, &result, 900u);
+  }
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 3u)); // startup serial
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_OCC + 5u)); // startup seq
+  TEST_ASSERT_EQUAL_UINT32(
+      4u, v6_field(fields, V6_OCC + 17u + 3u));
+  TEST_ASSERT_EQUAL_UINT32(
+      5u, v6_field(fields, V6_OCC + 17u + 5u));
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, v6_field(fields, V6_RESTART_REPLACEMENTS));
+
+  // RESET: no carryover of HT/normal/relation records.
+  setup_diag();
+  input = make_input(100000u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u);
+  input = make_input(115552u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_note_reset();
+  input = make_input(200000u, 260u);
+  input.reset_id = 3u;
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  assemble_reset_id = 3u;
+  fields = assemble_fields();
+  assemble_reset_id = 2u;
+  TEST_ASSERT_FALSE(v6_present(fields, V6_OCC));
+  TEST_ASSERT_FALSE(v6_present(fields, V6_OCC + 2u * 17u));
+  TEST_ASSERT_EQUAL_UINT32(
+      MUX_DIAG1_PRIMARY_RELATION_NO_PRECEDING_NORMAL,
+      v6_field(fields, V6_RELATION_STATE));
+}
+
+// Fix7 F7-2 path max validity.
+static void test_fix7_path_validity(void) {
+  mux_diag1_adc_result_t result;
+  // All-invalid startup HT: count 1, inclusive max null,
+  // capture 100 with its seq.
+  mux_diag1_adc_input_t input = make_input(100000u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result, input.entry_cycle - 1u,
+                       100u);
+  mux_diag1_post_a2_finish(input.entry_cycle + 1000u);
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *v5 = &fields[MUX_DIAG1_F_V5_TAIL];
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u]); // startup count
+  TEST_ASSERT_FALSE(
+      (v5[0u] & (1u << 5u)) != 0u); // max_inc masked
+  TEST_ASSERT_EQUAL_UINT32(100u, v5[4u + 3u]); // max capture
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u + 4u]);   // capture seq
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_PATH_VALIDITY + 0u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_PATH_VALIDITY + 1u));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_PATH_VALIDITY + 2u));
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_PATH_VALIDITY + 3u));
+
+  // Invalid -> valid 0 at seq 0 (normal_fast_no), then
+  // valid -> invalid keeps the max; tie keeps first seq.
+  setup_diag();
+  input = make_input(50000u, 260u);
+  capture_only(&input, &result, 900u); // generation warmup
+  mux_diag1_test_arm_adc_rollover(SEQ_M - 1u);
+  input = make_input(100000u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result, input.entry_cycle - 1u,
+                       100u); // seq M invalid
+  mux_diag1_post_a2_finish(input.entry_cycle + 1000u);
+  input = make_input(115552u, 0u);
+  input.exit_cycle = input.entry_cycle;
+  mux_diag1_adc_finalize(&input, &result);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.adc_seq);
+  mux_diag1_adc_finish(&input, &result, input.entry_cycle, 0u);
+  mux_diag1_post_a2_finish(input.entry_cycle + 10u);
+  input = make_input(131104u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result, input.entry_cycle - 1u,
+                       50u); // invalid again
+  mux_diag1_post_a2_finish(input.entry_cycle + 1000u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  v5 = &fields[MUX_DIAG1_F_V5_TAIL];
+  const uint32_t fast = 4u + 2u * 6u;
+  TEST_ASSERT_EQUAL_UINT32(3u, v5[fast]);
+  TEST_ASSERT_EQUAL_UINT32(0u, v5[fast + 1u]); // max inc 0
+  TEST_ASSERT_EQUAL_UINT32(0u, v5[fast + 2u]); // seq 0
+  TEST_ASSERT_EQUAL_UINT32(100u, v5[fast + 3u]);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_PATH_VALIDITY + 2u * 4u));
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, v6_field(fields, V6_PATH_VALIDITY + 2u * 4u + 1u));
+
+  // Tie: first seq kept.  DWT rollover entry near M.
+  setup_diag();
+  input = make_input(50000u, 260u);
+  capture_only(&input, &result, 900u); // generation warmup
+  input = make_input(0xFFFFFFF0u, 260u);
+  capture_only(&input, &result, 900u);
+  input = make_input(20000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  v5 = &fields[MUX_DIAG1_F_V5_TAIL];
+  TEST_ASSERT_EQUAL_UINT32(6900u, v5[fast + 1u]);
+  TEST_ASSERT_EQUAL_UINT32(2u, v5[fast + 2u]);
+
+  // Count rollover does not lose max validity.
+  setup_diag();
+  input = make_input(50000u, 260u);
+  capture_only(&input, &result, 900u); // generation warmup
+  mux_diag1_test_arm_path_count(MUX_DIAG1_PATH_NORMAL_FAST_NO,
+                                SEQ_M, SEQ_M, 0u, SEQ_M, 0u);
+  input = make_input(100000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  v5 = &fields[MUX_DIAG1_F_V5_TAIL];
+  TEST_ASSERT_EQUAL_UINT32(0u, v5[fast]); // count wrapped
+  TEST_ASSERT_EQUAL_UINT32(6900u, v5[fast + 1u]);
+  TEST_ASSERT_EQUAL_UINT32(2u, v5[fast + 2u]);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, v6_field(fields, V6_PATH_VALIDITY + 2u * 4u));
+}
+
+// Fix7 F7-5 post-a2 aggregates/records (native ON build).
+static bool post_hook_saw_odd;
+static bool post_hook_reset;
+static void post_write_hook(uint32_t point) {
+  if (point != MUX_DIAG1_TEST_HOOK_POST_A2_WRITE) {
+    return;
+  }
+  uint32_t adc_seq = 0u;
+  uint32_t usb_seq = 0u;
+  post_hook_saw_odd =
+      !mux_diag1_snapshot_seqs(&adc_seq, &usb_seq);
+  if (post_hook_reset) {
+    mux_diag1_note_reset();
+  }
+}
+
+static void test_fix7_post_a2_records(void) {
+  mux_diag1_adc_result_t result;
+  // Normal 1: inclusive 10000, post 100 (max inclusive).
+  mux_diag1_adc_input_t input = make_input(100000u, 2000u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 4000u, 50u);
+  mux_diag1_post_a2_finish(input.exit_cycle + 4100u);
+  // Normal 2: inclusive 6900, post 5000 (max entry_to_a3).
+  input = make_input(120000u, 2100u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 900u, 50u);
+  mux_diag1_post_a2_finish(input.exit_cycle + 5900u);
+  // Normal 3 closes normal 2's next-entry interval.
+  input = make_input(155552u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, V6_POST_ENABLED));
+  const uint32_t agg =
+      V6_POST_AGG + MUX_DIAG1_PATH_NORMAL_DETAILED * 8u;
+  TEST_ASSERT_EQUAL_UINT32(2u, v6_field(fields, agg));
+  TEST_ASSERT_EQUAL_UINT32(0u, v6_field(fields, agg + 1u));
+  TEST_ASSERT_EQUAL_UINT32(5000u, v6_field(fields, agg + 4u));
+  TEST_ASSERT_EQUAL_UINT32(2u, v6_field(fields, agg + 5u));
+  TEST_ASSERT_EQUAL_UINT32(11900u, v6_field(fields, agg + 6u));
+  TEST_ASSERT_EQUAL_UINT32(2u, v6_field(fields, agg + 7u));
+  const uint32_t rec =
+      V6_POST_RECORD +
+      MUX_DIAG1_PATH_NORMAL_DETAILED * 18u;
+  // Max-inclusive record: seq 1, 10000+100=10100,
+  // remaining 5452, next interval 20000.
+  TEST_ASSERT_EQUAL_UINT32(1u, v6_field(fields, rec + 3u));
+  TEST_ASSERT_EQUAL_UINT32(10000u, v6_field(fields, rec + 4u));
+  TEST_ASSERT_EQUAL_UINT32(100u, v6_field(fields, rec + 5u));
+  TEST_ASSERT_EQUAL_UINT32(10100u, v6_field(fields, rec + 6u));
+  TEST_ASSERT_EQUAL_UINT32(5452u, v6_field(fields, rec + 7u));
+  TEST_ASSERT_EQUAL_UINT32(20000u, v6_field(fields, rec + 8u));
+  // Max entry_to_a3 record: seq 2, remaining 3652,
+  // next interval 35552.
+  TEST_ASSERT_EQUAL_UINT32(2u, v6_field(fields, rec + 9u + 3u));
+  TEST_ASSERT_EQUAL_UINT32(
+      11900u, v6_field(fields, rec + 9u + 6u));
+  TEST_ASSERT_EQUAL_UINT32(
+      3652u, v6_field(fields, rec + 9u + 7u));
+  TEST_ASSERT_EQUAL_UINT32(
+      35552u, v6_field(fields, rec + 9u + 8u));
+
+  // Over-period at a3, invalid span, and missing a3.
+  setup_diag();
+  input = make_input(50000u, 260u);
+  capture_only(&input, &result, 900u); // generation warmup
+  input = make_input(100000u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 900u, 50u);
+  mux_diag1_post_a2_finish(input.entry_cycle + 15900u);
+  input = make_input(120000u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 900u, 50u);
+  mux_diag1_post_a2_finish(input.entry_cycle - 1u); // invalid
+  input = make_input(140000u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 900u, 50u);
+  // No a3 for seq 3; seq 4 finish counts it missing.
+  input = make_input(160000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  const uint32_t fast_agg =
+      V6_POST_AGG + MUX_DIAG1_PATH_NORMAL_FAST_NO * 8u;
+  TEST_ASSERT_EQUAL_UINT32(3u, v6_field(fields, fast_agg));
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, fast_agg + 1u)); // invalid
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, fast_agg + 2u)); // missing
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, v6_field(fields, fast_agg + 3u)); // over
+  const uint32_t fast_rec =
+      V6_POST_RECORD + MUX_DIAG1_PATH_NORMAL_FAST_NO * 18u;
+  // Remaining signed: 15552 - 15900 = -348 as u32.
+  TEST_ASSERT_EQUAL_UINT32(
+      (uint32_t)-348, v6_field(fields, fast_rec + 9u + 7u));
+
+  // OP8 during the separate-record write sees odd post_seq;
+  // RESET during the write discards the record.
+  setup_diag();
+  post_hook_saw_odd = false;
+  post_hook_reset = true;
+  mux_diag1_test_set_deferred_hook(post_write_hook);
+  input = make_input(100000u, 260u);
+  mux_diag1_adc_finalize(&input, &result);
+  mux_diag1_adc_finish(&input, &result,
+                       input.exit_cycle + 900u, 50u);
+  mux_diag1_post_a2_finish(input.exit_cycle + 1221u);
+  mux_diag1_test_set_deferred_hook(NULL);
+  post_hook_reset = false;
+  TEST_ASSERT_TRUE(post_hook_saw_odd);
+  uint32_t adc_seq = 0u;
+  uint32_t usb_seq = 0u;
+  TEST_ASSERT_TRUE(mux_diag1_snapshot_seqs(&adc_seq, &usb_seq));
+  mux_diag1_deferred_drain(NULL);
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(0u, v6_field(fields, fast_agg));
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_overlap_table_synthetic);
@@ -2938,5 +3377,9 @@ int main(void) {
   RUN_TEST(test_fix6_adc_rollover_close_and_order);
   RUN_TEST(test_fix6_path_event_records);
   RUN_TEST(test_fix6_valid_attempts_only);
+  RUN_TEST(test_fix7_restart_intervening_rollover);
+  RUN_TEST(test_fix7_relation_cases);
+  RUN_TEST(test_fix7_path_validity);
+  RUN_TEST(test_fix7_post_a2_records);
   return UNITY_END();
 }

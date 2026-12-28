@@ -83,13 +83,38 @@
 // occupied union of obtained intervals is kept raw, the
 // confirmed occupied overlap is masked out (null on the
 // host) and both residuals are null with LOG_INVALID kept.
+// Diag1 v6 (Fix7) appends a 267-field tail after the
+// byte-identical v5 prefix (1660 fields, 6640 bytes, 142
+// pages, max page index 141).  It separates the next-ADC-
+// entry interval from the primary-fault relation (previous
+// event identity is kept per entry; startup HT is fixed
+// per RESET generation and the latest restart serial's
+// first HT has its own slot, with a replacement count;
+// relation/occurrence records do not carry over RESET,
+// while cumulative path aggregates and the dedicated
+// first-HT raw section keep their since-boot scope).
+// Per-path occurrence counts are separated from inclusive
+// and capture validity counts; a max value/seq pair is
+// present only for a valid measurement (first valid 0 at
+// seq 0 included), otherwise both are masked null.  The
+// optional post-a2 measurement (HMK_MUX_DIAG1_POST_A2,
+// D01-only, build-time switchable; OFF fields are null,
+// never zero) samples a3 in the DMA1 handler immediately
+// after the mux ISR returns, reusing the single a2 read;
+// post-a3 save, epilogue and hardware exception return
+// remain unmeasured, and a3-a0 elapsed time may include
+// higher-priority interrupt interruption, so it is not
+// the ADC ISR's own instruction cost.  Max-inclusive and
+// max entry-to-a3 same-event records are kept separately
+// per route and never summed across ISRs.
+//
 // Evidence counts are separated: usb_event_count (handler
 // overlap in [a0,a1)), usb_evidence_candidate_count
 // (handler / occupied-only / in-scope time anomaly, once
 // per serial), usb_stored_count (first-come, max 4) and
 // usb_evidence_omitted_count = candidate - stored.
 
-#define MUX_DIAG1_VERSION 5u
+#define MUX_DIAG1_VERSION 6u
 #define MUX_DIAG1_QUEUE_ENTRIES 8u
 #define MUX_DIAG1_USB_POOL_ENTRIES 32u
 #define MUX_DIAG1_DEFERRED_PER_CALL_MAX 2u
@@ -487,6 +512,32 @@ enum {
   MUX_DIAG1_NEXT_IMMEDIATE = 1,
   MUX_DIAG1_NEXT_INTERVENING = 2,
 };
+// Fix7 F7-1: relation of the last normal publish to the
+// primary fault, independent of that normal event's
+// next-entry interval/state above.
+enum {
+  MUX_DIAG1_PRIMARY_RELATION_NONE = 0, // no primary fault yet
+  MUX_DIAG1_PRIMARY_RELATION_UNKNOWN = 1,
+  MUX_DIAG1_PRIMARY_RELATION_IMMEDIATE = 2,
+  MUX_DIAG1_PRIMARY_RELATION_INTERVENING = 3,
+  MUX_DIAG1_PRIMARY_RELATION_NO_PRECEDING_NORMAL = 4,
+};
+// Fix7 v6 dedicated occurrence slots.  Identity is kept
+// even when timing is invalid (timing fields masked).
+enum {
+  MUX_DIAG1_OCC_STARTUP_HT = 0,
+  MUX_DIAG1_OCC_RESTART_HT = 1,
+  MUX_DIAG1_OCC_NORMAL_BEFORE_PRIMARY = 2,
+  MUX_DIAG1_OCC_PRIMARY_FAULT = 3,
+  MUX_DIAG1_OCC_COUNT = 4,
+};
+// Fix7 F7-5 post-a2 same-event record kinds, per path.
+enum {
+  MUX_DIAG1_POST_MAX_INCLUSIVE = 0,
+  MUX_DIAG1_POST_MAX_ENTRY_TO_A3 = 1,
+  MUX_DIAG1_POST_RECORD_COUNT = 2,
+};
+#define MUX_DIAG1_PERIOD_CYCLES 15552u
 
 // Fix4 capture disposition: exactly one per counted ISR.
 enum {
@@ -654,6 +705,12 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
                           const mux_diag1_adc_result_t *result,
                           uint32_t inclusive_end_cycle,
                           uint32_t finalize_cycles);
+// Fix7 F7-5: a3 sampled at the common DMA1 handler return
+// point, after finish and the caller tail.  Only called in
+// the post-a2 build; a no-op when no record is pending.
+// Aggregates into a separate fixed record -- the published
+// ADC raw slot is never rewritten after finish.
+void mux_diag1_post_a2_finish(uint32_t a3_cycle);
 // Route of one ISR from its outcome (F2); shared by the ISR
 // and the host tests.
 // Fix4 deferred correlation/evidence (main loop only,
@@ -754,6 +811,20 @@ bool mux_diag1_command_page(uint16_t page_index,
 #define MUX_DIAG1_V5_TAIL_FIELDS 100u
 #define MUX_DIAG1_V5_PATH_FIELDS 6u
 #define MUX_DIAG1_V5_EVENT_FIELDS 15u
+// Fix7 v6 tail appended after the v5 tail: 9 mask words,
+// 10 header fields (post-a2 enabled, restart-HT replacement
+// count, primary relation), 4 dedicated occurrence events
+// x 17 fields, 6 paths x 4 validity counts, 6 paths x 8
+// post-a2 aggregates, 6 paths x 2 post-a2 same-event
+// records x 9 fields = 267 fields.  Layout documented in
+// scripts/scan_rate_diag.py MUX_PHASE_DIAG1_V6_TAIL_FIELDS.
+// Page index is u16LE in the comm spec; the v6 record is
+// 1660 fields / 6640 bytes / 142 pages (max index 141).
+#define MUX_DIAG1_V6_TAIL_FIELDS 267u
+#define MUX_DIAG1_V6_EVENT_FIELDS 17u
+#define MUX_DIAG1_V6_PATH_VALIDITY_FIELDS 4u
+#define MUX_DIAG1_V6_POST_AGG_FIELDS 8u
+#define MUX_DIAG1_V6_POST_RECORD_FIELDS 9u
 #define MUX_DIAG1_VALID_MASKS 39u
 enum {
   MUX_DIAG1_F_VERSION = 0,
@@ -784,8 +855,11 @@ enum {
   MUX_DIAG1_F_FIRST_RETRY_DEADLINE_FAIL_VALID = 1040,
   MUX_DIAG1_F_V4_TAIL = 1222,
   MUX_DIAG1_F_V5_TAIL = 1222 + MUX_DIAG1_V4_TAIL_FIELDS,
+  MUX_DIAG1_F_V6_TAIL = 1222 + MUX_DIAG1_V4_TAIL_FIELDS +
+                        MUX_DIAG1_V5_TAIL_FIELDS,
   MUX_DIAG1_FIELDS = 1222 + MUX_DIAG1_V4_TAIL_FIELDS +
-                     MUX_DIAG1_V5_TAIL_FIELDS,
+                     MUX_DIAG1_V5_TAIL_FIELDS +
+                     MUX_DIAG1_V6_TAIL_FIELDS,
 };
 #define MUX_DIAG1_RECORD_BYTES (MUX_DIAG1_FIELDS * 4u)
 #define MUX_DIAG1_RECORD_PAGES                                                 \
@@ -806,6 +880,20 @@ _Static_assert(MUX_DIAG1_V5_TAIL_FIELDS ==
                "diag1 v5 tail layout");
 _Static_assert(MUX_DIAG1_EVIDENCE_BLOCK_FIELDS == 182u,
                "diag1 evidence block size");
+_Static_assert(MUX_DIAG1_V6_TAIL_FIELDS ==
+                   9u + 10u +
+                       MUX_DIAG1_OCC_COUNT *
+                           MUX_DIAG1_V6_EVENT_FIELDS +
+                       MUX_DIAG1_PATH_COUNT *
+                           MUX_DIAG1_V6_PATH_VALIDITY_FIELDS +
+                       MUX_DIAG1_PATH_COUNT *
+                           MUX_DIAG1_V6_POST_AGG_FIELDS +
+                       MUX_DIAG1_PATH_COUNT *
+                           MUX_DIAG1_POST_RECORD_COUNT *
+                           MUX_DIAG1_V6_POST_RECORD_FIELDS,
+               "diag1 v6 tail layout");
+_Static_assert(MUX_DIAG1_RECORD_PAGES <= 65536u,
+               "diag1 page index fits u16 comm spec");
 
 #if defined(MUX_DIAG1_TEST_HOOKS)
 // Host-test-only hooks (never defined in a firmware env):
@@ -838,4 +926,12 @@ uint32_t mux_diag1_test_pool_used(void);
 void mux_diag1_test_arm_usb_rollover(uint32_t next_seq,
                                      uint32_t pub_pos);
 void mux_diag1_test_arm_adc_rollover(uint32_t adc_isr_count);
+// Fix7: post-a2 write hook point (inside the post_seq odd
+// bracket) and path-count arming for validity-count rollover.
+enum { MUX_DIAG1_TEST_HOOK_POST_A2_WRITE = 2 };
+void mux_diag1_test_arm_path_count(uint32_t path, uint32_t count,
+                                   uint32_t inclusive_valid,
+                                   uint32_t inclusive_invalid,
+                                   uint32_t capture_valid,
+                                   uint32_t capture_invalid);
 #endif

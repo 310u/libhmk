@@ -592,6 +592,20 @@ if __name__ == "__main__":
                     "-DHMK_MUX_DMA_USB_DIAG=1",
                 ],
             ),
+            # Fix7 F7-5: D01 plus post-a2 (a3) measurement.
+            # Same configuration as _hw_dma_mux_diag1 except
+            # HMK_MUX_DIAG1_POST_A2; the diag1 env is the OFF
+            # comparison build.
+            (
+                "_hw_dma_mux_diag1_post_a2",
+                [
+                    "-DHMK_ADC_HW_TRIGGER=1",
+                    "-DHMK_ADC_DMA_FAST=1",
+                    "-DHMK_ADC_MUX_TIMER_DMA=1",
+                    "-DHMK_MUX_DMA_USB_DIAG=1",
+                    "-DHMK_MUX_DIAG1_POST_A2=1",
+                ],
+            ),
         ]
         for suffix, extra_flags in matrix_16k_variants:
             pio_config[f"env:{keyboard}_matrix_16k{suffix}"] = {
@@ -679,6 +693,7 @@ if __name__ == "__main__":
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_profile",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_onestep",
                     f"env:{keyboard}_matrix_16k_hw_dma_mux_diag1",
+                    f"env:{keyboard}_matrix_16k_hw_dma_mux_diag1_post_a2",
                 ]
             )
         if f"env:{keyboard}_diag" in pio_config:
@@ -983,6 +998,7 @@ if __name__ == "__main__":
             "-DHMK_ADC_MUX_TIMER_DMA=1",
             "-DHMK_16K_EXPERIMENT_BOARD=1",
             "-DHMK_MUX_DMA_USB_DIAG=1",
+            "-DHMK_MUX_DIAG1_POST_A2=1",
             "-DMUX_DIAG1_TEST_HOOKS=1",
         ],
     )

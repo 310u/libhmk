@@ -2591,10 +2591,18 @@ static uint32_t analog_mux_isr_exit(uint32_t entry_cycle,
     // Fix2 F2-3: clear the pending flag before sampling a2
     // (diag1_pending already captured it); after a2 only
     // finish() stores/adds, the caller's prev-good store
-    // and the exception return remain.
+    // and the exception return remain.  Fix7 F7-5: in the
+    // post-a2 build a2 is read exactly once and the same
+    // value feeds finish and the post-a2 pending record.
     analog_diag1_pending_valid = false;
+#if HMK_MUX_DIAG1_POST_A2
+    const uint32_t diag1_a2_cycle = board_cycle_count();
+    mux_diag1_adc_finish(&analog_diag1_pending, &diag1_result,
+                         diag1_a2_cycle, diag1_finalize_cycles);
+#else
     mux_diag1_adc_finish(&analog_diag1_pending, &diag1_result,
                          board_cycle_count(), diag1_finalize_cycles);
+#endif
   }
 #endif
   return elapsed;
@@ -3490,6 +3498,15 @@ void DMA1_Channel1_IRQHandler(void) {
 #if HMK_ADC_MUX_TIMER_DMA
   if (analog_mux_active) {
     analog_mux_dma_isr();
+#if HMK_MUX_DIAG1_POST_A2
+    // Fix7 F7-5 a3: common point after every
+    // analog_mux_dma_isr return path (judgement fault,
+    // guard fault, HT held, commit fail, normal publish)
+    // and its caller-tail stores, as close to the handler
+    // return as a common point allows.  Post-a3 save /
+    // epilogue / hardware exception return stay unmeasured.
+    mux_diag1_post_a2_finish(board_cycle_count());
+#endif
     return;
   }
 #endif

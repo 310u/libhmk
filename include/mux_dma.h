@@ -69,6 +69,17 @@
 #if HMK_MUX_DMA_USB_DIAG && HMK_MUX_DMA_ALLOW_ONE_STEP
 #error "Diag1 D01 is a comparison build (allow flags stay 0)"
 #endif
+// Phase 3-C1.2 unit B1.3-Diag1 Fix7 F7-5: optional post-a2
+// (finish + caller tail) measurement.  Default OFF; only the
+// dedicated _hw_dma_mux_diag1_post_a2 env sets it, together
+// with HMK_MUX_DMA_USB_DIAG.  OFF and normal builds carry no
+// a3 read, post-a2 state or branch.
+#ifndef HMK_MUX_DIAG1_POST_A2
+#define HMK_MUX_DIAG1_POST_A2 0
+#endif
+#if HMK_MUX_DIAG1_POST_A2 && !HMK_MUX_DMA_USB_DIAG
+#error "Diag1 post-a2 measurement requires the D01 build"
+#endif
 
 #define HMK_MUX_DMA_ENABLED (HMK_ADC_CLOCK_AUDIT || HMK_ADC_MUX_TIMER_DMA)
 

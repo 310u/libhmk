@@ -1113,7 +1113,8 @@ MUX_PHASE_B13_AGG_PAGE_COUNT = -(
 # generation mismatched.
 MUX_OP_PHASE_DIAG1_SNAPSHOT = 16
 MUX_OP_PHASE_DIAG1_PAGE = 17
-MUX_PHASE_DIAG1_VERSION = 5
+MUX_PHASE_DIAG1_VERSION = 6
+MUX_PHASE_DIAG1_V5_VERSION = 5
 MUX_PHASE_DIAG1_V4_VERSION = 4
 MUX_PHASE_DIAG1_V3_VERSION = 3
 MUX_PHASE_DIAG1_V2_VERSION = 2
@@ -1603,6 +1604,68 @@ MUX_PHASE_DIAG1_V5_TAIL_FIELDS = (
                  "next_state", "entry_cycle")
 )
 
+# Diag1 v6 (Fix7): v5 prefix byte-identical, then a
+# 267-field tail with its own 9 mask words.  Dedicated
+# occurrence events keep identity when timing is invalid
+# (timing fields null); per-path validity counts separate
+# occurrence from measurement; post-a2 fields are all null
+# in the OFF build.  Max page index 141 fits the u16LE
+# page_index comm spec.
+MUX_DIAG1_OCC_EVENT_NAMES = (
+    "startup_ht", "restart_ht",
+    "normal_before_primary_occurrence",
+    "primary_fault_occurrence",
+)
+MUX_DIAG1_PRIMARY_RELATION_NAMES = {
+    0: "none", 1: "unknown", 2: "immediate",
+    3: "intervening", 4: "no_preceding_normal",
+}
+MUX_DIAG1_POST_RECORD_NAMES = (
+    "max_inclusive", "max_entry_to_a3",
+)
+MUX_PHASE_DIAG1_V6_TAIL_FIELDS = tuple(
+    f"fix7_tail_mask_{i}" for i in range(9)
+) + (
+    "post_a2_enabled", "restart_ht_replacement_count",
+    "primary_relation_state",
+    "primary_relation_intervening_count",
+    "primary_relation_generation_change",
+    "primary_relation_previous_path",
+    "primary_relation_previous_adc_seq",
+    "primary_relation_previous_start_serial",
+    "primary_relation_previous_reset_id",
+    "primary_relation_previous_timing_valid",
+) + tuple(
+    f"occ_{event}_{name}" for event in MUX_DIAG1_OCC_EVENT_NAMES
+    for name in ("valid", "timing_valid", "capture_valid",
+                 "start_serial", "reset_id", "adc_seq", "path",
+                 "reason_mask", "disposition", "t0_cycles",
+                 "core_cycles", "capture_cycles",
+                 "post_core_cycles", "inclusive_cycles",
+                 "next_entry_interval", "next_state",
+                 "entry_cycle")
+) + tuple(
+    f"path_{path}_{name}" for path in MUX_DIAG1_PATH_NAMES
+    for name in ("inclusive_valid_count",
+                 "inclusive_invalid_count",
+                 "capture_valid_count",
+                 "capture_invalid_count")
+) + tuple(
+    f"post_a2_{path}_{name}" for path in MUX_DIAG1_PATH_NAMES
+    for name in ("count", "invalid_count", "missing_count",
+                 "over_period_count", "max_post_a2_cycles",
+                 "max_post_a2_seq", "max_entry_to_a3_cycles",
+                 "max_entry_to_a3_seq")
+) + tuple(
+    f"post_a2_{path}_{record}_{name}"
+    for path in MUX_DIAG1_PATH_NAMES
+    for record in MUX_DIAG1_POST_RECORD_NAMES
+    for name in ("valid", "reset_id", "start_serial",
+                 "adc_seq", "inclusive_cycles",
+                 "post_a2_cycles", "entry_to_a3_cycles",
+                 "remaining_cycles", "next_entry_interval")
+)
+
 def _diag1_fields(mask_words, evidence_header_fields):
     fields = ["version", "byte_length", "snapshot_id"]
     fields += [f"valid_mask_{i}" for i in range(mask_words)]
@@ -1729,9 +1792,14 @@ MUX_PHASE_DIAG1_V5_FIELDS = (
 MUX_PHASE_DIAG1_V5_BYTES = len(MUX_PHASE_DIAG1_V5_FIELDS) * 4
 MUX_PHASE_DIAG1_V5_PAGE_COUNT = -(
     -MUX_PHASE_DIAG1_V5_BYTES // MUX_PAGE_DATA_SIZE)
-MUX_PHASE_DIAG1_FIELDS = MUX_PHASE_DIAG1_V5_FIELDS
-MUX_PHASE_DIAG1_BYTES = MUX_PHASE_DIAG1_V5_BYTES
-MUX_PHASE_DIAG1_PAGE_COUNT = MUX_PHASE_DIAG1_V5_PAGE_COUNT
+MUX_PHASE_DIAG1_V6_FIELDS = (
+    MUX_PHASE_DIAG1_V5_FIELDS + MUX_PHASE_DIAG1_V6_TAIL_FIELDS)
+MUX_PHASE_DIAG1_V6_BYTES = len(MUX_PHASE_DIAG1_V6_FIELDS) * 4
+MUX_PHASE_DIAG1_V6_PAGE_COUNT = -(
+    -MUX_PHASE_DIAG1_V6_BYTES // MUX_PAGE_DATA_SIZE)
+MUX_PHASE_DIAG1_FIELDS = MUX_PHASE_DIAG1_V6_FIELDS
+MUX_PHASE_DIAG1_BYTES = MUX_PHASE_DIAG1_V6_BYTES
+MUX_PHASE_DIAG1_PAGE_COUNT = MUX_PHASE_DIAG1_V6_PAGE_COUNT
 # version -> (fields, bytes, pages, valid-mask words,
 #             evidence header fields, evidence usb fields)
 MUX_PHASE_DIAG1_LAYOUTS = {
@@ -1753,6 +1821,10 @@ MUX_PHASE_DIAG1_LAYOUTS = {
         MUX_DIAG1_EVIDENCE_USB_FIELDS),
     5: (MUX_PHASE_DIAG1_V5_FIELDS, MUX_PHASE_DIAG1_V5_BYTES,
         MUX_PHASE_DIAG1_V5_PAGE_COUNT, 39,
+        MUX_DIAG1_EVIDENCE_HEADER_FIELDS,
+        MUX_DIAG1_EVIDENCE_USB_FIELDS),
+    6: (MUX_PHASE_DIAG1_V6_FIELDS, MUX_PHASE_DIAG1_V6_BYTES,
+        MUX_PHASE_DIAG1_V6_PAGE_COUNT, 39,
         MUX_DIAG1_EVIDENCE_HEADER_FIELDS,
         MUX_DIAG1_EVIDENCE_USB_FIELDS),
 }
@@ -5699,6 +5771,11 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
         tail_segments.append(
             (v5_start, len(MUX_PHASE_DIAG1_V5_TAIL_FIELDS),
              [raw[field_names[v5_start + i]] for i in range(4)]))
+    if version >= 6:
+        v6_start = len(MUX_PHASE_DIAG1_V5_FIELDS)
+        tail_segments.append(
+            (v6_start, len(MUX_PHASE_DIAG1_V6_TAIL_FIELDS),
+             [raw[field_names[v6_start + i]] for i in range(9)]))
     tail_masks = tail_segments[0][2] if tail_segments else []
     fields = {}
     for index, name in enumerate(field_names):
@@ -5820,19 +5897,27 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                 fields["adc_isr_count"]:
             corrupt("Mux DMA phase Diag1 v4 final ADC seq "
                     "disagrees with the ADC ISR count")
-        if (fields["deferred_final_adc_seq"]
-                - fields["deferred_processed_through_seq"]) \
-                & 0xFFFFFFFF >= 0x80000000 and processed > 0:
+        # Fix7 F7-3: processed-through / cutoff-start /
+        # first-HT seqs are long-retained records.  v4 keeps
+        # its pre-rollover ordering (seq 0 reserved, seq <=
+        # final, no half-turn limit); v5+ wraps through 0,
+        # so 32 bits alone cannot order them -- the valid
+        # flag / counts / generation at save time are the
+        # verification, and the distance is reported modulo
+        # 2^32 with full-turn ambiguity explicit in JSON.
+        if version < 5 and processed > 0 and (
+                fields["deferred_processed_through_seq"] == 0 or
+                fields["deferred_processed_through_seq"] >
+                fields["deferred_final_adc_seq"]):
             corrupt("Mux DMA phase Diag1 v4 processed-through "
                     "seq exceeds the final ADC seq")
         if fields["deferred_queue_max_depth"] > 8 or pending > 10:
             corrupt("Mux DMA phase Diag1 v4 queue depth / "
                     "pending count exceeds capacity")
-        if ((fields["deferred_final_adc_seq"]
-                - fields["deferred_cutoff_start_seq"])
-                & 0xFFFFFFFF >= 0x80000000 and cutoff > 0) or \
-                (cutoff > 0 and version < 5 and
-                 fields["deferred_cutoff_start_seq"] == 0):
+        if cutoff > 0 and version < 5 and \
+                (fields["deferred_cutoff_start_seq"] == 0 or
+                 fields["deferred_cutoff_start_seq"] >
+                 fields["deferred_final_adc_seq"]):
             corrupt("Mux DMA phase Diag1 v4 cutoff start seq "
                     "is inconsistent")
         fields["deferred_total_cycles"] = (
@@ -5902,10 +5987,9 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             if fields["first_ht_outcome"] != 2 or \
                     fields["first_ht_route"] != 2 or \
                     (version < 5 and
-                     fields["first_ht_adc_seq"] == 0) or \
-                    ((fields["deferred_final_adc_seq"]
-                      - fields["first_ht_adc_seq"])
-                     & 0xFFFFFFFF >= 0x80000000) or \
+                     (fields["first_ht_adc_seq"] == 0 or
+                      fields["first_ht_adc_seq"] >
+                      fields["deferred_final_adc_seq"])) or \
                     not fields["first_ht_reason_mask"] & (1 << 1) or \
                     fields["first_ht_reason_mask"] & ~0x1FF:
                 corrupt("Mux DMA phase Diag1 v4 first-HT "
@@ -5943,21 +6027,105 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
         if v5_masks[3] >> 4 or v5_masks[0] & 0xF != 0xF:
             corrupt("Mux DMA phase Diag1 v5 tail valid-mask "
                     "is inconsistent")
+        # Fix7 F7-4: allowed path per event kind.  A valid
+        # event's reset_id must match this snapshot's RESET
+        # generation; start_serial may differ (restart).
+        allowed_paths = {
+            "serial_first_ht": (0, 1),
+            "normal_max": (2, 3),
+            "normal_before_primary": (2, 3),
+            "primary_fault": (4,),
+            "startup_ht": (0,),
+            "restart_ht": (1,),
+            "normal_before_primary_occurrence": (2, 3),
+            "primary_fault_occurrence": (4,),
+        }
         for path in MUX_DIAG1_PATH_NAMES:
             count = fields[f"path_{path}_count"]
             over = fields[f"path_{path}_over_period_count"]
-            if count is None or over is None or over > count:
+            if count is None or over is None or \
+                    not count_le(over, count):
                 corrupt(f"Mux DMA phase Diag1 v5 path {path} "
-                        "count/over is inconsistent")
-            maxima = [fields[f"path_{path}_{n}"] for n in (
-                "max_inclusive_cycles", "max_inclusive_seq",
-                "max_capture_cycles", "max_capture_seq")]
-            if count == 0 and any(v is not None for v in maxima):
-                corrupt(f"Mux DMA phase Diag1 v5 path {path} "
-                        "maxima present without events")
-            if count > 0 and any(v is None for v in maxima):
-                corrupt(f"Mux DMA phase Diag1 v5 path {path} "
-                        "maxima unmeasured")
+                        "count/over_period_count is "
+                        "inconsistent")
+            # Max value+seq are pair-valid (F7-2); one side
+            # masked alone is corruption naming the field.
+            for kind in ("max_inclusive", "max_capture"):
+                value = fields[f"path_{path}_{kind}_cycles"]
+                seq = fields[f"path_{path}_{kind}_seq"]
+                if (value is None) != (seq is None):
+                    corrupt(
+                        f"Mux DMA phase Diag1 path {path} "
+                        f"{kind}_cycles/{kind}_seq pair is "
+                        "half-masked")
+            if version == 5:
+                # Old v5 has no validity counts: count>0
+                # always carried both maxima (0/0 when all
+                # timing was invalid, indistinguishable from
+                # a valid 0 at seq 0 -- reported as a
+                # limitation in JSON, never inferred null).
+                maxima = [fields[f"path_{path}_{n}"] for n in (
+                    "max_inclusive_cycles", "max_inclusive_seq",
+                    "max_capture_cycles", "max_capture_seq")]
+                if count == 0 and any(
+                        v is not None for v in maxima):
+                    corrupt(f"Mux DMA phase Diag1 v5 path "
+                            f"{path} maxima present without "
+                            "events")
+                if count > 0 and any(v is None for v in maxima):
+                    corrupt(f"Mux DMA phase Diag1 v5 path "
+                            f"{path} maxima unmeasured")
+            else:
+                inc_valid = fields[
+                    f"path_{path}_inclusive_valid_count"]
+                inc_invalid = fields[
+                    f"path_{path}_inclusive_invalid_count"]
+                cap_valid = fields[
+                    f"path_{path}_capture_valid_count"]
+                cap_invalid = fields[
+                    f"path_{path}_capture_invalid_count"]
+                if None in (inc_valid, inc_invalid, cap_valid,
+                            cap_invalid):
+                    corrupt(f"Mux DMA phase Diag1 v6 path "
+                            f"{path} validity counts are "
+                            "unmeasured")
+                if (inc_valid + inc_invalid) & 0xFFFFFFFF \
+                        != count or \
+                        (cap_valid + cap_invalid) & 0xFFFFFFFF \
+                        != count:
+                    corrupt(f"Mux DMA phase Diag1 v6 path "
+                            f"{path} validity counts do not "
+                            "sum to count")
+                if not count_le(over, inc_valid):
+                    corrupt(f"Mux DMA phase Diag1 v6 path "
+                            f"{path} over_period_count "
+                            "exceeds inclusive_valid_count")
+                for kind, valid_count in (
+                        ("max_inclusive", inc_valid),
+                        ("max_capture", cap_valid)):
+                    present = fields[
+                        f"path_{path}_{kind}_cycles"] \
+                        is not None
+                    # Count rollover: valid_count may wrap
+                    # to 0 while the pair-valid max remains;
+                    # absence with a nonzero valid count is
+                    # the corrupt direction.
+                    if not present and valid_count != 0:
+                        corrupt(
+                            f"Mux DMA phase Diag1 v6 path "
+                            f"{path} {kind}_cycles absent "
+                            "with a nonzero valid count")
+                max_inc = fields[
+                    f"path_{path}_max_inclusive_cycles"]
+                if max_inc is not None:
+                    if max_inc >= 15552 and over == 0:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"path {path} max inclusive "
+                                "over period with over count 0")
+                    if max_inc < 15552 and over != 0:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"path {path} over count "
+                                "without an over-period max")
         for event in MUX_DIAG1_EVENT_NAMES:
             valid = fields[f"event_{event}_valid"]
             names = ("start_serial", "reset_id", "adc_seq",
@@ -5974,28 +6142,341 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     corrupt(f"Mux DMA phase Diag1 v5 event "
                             f"{event} present without valid")
                 continue
-            if valid != 1 or any(
-                    fields[f"event_{event}_{n}"] is None
-                    for n in names):
+            if valid != 1:
                 corrupt(f"Mux DMA phase Diag1 v5 event "
-                        f"{event} is incomplete")
-            if fields[f"event_{event}_path"] >= 6 or \
-                    fields[f"event_{event}_next_state"] not in \
-                    (0, 1, 2) or \
-                    fields[f"event_{event}_core_cycles"] + \
+                        f"{event} valid is not 1")
+            for name in names:
+                if fields[f"event_{event}_{name}"] is None:
+                    corrupt(f"Mux DMA phase Diag1 v5 event "
+                            f"{event} {name} is unmeasured")
+            if fields[f"event_{event}_reset_id"] != \
+                    fields["reset_id"]:
+                corrupt(f"Mux DMA phase Diag1 v5 event "
+                        f"{event} reset_id disagrees with "
+                        "the snapshot generation")
+            if fields[f"event_{event}_path"] not in \
+                    allowed_paths[event]:
+                corrupt(f"Mux DMA phase Diag1 v5 event "
+                        f"{event} path is not allowed for "
+                        "this event kind")
+            if fields[f"event_{event}_next_state"] not in \
+                    (0, 1, 2):
+                corrupt(f"Mux DMA phase Diag1 v5 event "
+                        f"{event} next_state is unknown")
+            if fields[f"event_{event}_core_cycles"] + \
                     fields[f"event_{event}_post_core_cycles"] \
                     != fields[f"event_{event}_"
                               "inclusive_cycles"]:
                 corrupt(f"Mux DMA phase Diag1 v5 event "
-                        f"{event} path/next/timing is "
-                        "inconsistent")
+                        f"{event} core+post_core disagrees "
+                        "with inclusive_cycles")
             interval = fields[f"event_{event}_"
                               "next_entry_interval"]
             if (fields[f"event_{event}_next_state"] == 0) != \
                     (interval is None):
                 corrupt(f"Mux DMA phase Diag1 v5 event "
-                        f"{event} next-entry interval/state "
-                        "disagrees")
+                        f"{event} next_entry_interval/"
+                        "next_state disagrees")
+    if version >= 6:
+        v6_masks = [raw[f"fix7_tail_mask_{i}"]
+                    for i in range(9)]
+        # 267 fields: last mask word covers 11 bits.
+        if v6_masks[8] >> 11 or v6_masks[0] & 0x1FF != 0x1FF:
+            corrupt("Mux DMA phase Diag1 v6 tail valid-mask "
+                    "is inconsistent")
+        for name in ("post_a2_enabled",
+                     "restart_ht_replacement_count",
+                     "primary_relation_state"):
+            if fields[name] is None:
+                corrupt(f"Mux DMA phase Diag1 v6 {name} is "
+                        "unmeasured")
+        if fields["post_a2_enabled"] not in (0, 1):
+            corrupt("Mux DMA phase Diag1 v6 post_a2_enabled "
+                    "is not 0/1")
+        relation = fields["primary_relation_state"]
+        if relation not in MUX_DIAG1_PRIMARY_RELATION_NAMES:
+            corrupt("Mux DMA phase Diag1 v6 "
+                    "primary_relation_state is unknown")
+        # Dedicated occurrence events.
+        for event in MUX_DIAG1_OCC_EVENT_NAMES:
+            prefix = f"occ_{event}_"
+            valid = fields[prefix + "valid"]
+            identity = ("timing_valid", "capture_valid",
+                        "start_serial", "reset_id", "adc_seq",
+                        "path", "reason_mask", "disposition",
+                        "t0_cycles", "next_state",
+                        "entry_cycle")
+            timing = ("core_cycles", "post_core_cycles",
+                      "inclusive_cycles")
+            if valid is None:
+                if any(fields[prefix + n] is not None
+                       for n in identity + timing +
+                       ("capture_cycles",
+                        "next_entry_interval")):
+                    corrupt(f"Mux DMA phase Diag1 v6 event "
+                            f"{event} present without valid")
+                continue
+            if valid != 1:
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} valid is not 1")
+            for name in identity:
+                if fields[prefix + name] is None:
+                    corrupt(f"Mux DMA phase Diag1 v6 event "
+                            f"{event} {name} is unmeasured")
+            if fields[prefix + "reset_id"] != \
+                    fields["reset_id"]:
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} reset_id disagrees with "
+                        "the snapshot generation")
+            if fields[prefix + "path"] not in \
+                    allowed_paths[event]:
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} path is not allowed for "
+                        "this event kind")
+            if fields[prefix + "timing_valid"] not in (0, 1) \
+                    or fields[prefix + "capture_valid"] \
+                    not in (0, 1):
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} timing_valid/capture_valid "
+                        "is not 0/1")
+            if fields[prefix + "next_state"] not in (0, 1, 2):
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} next_state is unknown")
+            timing_present = [fields[prefix + n] is not None
+                              for n in timing]
+            if fields[prefix + "timing_valid"] == 1:
+                if not all(timing_present):
+                    corrupt(f"Mux DMA phase Diag1 v6 event "
+                            f"{event} timing fields are "
+                            "partially unmeasured")
+                if fields[prefix + "core_cycles"] + \
+                        fields[prefix + "post_core_cycles"] \
+                        != fields[prefix +
+                                  "inclusive_cycles"]:
+                    corrupt(f"Mux DMA phase Diag1 v6 event "
+                            f"{event} core+post_core "
+                            "disagrees with inclusive_cycles")
+            elif any(timing_present):
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} timing fields present "
+                        "while timing_valid is 0")
+            if (fields[prefix + "capture_cycles"] is not None) \
+                    != (fields[prefix + "capture_valid"] == 1):
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} capture_cycles presence "
+                        "disagrees with capture_valid")
+            interval = fields[prefix + "next_entry_interval"]
+            if (fields[prefix + "next_state"] == 0) != \
+                    (interval is None):
+                corrupt(f"Mux DMA phase Diag1 v6 event "
+                        f"{event} next_entry_interval/"
+                        "next_state disagrees")
+        # Relation consistency with the occurrence slots.
+        primary_occ = fields[
+            "occ_primary_fault_occurrence_valid"]
+        normal_occ = fields[
+            "occ_normal_before_primary_occurrence_valid"]
+        if relation == 0:
+            if primary_occ is not None or normal_occ \
+                    is not None:
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation none with occurrence "
+                        "records present")
+        elif primary_occ is None:
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation without a primary occurrence")
+        if relation == 4 and normal_occ is not None:
+            corrupt("Mux DMA phase Diag1 v6 relation "
+                    "no_preceding_normal with a normal "
+                    "occurrence present")
+        if relation in (1, 2, 3) and normal_occ is None:
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation without a normal occurrence")
+        intervening = fields[
+            "primary_relation_intervening_count"]
+        generation = fields[
+            "primary_relation_generation_change"]
+        if relation == 2 and intervening != 0:
+            corrupt("Mux DMA phase Diag1 v6 immediate "
+                    "relation intervening_count is not 0")
+        if relation == 3 and intervening == 0:
+            corrupt("Mux DMA phase Diag1 v6 intervening "
+                    "relation intervening_count is 0")
+        if relation in (0, 4) and intervening is not None:
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation intervening_count present "
+                    "without a preceding normal")
+        if normal_occ is None and generation is not None:
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation generation_change present "
+                    "without a preceding normal")
+        if normal_occ is not None and generation not in (0, 1):
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation generation_change is not 0/1")
+        if normal_occ is not None and primary_occ is not None:
+            expect_generation = int(
+                fields["occ_normal_before_primary_occurrence_"
+                       "reset_id"] !=
+                fields["occ_primary_fault_occurrence_"
+                       "reset_id"] or
+                fields["occ_normal_before_primary_occurrence_"
+                       "start_serial"] !=
+                fields["occ_primary_fault_occurrence_"
+                       "start_serial"])
+            if generation != expect_generation:
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation generation_change "
+                        "disagrees with the occurrences")
+            if relation == 2 and expect_generation:
+                corrupt("Mux DMA phase Diag1 v6 immediate "
+                        "relation across a generation "
+                        "change")
+            seq_diff = (
+                fields["occ_primary_fault_occurrence_adc_seq"]
+                - fields["occ_normal_before_primary_"
+                         "occurrence_adc_seq"]) & 0xFFFFFFFF
+            if relation == 2 and seq_diff != 1:
+                corrupt("Mux DMA phase Diag1 v6 immediate "
+                        "relation adc_seq difference is "
+                        "not 1")
+            if intervening is not None and \
+                    seq_diff < 0x80000000 and \
+                    intervening != seq_diff - 1:
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation intervening_count "
+                        "disagrees with adc_seq difference")
+        prev_names = ("previous_path", "previous_adc_seq",
+                      "previous_start_serial",
+                      "previous_reset_id",
+                      "previous_timing_valid")
+        prev_present = [fields[f"primary_relation_{n}"]
+                        is not None for n in prev_names]
+        if any(prev_present) and not all(prev_present):
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation previous-event fields are "
+                    "partially unmeasured")
+        if all(prev_present):
+            if fields["primary_relation_previous_path"] >= 6 \
+                    or fields["primary_relation_previous_"
+                              "timing_valid"] not in (0, 1):
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation previous_path/"
+                        "previous_timing_valid is unknown")
+            if relation == 2 and fields[
+                    "primary_relation_previous_adc_seq"] != \
+                    fields["occ_normal_before_primary_"
+                           "occurrence_adc_seq"]:
+                corrupt("Mux DMA phase Diag1 v6 immediate "
+                        "relation previous event is not "
+                        "the preceding normal")
+        elif relation in (2, 3):
+            corrupt("Mux DMA phase Diag1 v6 primary "
+                    "relation without a previous-event "
+                    "record")
+        # Post-a2 aggregates and same-event records.
+        post_enabled = fields["post_a2_enabled"] == 1
+        for path in MUX_DIAG1_PATH_NAMES:
+            agg_names = ("count", "invalid_count",
+                         "missing_count", "over_period_count",
+                         "max_post_a2_cycles",
+                         "max_post_a2_seq",
+                         "max_entry_to_a3_cycles",
+                         "max_entry_to_a3_seq")
+            if not post_enabled:
+                if any(fields[f"post_a2_{path}_{n}"]
+                       is not None for n in agg_names):
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} fields present "
+                            "while post_a2_enabled is 0")
+            else:
+                for name in agg_names[:4]:
+                    if fields[f"post_a2_{path}_{name}"] \
+                            is None:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} {name} is "
+                                "unmeasured")
+                count = fields[f"post_a2_{path}_count"]
+                invalid = fields[f"post_a2_{path}_invalid_count"]
+                over = fields[f"post_a2_{path}_over_period_count"]
+                if not count_le(invalid, count) or \
+                        not count_le(over, count):
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} invalid/over "
+                            "count exceeds count")
+                for kind in ("max_post_a2",
+                             "max_entry_to_a3"):
+                    value = fields[
+                        f"post_a2_{path}_{kind}_cycles"]
+                    seq = fields[f"post_a2_{path}_{kind}_seq"]
+                    if (value is None) != (seq is None):
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} "
+                                f"{kind}_cycles/{kind}_seq "
+                                "pair is half-masked")
+                    if value is None and \
+                            (count - invalid) & 0xFFFFFFFF != 0:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} "
+                                f"{kind}_cycles absent with "
+                                "valid post-a2 records")
+                max_entry = fields[
+                    f"post_a2_{path}_max_entry_to_a3_cycles"]
+                if max_entry is not None:
+                    if max_entry >= 15552 and over == 0:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} max "
+                                "entry_to_a3 over period "
+                                "with over count 0")
+                    if max_entry < 15552 and over != 0:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} over count "
+                                "without an over-period max")
+            for record in MUX_DIAG1_POST_RECORD_NAMES:
+                prefix = f"post_a2_{path}_{record}_"
+                valid = fields[prefix + "valid"]
+                names = ("reset_id", "start_serial",
+                         "adc_seq", "inclusive_cycles",
+                         "post_a2_cycles",
+                         "entry_to_a3_cycles",
+                         "remaining_cycles")
+                if not post_enabled or valid is None:
+                    if any(fields[prefix + n] is not None
+                           for n in names) or \
+                            fields[prefix +
+                                   "next_entry_interval"] \
+                            is not None or \
+                            (not post_enabled and
+                             valid is not None):
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} {record} "
+                                "present without valid")
+                    continue
+                if valid != 1:
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} {record} valid "
+                            "is not 1")
+                for name in names:
+                    if fields[prefix + name] is None:
+                        corrupt(f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} {record} "
+                                f"{name} is unmeasured")
+                if fields[prefix + "inclusive_cycles"] + \
+                        fields[prefix + "post_a2_cycles"] \
+                        != fields[prefix +
+                                  "entry_to_a3_cycles"]:
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} {record} "
+                            "inclusive+post_a2 disagrees "
+                            "with entry_to_a3_cycles")
+                remaining = fields[prefix + "remaining_cycles"]
+                if remaining >= 0x80000000:
+                    remaining -= 0x100000000
+                if remaining != 15552 - fields[
+                        prefix + "entry_to_a3_cycles"]:
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} {record} "
+                            "remaining_cycles disagrees "
+                            "with entry_to_a3_cycles")
     if fields["diag_enabled"] != 1 or fields["allow_one_step"] != 0 \
             or fields["allow_step0_complete"] != 0 \
             or fields["profile_enabled"] != 0:
@@ -6755,6 +7236,20 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
             "capture_last_cycles":
                 fields["deferred_capture_last_cycles"],
             "complete": fields["deferred_pending_count"] == 0,
+            # Fix7 F7-3: long-retained seq distances are
+            # modulo 2^32 in v5+ (full turn unknowable from
+            # 32 bits); v4 ordering is pre-rollover.
+            "processed_through_seq_distance_mod_2_32": (
+                fields["deferred_final_adc_seq"]
+                - fields["deferred_processed_through_seq"])
+                & 0xFFFFFFFF,
+            "cutoff_start_seq_distance_mod_2_32": (
+                fields["deferred_final_adc_seq"]
+                - fields["deferred_cutoff_start_seq"])
+                & 0xFFFFFFFF,
+            "seq_order_status": (
+                "pre_rollover" if version < 5 else
+                "modulo_unknown_full_turn"),
         }
         if fields["first_ht_valid"] is None:
             fields["diag1_first_ht"] = None
@@ -6797,13 +7292,23 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     fields["first_ht_requested_delay_us"],
                 "prev_good_inclusive_cycles":
                     fields["first_ht_prev_good_inclusive_cycles"],
+                "seq_distance_mod_2_32": (
+                    fields["deferred_final_adc_seq"]
+                    - fields["first_ht_adc_seq"]) & 0xFFFFFFFF,
+                "seq_order_status": (
+                    "pre_rollover" if version < 5 else
+                    "modulo_unknown_full_turn"),
+                "same_reset_generation":
+                    fields["first_ht_reset_id"] ==
+                    fields["reset_id"],
             }
     else:
         fields["diag1_deferred"] = None
         fields["diag1_first_ht"] = None
     if version >= 5:
-        fields["diag1_paths"] = {
-            path: {
+        fields["diag1_paths"] = {}
+        for path in MUX_DIAG1_PATH_NAMES:
+            entry = {
                 "count": fields[f"path_{path}_count"],
                 "max_inclusive_cycles":
                     fields[f"path_{path}_max_inclusive_cycles"],
@@ -6815,8 +7320,33 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     fields[f"path_{path}_max_capture_seq"],
                 "over_period_count":
                     fields[f"path_{path}_over_period_count"],
-            } for path in MUX_DIAG1_PATH_NAMES
-        }
+            }
+            if version >= 6:
+                for name in ("inclusive_valid_count",
+                             "inclusive_invalid_count",
+                             "capture_valid_count",
+                             "capture_invalid_count"):
+                    entry[name] = fields[f"path_{path}_{name}"]
+                entry["max_validity_status"] = "explicit"
+                # Unmeasured (all-invalid) is never evidence
+                # of no overrun.
+                # A retained max pair also proves measurement
+                # even if the valid count wrapped to zero.
+                entry["overrun_evidence"] = (
+                    "measured" if entry[
+                        "inclusive_valid_count"] != 0
+                    or entry["max_inclusive_cycles"] is not None
+                    else "unmeasured")
+            else:
+                for name in ("inclusive_valid_count",
+                             "inclusive_invalid_count",
+                             "capture_valid_count",
+                             "capture_invalid_count"):
+                    entry[name] = None
+                entry["max_validity_status"] = (
+                    "unknown_old_v5_no_validity_counts")
+                entry["overrun_evidence"] = "unknown_old_v5"
+            fields["diag1_paths"][path] = entry
         fields["diag1_events"] = {}
         for event in MUX_DIAG1_EVENT_NAMES:
             if fields[f"event_{event}_valid"] is None:
@@ -6839,6 +7369,120 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
     else:
         fields["diag1_paths"] = None
         fields["diag1_events"] = None
+    if version >= 6:
+        for event in MUX_DIAG1_OCC_EVENT_NAMES:
+            prefix = f"occ_{event}_"
+            if fields[prefix + "valid"] is None:
+                fields["diag1_events"][event] = None
+            else:
+                entry = {
+                    name: fields[prefix + name]
+                    for name in (
+                        "start_serial", "reset_id", "adc_seq",
+                        "reason_mask", "disposition",
+                        "t0_cycles", "core_cycles",
+                        "capture_cycles", "post_core_cycles",
+                        "inclusive_cycles",
+                        "next_entry_interval", "next_state",
+                        "entry_cycle")
+                }
+                entry["timing_valid"] = bool(
+                    fields[prefix + "timing_valid"])
+                entry["capture_valid"] = bool(
+                    fields[prefix + "capture_valid"])
+                entry["path"] = MUX_DIAG1_PATH_NAMES[
+                    fields[prefix + "path"]]
+                fields["diag1_events"][event] = entry
+        prev_path = fields["primary_relation_previous_path"]
+        fields["diag1_primary_relation"] = {
+            "state": MUX_DIAG1_PRIMARY_RELATION_NAMES[
+                fields["primary_relation_state"]],
+            "intervening_count": fields[
+                "primary_relation_intervening_count"],
+            "generation_change": (
+                bool(fields[
+                    "primary_relation_generation_change"])
+                if fields[
+                    "primary_relation_generation_change"]
+                is not None else None),
+            "previous_path": (
+                MUX_DIAG1_PATH_NAMES[prev_path]
+                if prev_path is not None else None),
+            "previous_adc_seq": fields[
+                "primary_relation_previous_adc_seq"],
+            "previous_start_serial": fields[
+                "primary_relation_previous_start_serial"],
+            "previous_reset_id": fields[
+                "primary_relation_previous_reset_id"],
+            "previous_timing_valid": (
+                bool(fields[
+                    "primary_relation_previous_timing_valid"])
+                if fields[
+                    "primary_relation_previous_timing_valid"]
+                is not None else None),
+            "restart_ht_replacement_count": fields[
+                "restart_ht_replacement_count"],
+            "restart_ht_retention": (
+                "startup_fixed_latest_restart_serial"),
+        }
+        post_paths = {}
+        for path in MUX_DIAG1_PATH_NAMES:
+            if fields["post_a2_enabled"] != 1:
+                post_paths[path] = None
+                continue
+            entry = {
+                name: fields[f"post_a2_{path}_{name}"]
+                for name in (
+                    "count", "invalid_count", "missing_count",
+                    "over_period_count", "max_post_a2_cycles",
+                    "max_post_a2_seq",
+                    "max_entry_to_a3_cycles",
+                    "max_entry_to_a3_seq")
+            }
+            entry["valid_count_mod_2_32"] = (
+                entry["count"] - entry["invalid_count"]) \
+                & 0xFFFFFFFF
+            for record in MUX_DIAG1_POST_RECORD_NAMES:
+                prefix = f"post_a2_{path}_{record}_"
+                if fields[prefix + "valid"] is None:
+                    entry[record] = None
+                else:
+                    rec = {
+                        name: fields[prefix + name]
+                        for name in (
+                            "reset_id", "start_serial",
+                            "adc_seq", "inclusive_cycles",
+                            "post_a2_cycles",
+                            "entry_to_a3_cycles",
+                            "next_entry_interval")
+                    }
+                    remaining = fields[
+                        prefix + "remaining_cycles"]
+                    rec["remaining_cycles"] = (
+                        remaining - 0x100000000
+                        if remaining >= 0x80000000
+                        else remaining)
+                    entry[record] = rec
+            # Return margin past a3 (save/epilogue/exception
+            # return) is unmeasured: never claim it from
+            # entry_to_a3 alone.
+            max_entry = entry["max_entry_to_a3_cycles"]
+            entry["return_margin_status"] = (
+                "unmeasured" if max_entry is None else
+                "not_achieved_at_a3" if max_entry >= 15552
+                else "pending_unmeasured_post_a3")
+            post_paths[path] = entry
+        fields["diag1_post_a2"] = {
+            "enabled": bool(fields["post_a2_enabled"]),
+            "period_cycles": 15552,
+            "paths": post_paths,
+            "unmeasured": (
+                "post_a3_save_epilogue_exception_return"),
+            "elapsed_includes_interrupt_interruption": True,
+        }
+    else:
+        fields["diag1_primary_relation"] = None
+        fields["diag1_post_a2"] = None
     return fields
 
 
@@ -7222,6 +7866,50 @@ def _print_mux_phase_diag1(result: dict):
                 f"N/K={ht['period_n']}/{ht['compare_k']} "
                 f"requested={ht['requested_delay_us']}us"
             )
+    if r.get("diag1_version", 1) >= 5:
+        for name in MUX_DIAG1_PATH_NAMES:
+            entry = (r.get("diag1_paths") or {}).get(name) or {}
+            print(
+                f"  diag1 path {name}: count={entry.get('count')} "
+                f"inclusive_valid/invalid="
+                f"{entry.get('inclusive_valid_count')}/"
+                f"{entry.get('inclusive_invalid_count')} "
+                f"max_inclusive={entry.get('max_inclusive_cycles')}"
+                f"@{entry.get('max_inclusive_seq')} "
+                f"max_capture={entry.get('max_capture_cycles')}"
+                f"@{entry.get('max_capture_seq')} "
+                f"over={entry.get('over_period_count')} "
+                f"overrun_evidence={entry.get('overrun_evidence')}")
+    if r.get("diag1_version", 1) >= 6:
+        relation = r.get("diag1_primary_relation") or {}
+        print(
+            f"  diag1 primary_relation={relation.get('state')} "
+            f"intervening={relation.get('intervening_count')} "
+            f"generation_change={relation.get('generation_change')} "
+            f"previous={relation.get('previous_path')}"
+            f"@{relation.get('previous_adc_seq')} "
+            f"restart_ht_replacements="
+            f"{relation.get('restart_ht_replacement_count')}")
+        post = r.get("diag1_post_a2") or {}
+        print(
+            f"  diag1 post_a2 enabled={post.get('enabled')} "
+            f"unmeasured={post.get('unmeasured')}")
+        if post.get("enabled"):
+            for name in MUX_DIAG1_PATH_NAMES:
+                entry = (post.get("paths") or {}).get(name) or {}
+                print(
+                    f"  diag1 post_a2 {name}: "
+                    f"count={entry.get('count')} "
+                    f"invalid={entry.get('invalid_count')} "
+                    f"missing={entry.get('missing_count')} "
+                    f"max_post_a2={entry.get('max_post_a2_cycles')}"
+                    f"@{entry.get('max_post_a2_seq')} "
+                    f"max_entry_to_a3="
+                    f"{entry.get('max_entry_to_a3_cycles')}"
+                    f"@{entry.get('max_entry_to_a3_seq')} "
+                    f"over={entry.get('over_period_count')} "
+                    f"return_margin="
+                    f"{entry.get('return_margin_status')}")
     for kind in MUX_DIAG1_EVIDENCE_KINDS:
         ev = r["diag1_evidence"][kind]
         if ev is None:

@@ -24,12 +24,13 @@ import scan_rate_diag  # noqa: E402
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
 
-def build_harness(tmp, profile=False, diag=False):
+def build_harness(tmp, profile=False, diag=False, post_a2=False):
     gcc = shutil.which("gcc") or shutil.which("cc")
     if gcc is None:
         raise unittest.SkipTest("no C compiler for the firmware harness")
     exe = os.path.join(
         tmp, "mux_phase_harness_profile" if profile
+        else "mux_phase_harness_diag_post_a2" if post_a2
         else "mux_phase_harness_diag" if diag
         else "mux_phase_harness")
     subprocess.run(
@@ -41,6 +42,7 @@ def build_harness(tmp, profile=False, diag=False):
          *(["-DMUX_DMA_PHASE_PROFILE_ENABLED=1"] if profile else []),
          *([ "-DHMK_MUX_DMA_USB_DIAG=1",
              "-DMUX_DIAG1_TEST_HOOKS=1"] if diag else []),
+         *(["-DHMK_MUX_DIAG1_POST_A2=1"] if post_a2 else []),
          os.path.join(ROOT, "scripts", "mux_phase_harness.c"),
          os.path.join(ROOT, "src", "mux_dma.c"),
          os.path.join(ROOT, "src", "mux_diag1.c"),
@@ -566,7 +568,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
         self.assertEqual(r["nvic_unexpected_mask"], 0)
         self.assertEqual(r["mount_count"], 1)
-        self.assertEqual(diag1["info"]["version"], 5)
+        self.assertEqual(diag1["info"]["version"], 6)
         self.assertEqual(r["c1_config"]["period_n"], 1944)
         self.assertEqual(r["c1_config"]["compare_k"], 540)
         self.assertEqual(r["current_config"]["start_serial"], 2)
@@ -644,7 +646,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_missing_u2", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
         ev = obj["diag1"]["record"]["diag1_evidence"]["max_t0"]
         self.assertEqual(ev["usb_class"], "usb")
         self.assertEqual(ev["t0_handler_overlap_cycles"], 1698)
@@ -691,7 +693,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_prio_mismatch", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -747,7 +749,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_missing_u2_mixed", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -810,7 +812,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         device, exit_code, stdout, stderr, obj = self.run_cli(
             "diag1_pending", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
-        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
         r = obj["diag1"]["record"]
         self.assertEqual(r["adc_isr_count"], 1)
         d = r["diag1_deferred"]
@@ -977,7 +979,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         device, exit_code, stdout, stderr, obj = self.run_cli(
             "diag1_fix6_rollover", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
-        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
         r = obj["diag1"]["record"]
         self.assertEqual(r["ring_consumed_seq"], 2)
         self.assertEqual(r["ring_latest_seq"], 2)
@@ -998,6 +1000,94 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(
             events["normal_before_primary"]
             ["next_entry_interval"], 17512)
+
+    def test_diag1_fix7_restart_intervening(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix7_restart_intervening", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["info"]["version"], 6)
+        r = obj["diag1"]["record"]
+        events = r["diag1_events"]
+        self.assertEqual(events["startup_ht"]["adc_seq"],
+                         0xFFFFFFFE)
+        self.assertEqual(events["startup_ht"]["start_serial"], 1)
+        self.assertEqual(events["restart_ht"]["adc_seq"], 0)
+        self.assertEqual(events["restart_ht"]["start_serial"], 2)
+        self.assertEqual(
+            events["normal_before_primary"]["adc_seq"],
+            0xFFFFFFFF)
+        self.assertEqual(
+            events["normal_before_primary"]
+            ["next_entry_interval"], 15552)
+        self.assertEqual(events["primary_fault"]["adc_seq"], 1)
+        relation = r["diag1_primary_relation"]
+        self.assertEqual(relation["state"], "intervening")
+        self.assertEqual(relation["intervening_count"], 1)
+        self.assertTrue(relation["generation_change"])
+        self.assertEqual(relation["previous_path"], "restart_ht")
+        self.assertEqual(relation["previous_adc_seq"], 0)
+
+    def test_diag1_fix7_startup_timing_invalid(self):
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix7_startup_invalid", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["adc_timing_invalid_count"], 1)
+        path = r["diag1_paths"]["startup_ht"]
+        self.assertEqual(path["count"], 1)
+        self.assertIsNone(path["max_inclusive_cycles"])
+        self.assertIsNone(path["max_inclusive_seq"])
+        self.assertEqual(path["max_capture_cycles"], 100)
+        self.assertEqual(path["max_capture_seq"], 1)
+        self.assertEqual(path["inclusive_valid_count"], 0)
+        self.assertEqual(path["inclusive_invalid_count"], 1)
+        self.assertIsNone(
+            r["diag1_events"]["startup_ht"]["inclusive_cycles"])
+
+    def test_diag1_fix7_post_a2_off_on(self):
+        # OFF: post-a2 fields null (never measured zero).
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix7_post_a2", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        post = obj["diag1"]["record"]["diag1_post_a2"]
+        self.assertFalse(post["enabled"])
+        self.assertIsNone(post["paths"]["normal_fast_no"])
+        # ON: same scenario, a3 = a2 + 321 per ISR.
+        exe = build_harness(self.tmp.name, diag=True,
+                            post_a2=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix7_post_a2", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        post = r["diag1_post_a2"]
+        self.assertTrue(post["enabled"])
+        self.assertEqual(post["period_cycles"], 15552)
+        self.assertEqual(
+            post["unmeasured"],
+            "post_a3_save_epilogue_exception_return")
+        self.assertTrue(
+            post["elapsed_includes_interrupt_interruption"])
+        for path in ("startup_ht", "primary_fault"):
+            entry = post["paths"][path]
+            self.assertEqual(entry["count"], 1, path)
+            self.assertEqual(entry["max_post_a2_cycles"], 321)
+            self.assertEqual(
+                entry["max_entry_to_a3_cycles"], 7221)
+            self.assertEqual(
+                entry["max_entry_to_a3"]["remaining_cycles"],
+                8331)
+            self.assertEqual(
+                entry["return_margin_status"],
+                "pending_unmeasured_post_a3")
+        normal = post["paths"]["normal_fast_no"]
+        self.assertEqual(normal["count"], 2)
+        self.assertEqual(normal["max_post_a2_cycles"], 321)
+        self.assertEqual(
+            normal["max_entry_to_a3"]["next_entry_interval"],
+            15552)
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)

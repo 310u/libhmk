@@ -118,16 +118,29 @@ typedef struct {
 #define MUX_DIAG1_RAW_PROCESSING 3u
 
 // Fix6 F6-4 per-path aggregates + same-event records.
+// Fix7 F7-2: occurrence count is separate from each
+// timing validity; a max value and its seq are pair-valid
+// (bool flags, so a valid 0 at seq 0 and count rollover
+// both keep validity).  Invalid times never enter a max
+// or the over-period count.
 typedef struct {
   uint32_t count;
   uint32_t max_inclusive;
   uint32_t max_inclusive_seq;
+  bool max_inclusive_valid;
+  uint32_t inclusive_valid_count;
+  uint32_t inclusive_invalid_count;
   uint32_t max_capture;
   uint32_t max_capture_seq;
+  bool max_capture_valid;
+  uint32_t capture_valid_count;
+  uint32_t capture_invalid_count;
   uint32_t over_count;
 } mux_diag1_path_agg_t;
 typedef struct {
-  bool valid;
+  bool valid; // occurrence identity present
+  bool timing_valid;
+  bool capture_valid;
   uint32_t start_serial;
   uint32_t reset_id;
   uint32_t adc_seq;
@@ -143,6 +156,49 @@ typedef struct {
   uint32_t next_state;
   uint32_t entry_cycle;
 } mux_diag1_event_t;
+
+#if HMK_MUX_DIAG1_POST_A2
+// Fix7 F7-5 post-a2 aggregates + same-event records.
+// Elapsed a3-a2 / a3-a0 may include higher-priority
+// interrupt interruption; it is not ADC instruction cost.
+typedef struct {
+  uint32_t count;
+  uint32_t invalid_count;
+  uint32_t missing_count;
+  uint32_t over_period_count; // entry_to_a3 >= period
+  uint32_t max_post_a2;
+  uint32_t max_post_a2_seq;
+  bool max_post_a2_valid;
+  uint32_t max_entry_to_a3;
+  uint32_t max_entry_to_a3_seq;
+  bool max_entry_to_a3_valid;
+} mux_diag1_post_agg_t;
+typedef struct {
+  bool valid;
+  uint32_t reset_id;
+  uint32_t start_serial;
+  uint32_t adc_seq;
+  uint32_t inclusive_cycles;
+  uint32_t post_a2_cycles;
+  uint32_t entry_to_a3_cycles;
+  uint32_t remaining_signed; // period - entry_to_a3, as u32
+  uint32_t next_entry_interval;
+  bool next_entry_valid;
+  uint32_t entry_cycle; // internal, for next-entry closing
+} mux_diag1_post_record_t;
+typedef struct {
+  bool valid;
+  uint32_t reset_id;
+  uint32_t start_serial;
+  uint32_t adc_seq;
+  uint32_t path;
+  uint32_t entry_cycle;
+  uint32_t a2_cycle;
+  uint32_t inclusive_cycles;
+  bool timing_valid;
+  uint32_t generation; // RESET generation at stash time
+} mux_diag1_post_pending_t;
+#endif
 
 typedef struct {
   // Writer sequence counters: usb_seq is touched only by the
@@ -392,16 +448,50 @@ typedef struct {
   // Fix6 F6-4 (ADC ISR writer, finish/finalize only).
   mux_diag1_path_agg_t path_agg[MUX_DIAG1_PATH_COUNT];
   mux_diag1_event_t events[MUX_DIAG1_EVENT_COUNT];
+  // Fix7 dedicated occurrence slots + primary relation.
+  mux_diag1_event_t occ_events[MUX_DIAG1_OCC_COUNT];
   mux_diag1_event_t last_normal;
+  mux_diag1_event_t prev_event;
+  bool primary_fixed;
+  uint32_t primary_relation_state;
+  uint32_t primary_relation_intervening;
+  bool primary_relation_intervening_valid;
+  uint32_t primary_relation_generation_change;
+  bool primary_relation_generation_valid;
+  mux_diag1_event_t primary_relation_prev;
+  bool primary_relation_prev_valid;
+  uint32_t restart_ht_replacements;
   bool ht_seen;
   uint32_t ht_last_start_serial;
   bool prev_adc_valid;
   uint32_t prev_adc_seq;
+  uint32_t prev_adc_reset_id;
+  uint32_t prev_adc_start_serial;
   uint32_t prev_adc_entry_cycle;
   uint32_t prev_next_seq;
+  uint32_t prev_next_reset_id;
+  uint32_t prev_next_start_serial;
+  uint32_t prev_next_entry_cycle;
   uint32_t prev_next_interval;
   uint32_t prev_next_state;
   bool adc_inclusive_max_valid;
+#if HMK_MUX_DIAG1_POST_A2
+  // Fix7 F7-5 (ADC ISR writer; post_seq odd while the
+  // separate post-a2 record is being written in
+  // mux_diag1_post_a2_finish, so OP8 never freezes a
+  // half-written aggregate).
+  volatile uint32_t post_seq;
+  uint32_t post_generation;
+  mux_diag1_post_agg_t post_agg[MUX_DIAG1_PATH_COUNT];
+  mux_diag1_post_record_t
+      post_records[MUX_DIAG1_PATH_COUNT]
+                  [MUX_DIAG1_POST_RECORD_COUNT];
+  mux_diag1_post_pending_t post_pending;
+  bool prev_post_valid;
+  uint32_t prev_post_seq;
+  uint32_t prev_post_path;
+  uint32_t prev_post_entry_cycle;
+#endif
 
   // OP8-committed snapshot (main-loop writer/reader).
   uint32_t snapshot_fields[MUX_DIAG1_FIELDS];
@@ -1060,6 +1150,33 @@ void mux_diag1_note_reset(void) {
   diag1.c1_config.present = false;
   diag1.prev_good_inclusive_valid = false;
   diag1.isr_max_no_usb_fast_valid = false;
+  // Fix7: event/relation records are per RESET generation
+  // and never carry over (cumulative path/post aggregates
+  // and the dedicated first-HT raw section keep their
+  // existing since-boot / survive-RESET semantics).
+  memset(diag1.events, 0, sizeof(diag1.events));
+  memset(diag1.occ_events, 0, sizeof(diag1.occ_events));
+  memset(&diag1.last_normal, 0, sizeof(diag1.last_normal));
+  memset(&diag1.prev_event, 0, sizeof(diag1.prev_event));
+  memset(&diag1.primary_relation_prev, 0,
+         sizeof(diag1.primary_relation_prev));
+  diag1.primary_fixed = false;
+  diag1.primary_relation_state = MUX_DIAG1_PRIMARY_RELATION_NONE;
+  diag1.primary_relation_intervening = 0u;
+  diag1.primary_relation_intervening_valid = false;
+  diag1.primary_relation_generation_change = 0u;
+  diag1.primary_relation_generation_valid = false;
+  diag1.primary_relation_prev_valid = false;
+  diag1.restart_ht_replacements = 0u;
+  diag1.ht_seen = false;
+  diag1.ht_last_start_serial = 0u;
+  diag1.prev_adc_valid = false;
+  diag1.prev_next_state = MUX_DIAG1_NEXT_NONE;
+#if HMK_MUX_DIAG1_POST_A2
+  diag1.post_generation++;
+  diag1.post_pending.valid = false;
+  diag1.prev_post_valid = false;
+#endif
   // Fix4: queued candidates expire (counted, identity kept);
   // dedicated first-HT/first-fault raw survives RESET.
   while (mux_diag1_load_acquire(&diag1.queue_tail) !=
@@ -1816,6 +1933,9 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   // event, applied in finish (same ISR) so finalize
   // stays light.
   diag1.prev_next_seq = diag1.prev_adc_seq;
+  diag1.prev_next_reset_id = diag1.prev_adc_reset_id;
+  diag1.prev_next_start_serial = diag1.prev_adc_start_serial;
+  diag1.prev_next_entry_cycle = diag1.prev_adc_entry_cycle;
   diag1.prev_next_interval =
       input->entry_cycle - diag1.prev_adc_entry_cycle;
   diag1.prev_next_state =
@@ -1825,7 +1945,33 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
           : MUX_DIAG1_NEXT_INTERVENING;
   diag1.prev_adc_valid = true;
   diag1.prev_adc_seq = result->adc_seq;
+  diag1.prev_adc_reset_id = input->reset_id;
+  diag1.prev_adc_start_serial = input->start_serial;
   diag1.prev_adc_entry_cycle = input->entry_cycle;
+#if HMK_MUX_DIAG1_POST_A2
+  // Fix7 F7-5: close the previous post-a2 max records'
+  // next-entry interval (next a0 - that ISR's a0).  An
+  // ambiguous (>= half DWT wrap) interval stays null.
+  if (diag1.prev_post_valid &&
+      diag1.prev_post_path < MUX_DIAG1_PATH_COUNT) {
+    const uint32_t interval =
+        input->entry_cycle - diag1.prev_post_entry_cycle;
+    if (interval < 0x80000000u) {
+      for (uint32_t k = 0u; k < MUX_DIAG1_POST_RECORD_COUNT;
+           k++) {
+        mux_diag1_post_record_t *rec =
+            &diag1.post_records[diag1.prev_post_path][k];
+        if (rec->valid &&
+            rec->adc_seq == diag1.prev_post_seq &&
+            rec->entry_cycle == diag1.prev_post_entry_cycle &&
+            !rec->next_entry_valid) {
+          rec->next_entry_interval = interval;
+          rec->next_entry_valid = true;
+        }
+      }
+    }
+  }
+#endif
   result->route = mux_diag1_route_for(
       input->publish_outcome, input->legacy_count, input->total_count,
       input->first_fault_relation);
@@ -2228,33 +2374,45 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
 
 // Fix6 F6-4 path/event recording (finish, after a2 sample;
 // lightweight fixed records, timing-invalid counts but
-// contributes no max/over measurement).
+// contributes no max/over measurement).  Fix7 separates
+// the next-entry interval from the primary-fault relation,
+// keeps startup / latest-restart HT occurrence slots, and
+// tracks the immediately previous event (timing-invalid
+// events included) for the relation check.
+static bool mux_diag1_event_is_prev_next(
+    const mux_diag1_event_t *ev) {
+  return ev->valid && ev->adc_seq == diag1.prev_next_seq &&
+         ev->reset_id == diag1.prev_next_reset_id &&
+         ev->start_serial == diag1.prev_next_start_serial &&
+         ev->entry_cycle == diag1.prev_next_entry_cycle &&
+         ev->next_state == MUX_DIAG1_NEXT_NONE;
+}
+
+static void mux_diag1_close_next_entry(mux_diag1_event_t *ev) {
+  if (mux_diag1_event_is_prev_next(ev)) {
+    ev->next_entry_interval = diag1.prev_next_interval;
+    ev->next_state = diag1.prev_next_state;
+  }
+}
+
 static void mux_diag1_record_path_event(
     const mux_diag1_adc_input_t *input,
     const mux_diag1_adc_result_t *result, uint32_t core,
     uint32_t post_core, uint32_t inclusive,
     uint32_t finalize_cycles, bool timing_valid) {
-  // Close previous event next-entry interval.
+  // Close the previous event's next-entry interval.  This
+  // is only the entry-to-entry interval; it never decides
+  // the primary-fault relation.
   if (diag1.prev_next_state != MUX_DIAG1_NEXT_NONE) {
     for (uint32_t i = 0u; i < MUX_DIAG1_EVENT_COUNT; i++) {
-      mux_diag1_event_t *ev = &diag1.events[i];
-      if (ev->valid && ev->adc_seq == diag1.prev_next_seq &&
-          ev->next_state == MUX_DIAG1_NEXT_NONE) {
-        ev->next_entry_interval = diag1.prev_next_interval;
-        ev->next_state = diag1.prev_next_state;
-      }
+      mux_diag1_close_next_entry(&diag1.events[i]);
     }
-    if (diag1.last_normal.valid &&
-        diag1.last_normal.adc_seq == diag1.prev_next_seq &&
-        diag1.last_normal.next_state == MUX_DIAG1_NEXT_NONE) {
-      diag1.last_normal.next_entry_interval =
-          diag1.prev_next_interval;
-      diag1.last_normal.next_state = diag1.prev_next_state;
+    for (uint32_t i = 0u; i < MUX_DIAG1_OCC_COUNT; i++) {
+      mux_diag1_close_next_entry(&diag1.occ_events[i]);
     }
+    mux_diag1_close_next_entry(&diag1.last_normal);
+    mux_diag1_close_next_entry(&diag1.prev_event);
   }
-// Fix6 F6-4: per-path aggregates and same-event records
-// (lightweight fixed records; timing-invalid counts but
-// contributes no max/over measurement).
   const bool outcome_fault =
       input->publish_outcome == MUX_DIAG1_OUTCOME_FAULT ||
       input->publish_outcome == MUX_DIAG1_OUTCOME_GUARD_FAULT ||
@@ -2281,25 +2439,41 @@ static void mux_diag1_record_path_event(
     path = MUX_DIAG1_PATH_NORMAL_DETAILED;
   }
   ((mux_diag1_adc_result_t *)result)->path = path;
+  // F7-2: occurrence, inclusive validity and capture
+  // validity are independent.  Capture is the finalize
+  // elapsed time; a half-wrap-or-more span is ambiguous.
+  const bool capture_valid = finalize_cycles < 0x80000000u;
   mux_diag1_path_agg_t *agg = &diag1.path_agg[path];
   agg->count++;
-  if (finalize_cycles > agg->max_capture ||
-      agg->count == 1u) {
-    agg->max_capture = finalize_cycles;
-    agg->max_capture_seq = result->adc_seq;
+  if (capture_valid) {
+    agg->capture_valid_count++;
+    if (!agg->max_capture_valid ||
+        finalize_cycles > agg->max_capture) {
+      agg->max_capture = finalize_cycles;
+      agg->max_capture_seq = result->adc_seq;
+      agg->max_capture_valid = true;
+    }
+  } else {
+    agg->capture_invalid_count++;
   }
   if (timing_valid) {
-    if (agg->count == 1u ||
+    agg->inclusive_valid_count++;
+    if (!agg->max_inclusive_valid ||
         inclusive > agg->max_inclusive) {
       agg->max_inclusive = inclusive;
       agg->max_inclusive_seq = result->adc_seq;
+      agg->max_inclusive_valid = true;
     }
     if (mux_dma_phase_isr_over_period(inclusive)) {
       agg->over_count++;
     }
+  } else {
+    agg->inclusive_invalid_count++;
   }
   mux_diag1_event_t ev;
-  ev.valid = timing_valid;
+  ev.valid = true; // occurrence identity, timing separate
+  ev.timing_valid = timing_valid;
+  ev.capture_valid = capture_valid;
   ev.start_serial = input->start_serial;
   ev.reset_id = input->reset_id;
   ev.adc_seq = result->adc_seq;
@@ -2314,44 +2488,238 @@ static void mux_diag1_record_path_event(
   ev.next_entry_interval = 0u;
   ev.next_state = MUX_DIAG1_NEXT_NONE;
   ev.entry_cycle = input->entry_cycle;
-  if (timing_valid &&
-      input->publish_outcome == MUX_DIAG1_OUTCOME_HELD &&
-      (!diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT].valid ||
-       diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT]
-               .start_serial != input->start_serial)) {
-    diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT] = ev;
-  }
   if (input->publish_outcome == MUX_DIAG1_OUTCOME_HELD) {
+    // Startup HT is fixed for the RESET generation; the
+    // restart slot holds the first HT of the latest restart
+    // serial (replacement count = serial changes that
+    // evicted a previous restart record; the startup record
+    // is never evicted).  Same-serial repeats never
+    // overwrite the first occurrence of that serial.
+    if (path == MUX_DIAG1_PATH_STARTUP_HT) {
+      if (!diag1.occ_events[MUX_DIAG1_OCC_STARTUP_HT].valid) {
+        diag1.occ_events[MUX_DIAG1_OCC_STARTUP_HT] = ev;
+      }
+    } else {
+      mux_diag1_event_t *slot =
+          &diag1.occ_events[MUX_DIAG1_OCC_RESTART_HT];
+      if (!slot->valid) {
+        *slot = ev;
+      } else if (slot->start_serial != input->start_serial ||
+                 slot->reset_id != input->reset_id) {
+        *slot = ev;
+        diag1.restart_ht_replacements++;
+      }
+    }
+    // Legacy serial_first_ht keeps its Fix6 meaning: first
+    // HT of the latest serial, timing-valid records only.
+    if (timing_valid &&
+        (!diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT].valid ||
+         diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT]
+                 .start_serial != input->start_serial)) {
+      diag1.events[MUX_DIAG1_EVENT_SERIAL_FIRST_HT] = ev;
+    }
     diag1.ht_seen = true;
     diag1.ht_last_start_serial = input->start_serial;
   }
-  if (timing_valid &&
-      input->publish_outcome == MUX_DIAG1_OUTCOME_PUBLISHED) {
-    if (!diag1.events[MUX_DIAG1_EVENT_NORMAL_MAX].valid ||
-        inclusive > diag1.events[MUX_DIAG1_EVENT_NORMAL_MAX]
-                        .inclusive_cycles) {
+  if (input->publish_outcome == MUX_DIAG1_OUTCOME_PUBLISHED) {
+    if (timing_valid &&
+        (!diag1.events[MUX_DIAG1_EVENT_NORMAL_MAX].valid ||
+         inclusive > diag1.events[MUX_DIAG1_EVENT_NORMAL_MAX]
+                         .inclusive_cycles)) {
       diag1.events[MUX_DIAG1_EVENT_NORMAL_MAX] = ev;
     }
+    // Last normal occurrence even when timing-invalid: it
+    // is still the preceding normal for relation purposes.
     diag1.last_normal = ev;
   }
-  if (primary && timing_valid &&
-      !diag1.events[MUX_DIAG1_EVENT_PRIMARY_FAULT].valid) {
-    if (diag1.last_normal.valid &&
-        diag1.last_normal.next_state ==
-            MUX_DIAG1_NEXT_NONE) {
-      diag1.last_normal.next_entry_interval =
-          input->entry_cycle - diag1.last_normal.entry_cycle;
-      diag1.last_normal.next_state =
-          result->adc_seq == diag1.last_normal.adc_seq + 1u
-              ? MUX_DIAG1_NEXT_IMMEDIATE
-              : MUX_DIAG1_NEXT_INTERVENING;
+  if (primary && !diag1.primary_fixed) {
+    // Fix the relation and the related records at primary
+    // determination; secondary faults never update them.
+    diag1.primary_fixed = true;
+    diag1.occ_events[MUX_DIAG1_OCC_PRIMARY_FAULT] = ev;
+    if (timing_valid) {
+      diag1.events[MUX_DIAG1_EVENT_PRIMARY_FAULT] = ev;
     }
-    diag1.events[MUX_DIAG1_EVENT_NORMAL_BEFORE_PRIMARY] =
-        diag1.last_normal;
-    diag1.events[MUX_DIAG1_EVENT_PRIMARY_FAULT] = ev;
+    diag1.primary_relation_prev = diag1.prev_event;
+    diag1.primary_relation_prev_valid = diag1.prev_event.valid;
+    if (!diag1.last_normal.valid) {
+      diag1.primary_relation_state =
+          MUX_DIAG1_PRIMARY_RELATION_NO_PRECEDING_NORMAL;
+      diag1.primary_relation_intervening_valid = false;
+      diag1.primary_relation_generation_valid = false;
+    } else {
+      diag1.occ_events[MUX_DIAG1_OCC_NORMAL_BEFORE_PRIMARY] =
+          diag1.last_normal;
+      if (diag1.last_normal.timing_valid) {
+        diag1.events[MUX_DIAG1_EVENT_NORMAL_BEFORE_PRIMARY] =
+            diag1.last_normal;
+      }
+      const uint32_t seq_diff =
+          result->adc_seq - diag1.last_normal.adc_seq;
+      const bool generation_change =
+          diag1.last_normal.reset_id != input->reset_id ||
+          diag1.last_normal.start_serial != input->start_serial;
+      diag1.primary_relation_generation_change =
+          generation_change ? 1u : 0u;
+      diag1.primary_relation_generation_valid = true;
+      const bool prev_is_normal =
+          diag1.prev_event.valid &&
+          diag1.prev_event.adc_seq ==
+              diag1.last_normal.adc_seq &&
+          diag1.prev_event.reset_id ==
+              diag1.last_normal.reset_id &&
+          diag1.prev_event.start_serial ==
+              diag1.last_normal.start_serial &&
+          diag1.prev_event.entry_cycle ==
+              diag1.last_normal.entry_cycle &&
+          (diag1.prev_event.path ==
+               MUX_DIAG1_PATH_NORMAL_FAST_NO ||
+           diag1.prev_event.path ==
+               MUX_DIAG1_PATH_NORMAL_DETAILED);
+      const bool prev_is_immediate =
+          diag1.prev_event.valid &&
+          result->adc_seq == diag1.prev_event.adc_seq + 1u;
+      if (!prev_is_immediate || seq_diff == 0u) {
+        // Insufficient / inconsistent predecessor record:
+        // relation is unknown, never guessed adjacent.
+        diag1.primary_relation_state =
+            MUX_DIAG1_PRIMARY_RELATION_UNKNOWN;
+        diag1.primary_relation_intervening_valid = false;
+      } else if (prev_is_normal && seq_diff == 1u &&
+                 !generation_change) {
+        diag1.primary_relation_state =
+            MUX_DIAG1_PRIMARY_RELATION_IMMEDIATE;
+        diag1.primary_relation_intervening = 0u;
+        diag1.primary_relation_intervening_valid = true;
+      } else {
+        diag1.primary_relation_state =
+            MUX_DIAG1_PRIMARY_RELATION_INTERVENING;
+        if (seq_diff >= 1u && seq_diff < 0x80000000u) {
+          diag1.primary_relation_intervening = seq_diff - 1u;
+          diag1.primary_relation_intervening_valid = true;
+        } else {
+          // Intervening is proven by the predecessor, but
+          // the count cannot be ordered in 32 bits.
+          diag1.primary_relation_intervening_valid = false;
+        }
+      }
+    }
   }
-
+  // Every counted ISR becomes the previous event for the
+  // next entry, timing-invalid included.
+  diag1.prev_event = ev;
+#if HMK_MUX_DIAG1_POST_A2
+  // Stash the separate post-a2 pending record (same event
+  // identity).  A still-pending previous record means its
+  // a3 was never taken: count it missing for its path.
+  if (diag1.post_pending.valid) {
+    diag1.post_agg[diag1.post_pending.path].missing_count++;
+  }
+  diag1.post_pending.valid = true;
+  diag1.post_pending.reset_id = input->reset_id;
+  diag1.post_pending.start_serial = input->start_serial;
+  diag1.post_pending.adc_seq = result->adc_seq;
+  diag1.post_pending.path = path;
+  diag1.post_pending.entry_cycle = input->entry_cycle;
+  diag1.post_pending.a2_cycle =
+      input->entry_cycle + inclusive;
+  diag1.post_pending.inclusive_cycles = inclusive;
+  diag1.post_pending.timing_valid = timing_valid;
+  diag1.post_pending.generation = diag1.post_generation;
+#endif
 }
+
+#if HMK_MUX_DIAG1_POST_A2
+void mux_diag1_post_a2_finish(uint32_t a3_cycle) {
+  if (!diag1.post_pending.valid) {
+    return;
+  }
+  const mux_diag1_post_pending_t pending = diag1.post_pending;
+  diag1.post_pending.valid = false;
+  (void)__atomic_fetch_add((uint32_t *)&diag1.post_seq, 1u,
+                           __ATOMIC_ACQ_REL);
+#if defined(MUX_DIAG1_TEST_HOOKS)
+  MUX_DIAG1_TEST_HOOK(MUX_DIAG1_TEST_HOOK_POST_A2_WRITE);
+#endif
+  // A RESET during the write invalidates this record; do
+  // not resurrect pre-RESET aggregates after it.
+  if (pending.generation == diag1.post_generation) {
+    const uint32_t post_a2 = a3_cycle - pending.a2_cycle;
+    const uint32_t entry_to_a3 = a3_cycle - pending.entry_cycle;
+    // Ambiguous spans (>= half a DWT wrap) are invalid;
+    // shorter elapsed times may include higher-priority
+    // interrupt interruption and are reported as elapsed,
+    // not as ADC instruction cost.
+    const bool valid = pending.timing_valid &&
+                       post_a2 < 0x80000000u &&
+                       entry_to_a3 < 0x80000000u &&
+                       pending.inclusive_cycles + post_a2 ==
+                           entry_to_a3;
+    mux_diag1_post_agg_t *agg = &diag1.post_agg[pending.path];
+    agg->count++;
+    if (!valid) {
+      agg->invalid_count++;
+    } else {
+      if (entry_to_a3 >= MUX_DIAG1_PERIOD_CYCLES) {
+        agg->over_period_count++;
+      }
+      if (!agg->max_post_a2_valid ||
+          post_a2 > agg->max_post_a2) {
+        agg->max_post_a2 = post_a2;
+        agg->max_post_a2_seq = pending.adc_seq;
+        agg->max_post_a2_valid = true;
+      }
+      if (!agg->max_entry_to_a3_valid ||
+          entry_to_a3 > agg->max_entry_to_a3) {
+        agg->max_entry_to_a3 = entry_to_a3;
+        agg->max_entry_to_a3_seq = pending.adc_seq;
+        agg->max_entry_to_a3_valid = true;
+      }
+      // Same-event records for the max-inclusive ISR and
+      // the max entry-to-a3 ISR, kept separately; maxima
+      // from different ISRs are never added together.
+      mux_diag1_post_record_t rec;
+      rec.valid = true;
+      rec.reset_id = pending.reset_id;
+      rec.start_serial = pending.start_serial;
+      rec.adc_seq = pending.adc_seq;
+      rec.inclusive_cycles = pending.inclusive_cycles;
+      rec.post_a2_cycles = post_a2;
+      rec.entry_to_a3_cycles = entry_to_a3;
+      rec.remaining_signed =
+          MUX_DIAG1_PERIOD_CYCLES - entry_to_a3;
+      rec.next_entry_interval = 0u;
+      rec.next_entry_valid = false;
+      rec.entry_cycle = pending.entry_cycle;
+      mux_diag1_post_record_t *max_inclusive =
+          &diag1.post_records[pending.path]
+                             [MUX_DIAG1_POST_MAX_INCLUSIVE];
+      if (!max_inclusive->valid ||
+          pending.inclusive_cycles >
+              max_inclusive->inclusive_cycles) {
+        *max_inclusive = rec;
+      }
+      mux_diag1_post_record_t *max_entry =
+          &diag1.post_records[pending.path]
+                             [MUX_DIAG1_POST_MAX_ENTRY_TO_A3];
+      if (!max_entry->valid ||
+          entry_to_a3 > max_entry->entry_to_a3_cycles) {
+        *max_entry = rec;
+      }
+      diag1.prev_post_valid = true;
+      diag1.prev_post_seq = pending.adc_seq;
+      diag1.prev_post_path = pending.path;
+      diag1.prev_post_entry_cycle = pending.entry_cycle;
+    }
+  }
+  (void)__atomic_fetch_add((uint32_t *)&diag1.post_seq, 1u,
+                           __ATOMIC_RELEASE);
+}
+#else
+void mux_diag1_post_a2_finish(uint32_t a3_cycle) {
+  (void)a3_cycle;
+}
+#endif
 
 void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
                           const mux_diag1_adc_result_t *result,
@@ -2674,8 +3042,14 @@ bool mux_diag1_snapshot_seqs(uint32_t *adc_seq, uint32_t *usb_seq) {
   *usb_seq = __atomic_load_n((uint32_t *)&diag1.usb_seq, __ATOMIC_ACQUIRE);
   const uint32_t deferred_seq =
       __atomic_load_n((uint32_t *)&diag1.deferred_seq, __ATOMIC_ACQUIRE);
+#if HMK_MUX_DIAG1_POST_A2
+  const uint32_t post_seq =
+      __atomic_load_n((uint32_t *)&diag1.post_seq, __ATOMIC_ACQUIRE);
+#else
+  const uint32_t post_seq = 0u;
+#endif
   return ((*adc_seq & 1u) == 0u) && ((*usb_seq & 1u) == 0u) &&
-         ((deferred_seq & 1u) == 0u);
+         ((deferred_seq & 1u) == 0u) && ((post_seq & 1u) == 0u);
 }
 
 static void mux_diag1_put_u16(uint8_t *dst, uint16_t value) {
@@ -3239,14 +3613,19 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     for (uint32_t i = 0u; i < MUX_DIAG1_PATH_COUNT; i++) {
       const mux_diag1_path_agg_t *agg = &diag1.path_agg[i];
       D1_TAIL5(agg->count);
-      if (agg->count > 0u) {
+      // Fix7 F7-2: each max+seq pair is masked together
+      // when no valid measurement exists for it.
+      if (agg->max_inclusive_valid) {
         D1_TAIL5(agg->max_inclusive);
         D1_TAIL5(agg->max_inclusive_seq);
-        D1_TAIL5(agg->max_capture);
-        D1_TAIL5(agg->max_capture_seq);
       } else {
         D1_TAIL5_SKIP();
         D1_TAIL5_SKIP();
+      }
+      if (agg->max_capture_valid) {
+        D1_TAIL5(agg->max_capture);
+        D1_TAIL5(agg->max_capture_seq);
+      } else {
         D1_TAIL5_SKIP();
         D1_TAIL5_SKIP();
       }
@@ -3287,6 +3666,171 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     fields[tail_start + 3u] = tail_mask[3];
 #undef D1_TAIL5_SKIP
 #undef D1_TAIL5
+  }
+  // Fix7 v6 tail (267 fields; own 9 mask words first).
+  {
+    uint32_t tail_mask[9] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const uint32_t tail_start = index;
+#define D1_TAIL6(value)                                                        \
+  do {                                                                         \
+    fields[index] = (value);                                                   \
+    tail_mask[(index - tail_start) / 32u] |=                                   \
+        1u << ((index - tail_start) % 32u);                                    \
+    index++;                                                                   \
+  } while (0)
+#define D1_TAIL6_SKIP() (index++)
+    for (uint32_t i = 0u; i < 9u; i++) {
+      D1_TAIL6(0u);
+    }
+    D1_TAIL6(HMK_MUX_DIAG1_POST_A2 ? 1u : 0u);
+    D1_TAIL6(diag1.restart_ht_replacements);
+    D1_TAIL6(diag1.primary_relation_state);
+    if (diag1.primary_relation_intervening_valid) {
+      D1_TAIL6(diag1.primary_relation_intervening);
+    } else {
+      D1_TAIL6_SKIP();
+    }
+    if (diag1.primary_relation_generation_valid) {
+      D1_TAIL6(diag1.primary_relation_generation_change);
+    } else {
+      D1_TAIL6_SKIP();
+    }
+    if (diag1.primary_relation_prev_valid) {
+      const mux_diag1_event_t *prev =
+          &diag1.primary_relation_prev;
+      D1_TAIL6(prev->path);
+      D1_TAIL6(prev->adc_seq);
+      D1_TAIL6(prev->start_serial);
+      D1_TAIL6(prev->reset_id);
+      D1_TAIL6(prev->timing_valid ? 1u : 0u);
+    } else {
+      for (uint32_t i = 0u; i < 5u; i++) {
+        D1_TAIL6_SKIP();
+      }
+    }
+    for (uint32_t i = 0u; i < MUX_DIAG1_OCC_COUNT; i++) {
+      const mux_diag1_event_t *ev = &diag1.occ_events[i];
+      if (!ev->valid) {
+        for (uint32_t j = 0u;
+             j < MUX_DIAG1_V6_EVENT_FIELDS; j++) {
+          D1_TAIL6_SKIP();
+        }
+        continue;
+      }
+      D1_TAIL6(1u);
+      D1_TAIL6(ev->timing_valid ? 1u : 0u);
+      D1_TAIL6(ev->capture_valid ? 1u : 0u);
+      D1_TAIL6(ev->start_serial);
+      D1_TAIL6(ev->reset_id);
+      D1_TAIL6(ev->adc_seq);
+      D1_TAIL6(ev->path);
+      D1_TAIL6(ev->reason_mask);
+      D1_TAIL6(ev->disposition);
+      D1_TAIL6(ev->t0_cycles);
+      if (ev->timing_valid) {
+        D1_TAIL6(ev->core_cycles);
+      } else {
+        D1_TAIL6_SKIP();
+      }
+      if (ev->capture_valid) {
+        D1_TAIL6(ev->capture_cycles);
+      } else {
+        D1_TAIL6_SKIP();
+      }
+      if (ev->timing_valid) {
+        D1_TAIL6(ev->post_core_cycles);
+        D1_TAIL6(ev->inclusive_cycles);
+      } else {
+        D1_TAIL6_SKIP();
+        D1_TAIL6_SKIP();
+      }
+      if (ev->next_state != MUX_DIAG1_NEXT_NONE) {
+        D1_TAIL6(ev->next_entry_interval);
+      } else {
+        D1_TAIL6_SKIP();
+      }
+      D1_TAIL6(ev->next_state);
+      D1_TAIL6(ev->entry_cycle);
+    }
+    for (uint32_t i = 0u; i < MUX_DIAG1_PATH_COUNT; i++) {
+      const mux_diag1_path_agg_t *agg = &diag1.path_agg[i];
+      D1_TAIL6(agg->inclusive_valid_count);
+      D1_TAIL6(agg->inclusive_invalid_count);
+      D1_TAIL6(agg->capture_valid_count);
+      D1_TAIL6(agg->capture_invalid_count);
+    }
+#if HMK_MUX_DIAG1_POST_A2
+    for (uint32_t i = 0u; i < MUX_DIAG1_PATH_COUNT; i++) {
+      const mux_diag1_post_agg_t *agg = &diag1.post_agg[i];
+      D1_TAIL6(agg->count);
+      D1_TAIL6(agg->invalid_count);
+      D1_TAIL6(agg->missing_count);
+      D1_TAIL6(agg->over_period_count);
+      if (agg->max_post_a2_valid) {
+        D1_TAIL6(agg->max_post_a2);
+        D1_TAIL6(agg->max_post_a2_seq);
+      } else {
+        D1_TAIL6_SKIP();
+        D1_TAIL6_SKIP();
+      }
+      if (agg->max_entry_to_a3_valid) {
+        D1_TAIL6(agg->max_entry_to_a3);
+        D1_TAIL6(agg->max_entry_to_a3_seq);
+      } else {
+        D1_TAIL6_SKIP();
+        D1_TAIL6_SKIP();
+      }
+    }
+    for (uint32_t i = 0u; i < MUX_DIAG1_PATH_COUNT; i++) {
+      for (uint32_t k = 0u; k < MUX_DIAG1_POST_RECORD_COUNT;
+           k++) {
+        const mux_diag1_post_record_t *rec =
+            &diag1.post_records[i][k];
+        if (!rec->valid) {
+          for (uint32_t j = 0u;
+               j < MUX_DIAG1_V6_POST_RECORD_FIELDS; j++) {
+            D1_TAIL6_SKIP();
+          }
+          continue;
+        }
+        D1_TAIL6(1u);
+        D1_TAIL6(rec->reset_id);
+        D1_TAIL6(rec->start_serial);
+        D1_TAIL6(rec->adc_seq);
+        D1_TAIL6(rec->inclusive_cycles);
+        D1_TAIL6(rec->post_a2_cycles);
+        D1_TAIL6(rec->entry_to_a3_cycles);
+        D1_TAIL6(rec->remaining_signed);
+        if (rec->next_entry_valid) {
+          D1_TAIL6(rec->next_entry_interval);
+        } else {
+          D1_TAIL6_SKIP();
+        }
+      }
+    }
+#else
+    // Post-a2 OFF: every post field is unmeasured (null),
+    // never a measured zero.
+    for (uint32_t i = 0u;
+         i < MUX_DIAG1_PATH_COUNT *
+                 MUX_DIAG1_V6_POST_AGG_FIELDS;
+         i++) {
+      D1_TAIL6_SKIP();
+    }
+    for (uint32_t i = 0u;
+         i < MUX_DIAG1_PATH_COUNT *
+                 MUX_DIAG1_POST_RECORD_COUNT *
+                 MUX_DIAG1_V6_POST_RECORD_FIELDS;
+         i++) {
+      D1_TAIL6_SKIP();
+    }
+#endif
+    fields[tail_start] = tail_mask[0] | 0x1FFu;
+    for (uint32_t i = 1u; i < 9u; i++) {
+      fields[tail_start + i] = tail_mask[i];
+    }
+#undef D1_TAIL6_SKIP
+#undef D1_TAIL6
   }
   // The cursor must land exactly on the table size; the host
   // parser independently checks byte_length/pages.
@@ -3426,6 +3970,20 @@ void mux_diag1_test_arm_adc_rollover(uint32_t adc_isr_count) {
   diag1.disp_fast_no = adc_isr_count;
   diag1.route_count[MUX_DIAG1_ROUTE_NORMAL] = adc_isr_count;
   diag1.t0_group_count[1] = 0u; // merged from disp_fast_no
+}
+void mux_diag1_test_arm_path_count(
+    uint32_t path, uint32_t count, uint32_t inclusive_valid,
+    uint32_t inclusive_invalid, uint32_t capture_valid,
+    uint32_t capture_invalid) {
+  if (path >= MUX_DIAG1_PATH_COUNT) {
+    return;
+  }
+  mux_diag1_path_agg_t *agg = &diag1.path_agg[path];
+  agg->count = count;
+  agg->inclusive_valid_count = inclusive_valid;
+  agg->inclusive_invalid_count = inclusive_invalid;
+  agg->capture_valid_count = capture_valid;
+  agg->capture_invalid_count = capture_invalid;
 }
 uint32_t mux_diag1_test_pool_used(void) {
   return mux_diag1_load_acquire(&diag1.pool_head) -
