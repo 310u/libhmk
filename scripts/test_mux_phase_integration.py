@@ -911,6 +911,65 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertTrue(ht["processed"])
         self.assertEqual(ht["usb_class"], "unknown")
 
+
+    def test_diag1_fix5_fast_no_1000(self):
+        # Fix5 F5-1: fixed T0 260 x1000, deferred every
+        # 4th: first HT detailed, other 999 FAST_NO.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix5_fast_no", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["adc_isr_count"], 1000)
+        d = r["diag1_deferred"]
+        self.assertEqual(d["fast_no_count"], 999)
+        self.assertEqual(d["enqueued_count"], 1)
+        self.assertEqual(d["processed_count"], 1)
+        self.assertEqual(d["dropped_count"], 0)
+        self.assertEqual(d["pending_count"], 0)
+        self.assertTrue(d["complete"])
+        self.assertEqual(r["t0_no_usb_count"], 1000)
+        self.assertEqual(
+            r["t0_no_usb_total_lo"] +
+            (r["t0_no_usb_total_hi"] << 32), 260000)
+        self.assertEqual(r["t0_no_usb_max_cycles"], 260)
+        ev = r["diag1_evidence"]["max_t0_no_usb"]
+        self.assertEqual(ev["adc_seq"], 1)
+
+    def test_diag1_fix5_queue_reuse_injection(self):
+        # Fix5 F5-2: 9th candidate injected after the first
+        # tail publication is processed once, in order.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix5_queue_reuse", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        d = r["diag1_deferred"]
+        self.assertEqual(d["enqueued_count"], 9)
+        self.assertEqual(d["processed_count"], 9)
+        self.assertEqual(d["pending_count"], 0)
+        self.assertEqual(d["dropped_count"], 0)
+        self.assertTrue(d["complete"])
+        ev = r["diag1_evidence"]["max_t0_no_usb"]
+        self.assertEqual(ev["adc_seq"], 9)
+        self.assertEqual(ev["t0_cycles"], 268)
+
+    def test_diag1_fix5_usb_rollover_evidence(self):
+        # Fix5 F5-3: M-1, M, 1, 2 chronological in evidence,
+        # sequence 0 never published.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix5_usb_rollover", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["ring_latest_seq"], 2)
+        self.assertEqual(r["ring_consumed_seq"], 2)
+        ev = r["diag1_evidence"]["max_t0"]
+        self.assertEqual(ev["usb_event_count"], 4)
+        seqs = [u["seq"] for u in ev["usb_events"]]
+        self.assertEqual(
+            seqs, [0xFFFFFFFE, 0xFFFFFFFF, 1, 2])
+
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)
         device, exit_code, stdout, stderr, obj = self.run_cli(

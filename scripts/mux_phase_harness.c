@@ -778,9 +778,46 @@ static uint32_t diag1_mock_clock(void) { return diag1_mock_log_end; }
 // USB, T0 2539, dedicated first-HT section), 8 queued
 // timing-invalid (post_core half-range) then normal,
 // 9 queue-full dropped max then next-best, 10 first HT
-// timing-invalid.  Fix4: the
+// timing-invalid, 11 Fix5 FAST_NO 1000 fixed T0 (deferred
+// every 4th), 12 Fix5 queue reuse injection after tail
+// publish, 13 Fix5 USB sequence rollover M-1/M/1/2.
+// Fix4: the
 // ADC ISR only captures; assertions run on the deferred
 // result after mux_diag1_deferred_drain (mode 6 excepted).
+
+#if defined(MUX_DIAG1_TEST_HOOKS)
+static bool diag1_fix5_injected;
+void diag1_fix5_inject_hook(uint32_t point) {
+  if (diag1_fix5_injected ||
+      point != MUX_DIAG1_TEST_HOOK_AFTER_TAIL_PUBLISH) {
+    return;
+  }
+  diag1_fix5_injected = true;
+  mux_diag1_adc_input_t in;
+  memset(&in, 0, sizeof(in));
+  in.entry_cycle = 300000u;
+  in.first_t0_cycle = 300268u;
+  in.first_gpio_pre_cycle = 300288u;
+  in.exit_cycle = 306000u;
+  in.judgement_end_cycle = 300631u;
+  in.judgement_end_valid = true;
+  in.uptime_ms = 100u;
+  in.uptime_valid = true;
+  in.start_serial = 2u;
+  in.boundary = 56u;
+  in.half_flag = true;
+  in.legacy_count = 1u;
+  in.total_count = 1u;
+  in.attempts[0].t0_delta = 268u;
+  in.attempts[0].t1_delta = 414u;
+  in.attempts[0].valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+  in.publish_outcome = MUX_DIAG1_OUTCOME_PUBLISHED;
+  in.early_action = MUX_DMA_EARLY_STOP_STABLE;
+  mux_diag1_adc_result_t res;
+  mux_diag1_adc_finalize(&in, &res);
+  mux_diag1_adc_finish(&in, &res, in.exit_cycle + 900u, 100u);
+}
+#endif
 static void scenario_diag1_ex(int mode) {
   const bool contradiction = mode == 1;
   mux_diag1_board_init(true, 0x20000000u, 0u, 0u);
@@ -813,6 +850,88 @@ static void scenario_diag1_ex(int mode) {
       .ms_valid = true,
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
+
+  if (mode >= 11) {
+    // Fix5 scenarios; input builder shared by all three.
+    mux_diag1_adc_result_t res;
+    if (mode == 13) {
+#if defined(MUX_DIAG1_TEST_HOOKS)
+      mux_diag1_test_arm_usb_rollover(0xFFFFFFFEu, 98u);
+#endif
+      for (uint32_t i = 0u; i < 4u; i++) {
+        const mux_diag1_usb_event_input_t event = {
+            .irq_id = MUX_DIAG1_IRQ_OTGHS,
+            .entry_cycle = 100100u + i * 100u,
+            .exit_cycle = 100150u + i * 100u,
+            .gintsts = MUX_DIAG1_GINT_RXFLVL,
+            .gintmsk = 0xFFFFFFFFu,
+            .gint_valid = true,
+            .dma1_active = true,
+            .dma1_valid = true,
+            .retto_base = false,
+            .retto_valid = true,
+            .ms_at_exit = 100u,
+            .ms_valid = true,
+            .clock_fn = diag1_mock_clock,
+        };
+        diag1_mock_log_end = 100150u + i * 100u;
+        mux_diag1_usb_publish(&event);
+      }
+    }
+    const uint32_t count = mode == 11 ? 1000u : mode == 12 ? 8u : 1u;
+    for (uint32_t i = 0u; i < count; i++) {
+      const uint32_t entry =
+          mode == 11 ? 100000u + i * 15552u
+                     : 100000u + i * 20000u;
+      const uint32_t t0 = mode == 12 ? 260u + i : 260u;
+      mux_diag1_adc_input_t in;
+      memset(&in, 0, sizeof(in));
+      in.entry_cycle = entry;
+      in.first_t0_cycle = entry + t0;
+      in.first_gpio_pre_cycle = in.first_t0_cycle + 20u;
+      in.exit_cycle = entry + 6000u;
+      in.judgement_end_cycle = in.first_t0_cycle + 363u;
+      in.judgement_end_valid = true;
+      in.uptime_ms = 100u;
+      in.uptime_valid = true;
+      in.start_serial = 2u;
+      in.boundary = 56u;
+      in.half_flag = true;
+      in.legacy_count = 1u;
+      in.total_count = 1u;
+      in.attempts[0].t0_delta = t0;
+      in.attempts[0].t1_delta = t0 + 146u;
+      in.attempts[0].valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+      in.publish_outcome = (mode == 11 && i == 0u)
+                               ? MUX_DIAG1_OUTCOME_HELD
+                               : MUX_DIAG1_OUTCOME_PUBLISHED;
+      in.early_action = MUX_DMA_EARLY_STOP_STABLE;
+      mux_diag1_adc_finalize(&in, &res);
+      mux_diag1_adc_finish(&in, &res, in.exit_cycle + 900u, 100u);
+      if (mode == 11 && (i % 4u) == 0u) {
+        mux_diag1_deferred_task(NULL);
+      }
+    }
+    if (mode == 12) {
+#if defined(MUX_DIAG1_TEST_HOOKS)
+      // Inject the 9th candidate (T0 268) from inside
+      // deferred, immediately after the first queue_tail
+      // publication, through real finalize+finish.
+      extern void diag1_fix5_inject_hook(uint32_t point);
+      mux_diag1_test_set_deferred_hook(diag1_fix5_inject_hook);
+#endif
+      mux_diag1_deferred_drain(NULL);
+#if defined(MUX_DIAG1_TEST_HOOKS)
+      mux_diag1_test_set_deferred_hook(NULL);
+      if (mux_diag1_test_pending_count() != 0u) {
+        exit(31);
+      }
+#endif
+    } else {
+      mux_diag1_deferred_drain(NULL);
+    }
+    return;
+  }
   if (mode == 9) {
     // Eight queued (T0 2000..1993), ninth T0 3000 dropped
     // queue-full, drain, then T0 2500 must earn MAX_T0
@@ -1403,6 +1522,21 @@ int main(int argc, char **argv) {
                     "diag1_first_ht_timing_invalid") == 0) {
     scenario_step0_confirmed();
     scenario_diag1_ex(10);
+  } else if (strcmp(scenario_name, "diag1_fix5_fast_no") == 0) {
+    for (uint32_t i = 0u; i < 1000u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(11);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix5_queue_reuse") == 0) {
+    for (uint32_t i = 0u; i < 9u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(12);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix5_usb_rollover") == 0) {
+    scenario_step0_confirmed();
+    scenario_diag1_ex(13);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();

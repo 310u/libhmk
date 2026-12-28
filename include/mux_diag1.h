@@ -770,4 +770,21 @@ uint32_t mux_diag1_test_latest_seq(void);
 uint32_t mux_diag1_test_consumed_seq(void);
 uint32_t mux_diag1_test_pending_count(void);
 const mux_diag1_adc_result_t *mux_diag1_test_last_result(void);
+void mux_diag1_test_set_fast_no_total_lo(uint32_t value);
+// Deferred queue-tail publication hook points (Fix5 F5-2
+// interrupt-insertion test; never in a firmware env).
+enum {
+  MUX_DIAG1_TEST_HOOK_BEFORE_TAIL_PUBLISH = 0,
+  MUX_DIAG1_TEST_HOOK_AFTER_TAIL_PUBLISH = 1,
+};
+typedef void (*mux_diag1_test_hook_fn)(uint32_t point);
+void mux_diag1_test_set_deferred_hook(mux_diag1_test_hook_fn fn);
+uint32_t mux_diag1_test_pool_used(void);
+// Fix5 F5-3: arm USB sequence/position state near rollover
+// (test-only start position; events then go through the
+// real publish function).  next_seq is the next published
+// sequence (1..UINT32_MAX), pub_pos the published count;
+// consumed is armed at pub_pos.
+void mux_diag1_test_arm_usb_rollover(uint32_t next_seq,
+                                     uint32_t pub_pos);
 #endif

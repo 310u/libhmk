@@ -124,8 +124,17 @@ typedef struct {
   volatile uint32_t adc_seq;
 
   // USB ring (USB writer, ADC + snapshot readers).
+  // Fix5: published sequence (1..UINT32_MAX, then 1; 0 is
+  // reserved unpublished) is separate from the physical
+  // write position.  usb_write_pos is the USB writer's
+  // monotonic next slot index; usb_pub_pos is the
+  // release-published count of published events, read by
+  // the ADC side as a consistent (pub_pos, latest_seq)
+  // pair under the usb_seq odd/even bracket.
   mux_diag1_usb_entry_t ring[MUX_DIAG1_RING_ENTRIES];
-  volatile uint32_t usb_next_seq;
+  uint32_t usb_next_seq; // USB writer only; 0 = none yet
+  uint32_t usb_write_pos; // USB writer only
+  volatile uint32_t usb_pub_pos;
   volatile uint32_t usb_latest_seq;
   mux_diag1_usb_totals_t usb_totals;
   mux_diag1_usb_totals_t usb_totals_c1;
@@ -192,7 +201,8 @@ typedef struct {
   uint32_t t0_group_max[3];
   uint32_t t0_group_over[3];
   uint32_t t0_over_count;
-  uint32_t consumed_seq;
+  uint32_t consumed_seq; // last consumed published seq (report)
+  uint32_t consumed_pos; // ADC writer; published-count consumed
   bool adc_started;
   uint32_t last_start_serial;
   uint32_t last_reset_id;
@@ -258,9 +268,13 @@ typedef struct {
   // Fix4 deferred queue (ADC producer, main-loop consumer).
   mux_diag1_raw_t queue[MUX_DIAG1_QUEUE_ENTRIES];
   mux_diag1_usb_entry_t usb_pool[MUX_DIAG1_USB_POOL_ENTRIES];
-  uint32_t pool_head; // ADC writer (monotonic)
-  volatile uint32_t pool_tail; // main writer (monotonic)
-  uint32_t queue_head; // ADC writer (monotonic slot index)
+  // Fix5: monotonic ownership counters, atomic access only
+  // (never mixed with plain async access).  Producer
+  // acquire-loads tail/pool_tail; consumer release-stores
+  // them last, after FREE + pool return.
+  volatile uint32_t pool_head; // ADC writer
+  volatile uint32_t pool_tail; // main writer
+  volatile uint32_t queue_head; // ADC writer
   volatile uint32_t queue_tail; // main writer
   mux_diag1_raw_t dedicated_ht;
   mux_diag1_usb_entry_t dedicated_ht_usb[MUX_DIAG1_RING_ENTRIES];
@@ -271,7 +285,16 @@ typedef struct {
   bool first_t0_over_claimed;
   bool first_deadline_claimed;
   uint32_t isr_max_t0_seen;
+  // Fix5: USB-less comparison max, ADC-ISR single writer.
+  // Valid only for the generation (start_serial/reset_id)
+  // that captured it: a RESET-expired unprocessed candidate
+  // must not suppress later candidates of a new generation
+  // with an unsaved high value, while dedicated evidence
+  // retention is unchanged.
   uint32_t isr_max_no_usb_fast_seen;
+  uint32_t isr_max_no_usb_fast_start_serial;
+  uint32_t isr_max_no_usb_fast_reset_id;
+  bool isr_max_no_usb_fast_valid;
   uint32_t cutoff_start_seq;
   // Disposition counters (ISR writer).
   uint32_t disp_fast_no;
@@ -285,9 +308,11 @@ typedef struct {
   uint32_t capture_last_cycles;
   // Fast-path sub-aggregates (ISR writer; merged at assemble).
   uint32_t fast_no_total_lo;
+  uint32_t fast_no_total_hi; // carry out of fast_no_total_lo
   uint32_t fast_no_max;
   uint32_t fast_no_over;
   uint32_t prio_unknown_total_lo;
+  uint32_t prio_unknown_total_hi;
   uint32_t prio_unknown_max;
   uint32_t prio_unknown_over;
   // Deferred counters (main writer).
@@ -343,6 +368,25 @@ typedef struct {
 } mux_diag1_state_t;
 
 static mux_diag1_state_t diag1;
+#if defined(MUX_DIAG1_TEST_HOOKS)
+static mux_diag1_test_hook_fn mux_diag1_test_hook;
+#define MUX_DIAG1_TEST_HOOK(point)                                     \
+  do {                                                                 \
+    if (mux_diag1_test_hook != NULL) {                                 \
+      mux_diag1_test_hook(point);                                      \
+    }                                                                  \
+  } while (0)
+#else
+#define MUX_DIAG1_TEST_HOOK(point) ((void)0)
+#endif
+
+static uint32_t mux_diag1_load_acquire(volatile uint32_t *ptr) {
+  return __atomic_load_n((uint32_t *)ptr, __ATOMIC_ACQUIRE);
+}
+static void mux_diag1_store_release(volatile uint32_t *ptr,
+                                    uint32_t value) {
+  __atomic_store_n((uint32_t *)ptr, value, __ATOMIC_RELEASE);
+}
 
 static void mux_diag1_usb_begin(void) {
   (void)__atomic_fetch_add((uint32_t *)&diag1.usb_seq, 1u,
@@ -359,6 +403,39 @@ static void mux_diag1_adc_begin(void) {
 static void mux_diag1_adc_end(void) {
   (void)__atomic_fetch_add((uint32_t *)&diag1.adc_seq, 1u,
                            __ATOMIC_RELEASE);
+}
+
+// Fix5 sequence arithmetic in the 1..UINT32_MAX cycle
+// (0 reserved).  Never plain integer comparison.
+static uint32_t mux_diag1_seq_next(uint32_t seq) {
+  return seq >= UINT32_MAX ? 1u : seq + 1u;
+}
+static uint32_t mux_diag1_seq_prev(uint32_t seq) {
+  return seq <= 1u ? UINT32_MAX : seq - 1u;
+}
+// Sequence of the event at published position pos
+// (0-indexed), given latest_seq at pub_pos - 1.
+static uint32_t mux_diag1_seq_at(uint32_t latest_seq,
+                                 uint32_t pub_pos, uint32_t pos) {
+  const uint32_t back = (pub_pos - 1u) - pos;
+  uint32_t seq = latest_seq;
+  // back < RING_ENTRIES at every call site (bounded scan).
+  for (uint32_t i = 0u; i < back; i++) {
+    seq = mux_diag1_seq_prev(seq);
+  }
+  return seq;
+}
+// Consistent (pub_pos, latest_seq) pair; false on a
+// publish race (usb_seq odd or changed).  Never waits.
+static bool mux_diag1_usb_snapshot(uint32_t *pub_pos,
+                                   uint32_t *latest_seq) {
+  const uint32_t before =
+      __atomic_load_n((uint32_t *)&diag1.usb_seq, __ATOMIC_ACQUIRE);
+  *pub_pos = mux_diag1_load_acquire(&diag1.usb_pub_pos);
+  *latest_seq = mux_diag1_load_acquire(&diag1.usb_latest_seq);
+  const uint32_t after =
+      __atomic_load_n((uint32_t *)&diag1.usb_seq, __ATOMIC_ACQUIRE);
+  return before == after && (before & 1u) == 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -690,9 +767,17 @@ uint32_t mux_diag1_usb_publish(const mux_diag1_usb_event_input_t *event) {
   const uint32_t pending =
       event->gint_valid ? (event->gintsts & event->gintmsk) : 0u;
   mux_diag1_usb_begin();
-  const uint32_t seq = ++diag1.usb_next_seq;
+  // Fix5: sequence cycles 1..UINT32_MAX then 1 (0 never
+  // published); the physical slot comes from the
+  // independent monotonic write position, advanced here
+  // (before u2) so post-u2 work stays minimal.
+  const uint32_t seq =
+      diag1.usb_next_seq == 0u ? 1u : diag1.usb_next_seq;
+  diag1.usb_next_seq = mux_diag1_seq_next(seq);
+  const uint32_t pos = diag1.usb_write_pos;
+  diag1.usb_write_pos = pos + 1u;
   mux_diag1_usb_entry_t *entry =
-      &diag1.ring[(seq - 1u) & (MUX_DIAG1_RING_ENTRIES - 1u)];
+      &diag1.ring[pos & (MUX_DIAG1_RING_ENTRIES - 1u)];
   // F1: invalidate the slot at write start, fill the payload
   // and the existing (handler) totals, sample u2, store it,
   // then release-publish the sequence last and advance the
@@ -759,7 +844,10 @@ uint32_t mux_diag1_usb_publish(const mux_diag1_usb_event_input_t *event) {
     }
   }
   __atomic_store_n((uint32_t *)&entry->seq, seq, __ATOMIC_RELEASE);
-  diag1.usb_latest_seq = seq;
+  mux_diag1_store_release(&diag1.usb_latest_seq, seq);
+  // One extra release store after u2 vs Fix4 (pub_pos);
+  // everything else post-u2 is unchanged.
+  mux_diag1_store_release(&diag1.usb_pub_pos, pos + 1u);
   mux_diag1_usb_end();
   return seq;
 }
@@ -832,7 +920,11 @@ void mux_diag1_note_c1_start(uint32_t cycle, uint32_t ms, bool ms_valid,
   // change is still classified unknown at the first finalize
   // (generation break), so this arming cannot fabricate a
   // no-USB verdict.
-  diag1.consumed_seq = diag1.usb_latest_seq;
+  uint32_t pub_pos = 0u;
+  uint32_t latest_seq = 0u;
+  (void)mux_diag1_usb_snapshot(&pub_pos, &latest_seq);
+  diag1.consumed_pos = pub_pos;
+  diag1.consumed_seq = latest_seq;
 }
 
 void mux_diag1_note_c1_end(uint32_t cycle, uint32_t ms, bool ms_valid,
@@ -919,15 +1011,24 @@ void mux_diag1_note_reset(void) {
   // copy fixed at their save time.
   diag1.c1_config.present = false;
   diag1.prev_good_inclusive_valid = false;
+  diag1.isr_max_no_usb_fast_valid = false;
   // Fix4: queued candidates expire (counted, identity kept);
   // dedicated first-HT/first-fault raw survives RESET.
-  while (diag1.queue_tail != diag1.queue_head) {
+  while (mux_diag1_load_acquire(&diag1.queue_tail) !=
+         mux_diag1_load_acquire(&diag1.queue_head)) {
+    const uint32_t tail = mux_diag1_load_acquire(&diag1.queue_tail);
     mux_diag1_raw_t *raw =
-        &diag1.queue[diag1.queue_tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
-    diag1.pool_tail += raw->usb_captured_count;
-    raw->state = MUX_DIAG1_RAW_FREE;
-    diag1.queue_tail++;
+        &diag1.queue[tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
+    const uint32_t captured = raw->usb_captured_count;
+    // Same ownership order as deferred: FREE + pool return
+    // first, queue_tail release-published last.
+    __atomic_store_n(&raw->state, MUX_DIAG1_RAW_FREE,
+                     __ATOMIC_RELEASE);
+    mux_diag1_store_release(
+        &diag1.pool_tail,
+        mux_diag1_load_acquire(&diag1.pool_tail) + captured);
     diag1.deferred_expired++;
+    mux_diag1_store_release(&diag1.queue_tail, tail + 1u);
   }
 }
 
@@ -1687,7 +1788,15 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   diag1.last_adc_uptime_ms = input->uptime_ms;
   diag1.last_adc_uptime_valid = input->uptime_valid;
 
-  const uint32_t latest = diag1.usb_latest_seq;
+  // Fix5: fixed published range for this ISR, as a
+  // consistent (pub_pos, latest) pair.  A publish race is
+  // never waited out and never proves no-USB.
+  uint32_t pub_pos = 0u;
+  uint32_t latest = 0u;
+  const bool usb_snapshot_ok =
+      mux_diag1_usb_snapshot(&pub_pos, &latest);
+  const uint32_t unconsumed =
+      usb_snapshot_ok ? pub_pos - diag1.consumed_pos : 1u;
   const bool outcome_fault =
       input->publish_outcome == MUX_DIAG1_OUTCOME_FAULT ||
       input->publish_outcome == MUX_DIAG1_OUTCOME_GUARD_FAULT ||
@@ -1697,12 +1806,13 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
       input->early_action == MUX_DMA_EARLY_DEADLINE_BEFORE_START ||
       (input->early_cause_bits & MUX_DMA_EARLY_BIT_TIME_LIMIT) != 0u;
   uint32_t reasons = 0u;
-  if (diag1.consumed_seq != latest) {
+  if (!usb_snapshot_ok || unconsumed != 0u) {
     reasons |= MUX_DIAG1_REASON_USB_UNCONSUMED;
   }
   const bool first_ht = input->publish_outcome == MUX_DIAG1_OUTCOME_HELD &&
                         !diag1.ht_claimed &&
-                        diag1.dedicated_ht.state == MUX_DIAG1_RAW_FREE;
+                        mux_diag1_load_acquire(&diag1.dedicated_ht.state) ==
+                            MUX_DIAG1_RAW_FREE;
   if (first_ht) {
     reasons |= MUX_DIAG1_REASON_FIRST_HT;
   }
@@ -1718,10 +1828,16 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     reasons |= MUX_DIAG1_REASON_MAX_T0;
   }
   const bool fast_eligible = !generation_mismatch && priority_consistent &&
-                             !usb_prio_mismatch &&
-                             diag1.consumed_seq == latest;
-  if (fast_eligible &&
-      result->t0_cycles > diag1.isr_max_no_usb_fast_seen) {
+                             !usb_prio_mismatch && usb_snapshot_ok &&
+                             unconsumed == 0u;
+  const uint32_t no_usb_seen =
+      (diag1.isr_max_no_usb_fast_valid &&
+       diag1.isr_max_no_usb_fast_start_serial ==
+           input->start_serial &&
+       diag1.isr_max_no_usb_fast_reset_id == input->reset_id)
+          ? diag1.isr_max_no_usb_fast_seen
+          : 0u;
+  if (fast_eligible && result->t0_cycles > no_usb_seen) {
     reasons |= MUX_DIAG1_REASON_MAX_T0_NO_USB;
   }
   if (deadline_fail && !diag1.first_deadline_claimed) {
@@ -1750,7 +1866,10 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
                   MUX_DIAG1_REASON_MAX_T0)) == 0u) {
     result->disposition = MUX_DIAG1_DISP_CUTOFF;
     diag1.disp_cutoff++;
-    diag1.consumed_seq = latest;
+    if (usb_snapshot_ok) {
+      diag1.consumed_pos = pub_pos;
+      diag1.consumed_seq = latest;
+    }
     return;
   }
   if (reasons == 0u && fast_eligible) {
@@ -1761,14 +1880,14 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     result->usb_class = MUX_DIAG1_USB_CLASS_NO;
     diag1.disp_fast_no++;
     diag1.fast_no_total_lo += result->t0_cycles;
+    if (diag1.fast_no_total_lo < result->t0_cycles) {
+      diag1.fast_no_total_hi++;
+    }
     if (result->t0_cycles > diag1.fast_no_max) {
       diag1.fast_no_max = result->t0_cycles;
     }
     if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
       diag1.fast_no_over++;
-    }
-    if (result->t0_cycles > diag1.isr_max_no_usb_fast_seen) {
-      diag1.isr_max_no_usb_fast_seen = result->t0_cycles;
     }
     return;
   }
@@ -1776,13 +1895,19 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     result->disposition = MUX_DIAG1_DISP_PRIO_UNKNOWN;
     diag1.disp_prio_unknown++;
     diag1.prio_unknown_total_lo += result->t0_cycles;
+    if (diag1.prio_unknown_total_lo < result->t0_cycles) {
+      diag1.prio_unknown_total_hi++;
+    }
     if (result->t0_cycles > diag1.prio_unknown_max) {
       diag1.prio_unknown_max = result->t0_cycles;
     }
     if (result->t0_cycles > MUX_DIAG1_T0_OVER_CYCLES) {
       diag1.prio_unknown_over++;
     }
-    diag1.consumed_seq = latest;
+    if (usb_snapshot_ok) {
+      diag1.consumed_pos = pub_pos;
+      diag1.consumed_seq = latest;
+    }
     return;
   }
 
@@ -1799,13 +1924,16 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     usb_dst = diag1.dedicated_fault_usb;
     result->disposition = MUX_DIAG1_DISP_DEDICATED_FAULT;
   } else {
-    const uint32_t depth = diag1.queue_head - diag1.queue_tail;
+    const uint32_t depth =
+        mux_diag1_load_acquire(&diag1.queue_head) -
+        mux_diag1_load_acquire(&diag1.queue_tail);
     if (depth >= MUX_DIAG1_QUEUE_ENTRIES) {
       result->disposition = MUX_DIAG1_DISP_DROPPED;
       diag1.disp_dropped++;
       return; // consumed not advanced: next candidate recaptures
     }
-    result->slot_index = diag1.queue_head & (MUX_DIAG1_QUEUE_ENTRIES - 1u);
+    result->slot_index = mux_diag1_load_acquire(&diag1.queue_head) &
+                         (MUX_DIAG1_QUEUE_ENTRIES - 1u);
     raw = &diag1.queue[result->slot_index];
     usb_dst = NULL;
     use_pool = true;
@@ -1830,9 +1958,23 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
   if (result->t0_cycles > diag1.isr_max_t0_seen) {
     diag1.isr_max_t0_seen = result->t0_cycles;
   }
+  // Fix5: the USB-less comparison max advances only when
+  // this ISR was fast-eligible (no unconsumed USB, history
+  // and generation healthy, priority consistent) and its
+  // raw record storage is confirmed (dedicated HT/fault or
+  // normal queue; a queue-full drop returned above and
+  // never reaches here).  Deferred completion is not
+  // awaited; ties keep the first capture (strict >).
+  if (fast_eligible && result->t0_cycles > no_usb_seen) {
+    diag1.isr_max_no_usb_fast_seen = result->t0_cycles;
+    diag1.isr_max_no_usb_fast_start_serial = input->start_serial;
+    diag1.isr_max_no_usb_fast_reset_id = input->reset_id;
+    diag1.isr_max_no_usb_fast_valid = true;
+  }
   diag1.disp_enqueued++;
 
-  raw->state = MUX_DIAG1_RAW_FILLING;
+  __atomic_store_n(&raw->state, MUX_DIAG1_RAW_FILLING,
+                   __ATOMIC_RELEASE);
   raw->input = *input;
   raw->adc_seq = result->adc_seq;
   raw->reason_mask = reasons;
@@ -1866,29 +2008,50 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
     }
   }
   // Bounded USB capture copy (candidate-related events).
+  // Fix5: the scan range is fixed at snapshot time and
+  // the loop ends by count (min(unconsumed, ring size));
+  // events published during the ISR are not chased, and
+  // sequence order is never judged by integer comparison.
   raw->missing = 0u;
   raw->usb_captured_count = 0u;
-  raw->usb_first_seq = diag1.consumed_seq + 1u;
   raw->usb_latest_seq = latest;
+  raw->usb_first_seq =
+      diag1.consumed_seq == 0u
+          ? 1u
+          : mux_diag1_seq_next(diag1.consumed_seq);
   if (generation_mismatch) {
-    diag1.consumed_seq = latest;
-    raw->usb_first_seq = latest + 1u;
+    if (usb_snapshot_ok) {
+      diag1.consumed_pos = pub_pos;
+      diag1.consumed_seq = latest;
+    }
+    raw->usb_first_seq =
+        latest == 0u ? 1u : mux_diag1_seq_next(latest);
+  } else if (!usb_snapshot_ok) {
+    // Publish race: history unrecoverable for this ISR,
+    // consumed not advanced, no fabricated valid event.
+    raw->missing = 1u;
+    diag1.read_race_count++;
   } else {
-    uint32_t first_seq = diag1.consumed_seq + 1u;
-    if (latest >= first_seq &&
-        latest - diag1.consumed_seq > MUX_DIAG1_RING_ENTRIES) {
-      const uint32_t lost =
-          (latest - diag1.consumed_seq) - MUX_DIAG1_RING_ENTRIES;
+    uint32_t scan_count = unconsumed;
+    if (scan_count > MUX_DIAG1_RING_ENTRIES) {
+      const uint32_t lost = scan_count - MUX_DIAG1_RING_ENTRIES;
       raw->missing += lost;
       diag1.ring_overwrite_count += lost;
-      first_seq = latest - MUX_DIAG1_RING_ENTRIES + 1u;
-      raw->usb_first_seq = first_seq;
+      scan_count = MUX_DIAG1_RING_ENTRIES;
     }
-    uint32_t consumed = latest;
+    const uint32_t start_pos = pub_pos - scan_count;
+    if (scan_count > 0u) {
+      raw->usb_first_seq =
+          mux_diag1_seq_at(latest, pub_pos, start_pos);
+    }
+    uint32_t new_consumed_pos = pub_pos;
+    uint32_t new_consumed_seq = latest;
     const uint32_t exit_rel = input->exit_cycle - input->entry_cycle;
-    for (uint32_t seq = first_seq; seq <= latest; seq++) {
+    for (uint32_t i = 0u; i < scan_count; i++) {
+      const uint32_t pos = start_pos + i;
+      const uint32_t seq = mux_diag1_seq_at(latest, pub_pos, pos);
       const mux_diag1_usb_entry_t *slot =
-          &diag1.ring[(seq - 1u) & (MUX_DIAG1_RING_ENTRIES - 1u)];
+          &diag1.ring[pos & (MUX_DIAG1_RING_ENTRIES - 1u)];
       const uint32_t seq_before =
           __atomic_load_n((uint32_t *)&slot->seq, __ATOMIC_ACQUIRE);
       mux_diag1_usb_entry_t entry;
@@ -1908,7 +2071,10 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
         raw->missing++;
         if (seq_after != seq_before) {
           diag1.read_race_count++;
-        } else if (seq_before > seq) {
+        } else if (seq_before != 0u) {
+          // A different published sequence in this slot:
+          // overwritten by a later position (distance in
+          // the 1..MAX cycle, never integer comparison).
           diag1.ring_overwrite_count++;
         } else {
           diag1.incomplete_event_count++;
@@ -1917,29 +2083,38 @@ void mux_diag1_adc_finalize(const mux_diag1_adc_input_t *input,
       }
       if ((int32_t)(entry.entry_cycle - input->entry_cycle) >=
           (int32_t)exit_rel) {
-        consumed = seq - 1u;
+        // At/after a1: carry over to the next ISR.
+        new_consumed_pos = pos;
+        new_consumed_seq =
+            pos == 0u ? 0u : mux_diag1_seq_prev(seq);
         break;
       }
       if (use_pool) {
-        if (diag1.pool_head - diag1.pool_tail >=
+        if (mux_diag1_load_acquire(&diag1.pool_head) -
+                mux_diag1_load_acquire(&diag1.pool_tail) >=
             MUX_DIAG1_USB_POOL_ENTRIES) {
           raw->packed |= 1u << 1;
           raw->missing++;
           diag1.pool_incomplete_count++;
           continue;
         }
-        diag1.usb_pool[diag1.pool_head &
+        const uint32_t pool_head =
+            mux_diag1_load_acquire(&diag1.pool_head);
+        diag1.usb_pool[pool_head &
                        (MUX_DIAG1_USB_POOL_ENTRIES - 1u)] = entry;
-        diag1.pool_head++;
+        mux_diag1_store_release(&diag1.pool_head, pool_head + 1u);
       } else {
         usb_dst[raw->usb_captured_count] = entry;
       }
       raw->usb_captured_count++;
     }
-    diag1.consumed_seq = consumed;
+    diag1.consumed_pos = new_consumed_pos;
+    diag1.consumed_seq = new_consumed_seq;
   }
   if (use_pool) {
-    diag1.queue_head++;
+    mux_diag1_store_release(
+        &diag1.queue_head,
+        mux_diag1_load_acquire(&diag1.queue_head) + 1u);
   }
 }
 
@@ -2072,11 +2247,14 @@ void mux_diag1_adc_finish(const mux_diag1_adc_input_t *input,
 // Fix4 deferred processing (main loop): bounded per call,
 // adc_seq order across queue + dedicated slots.
 static uint32_t mux_diag1_pending_count(void) {
-  uint32_t pending = diag1.queue_head - diag1.queue_tail;
-  if (diag1.dedicated_ht.state == MUX_DIAG1_RAW_READY) {
+  uint32_t pending = mux_diag1_load_acquire(&diag1.queue_head) -
+                     mux_diag1_load_acquire(&diag1.queue_tail);
+  if (mux_diag1_load_acquire(&diag1.dedicated_ht.state) ==
+      MUX_DIAG1_RAW_READY) {
     pending++;
   }
-  if (diag1.dedicated_fault.state == MUX_DIAG1_RAW_READY) {
+  if (mux_diag1_load_acquire(&diag1.dedicated_fault.state) ==
+      MUX_DIAG1_RAW_READY) {
     pending++;
   }
   return pending;
@@ -2088,9 +2266,11 @@ static bool mux_diag1_deferred_one(mux_diag1_clock_fn clock_fn) {
   const mux_diag1_usb_entry_t *captured = NULL;
   uint32_t kind = 0u; // 0 queue, 1 ht, 2 fault
   uint32_t best_seq = 0xFFFFFFFFu;
-  if (diag1.queue_tail != diag1.queue_head) {
+  const uint32_t queue_tail =
+      mux_diag1_load_acquire(&diag1.queue_tail);
+  if (queue_tail != mux_diag1_load_acquire(&diag1.queue_head)) {
     mux_diag1_raw_t *head =
-        &diag1.queue[diag1.queue_tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
+        &diag1.queue[queue_tail & (MUX_DIAG1_QUEUE_ENTRIES - 1u)];
     if (__atomic_load_n(&head->state, __ATOMIC_ACQUIRE) ==
         MUX_DIAG1_RAW_READY) {
       raw = head;
@@ -2117,16 +2297,17 @@ static bool mux_diag1_deferred_one(mux_diag1_clock_fn clock_fn) {
   if (raw == NULL) {
     return false; // head still FILLING in the ISR; retry later
   }
-  raw->state = MUX_DIAG1_RAW_PROCESSING;
+  __atomic_store_n(&raw->state, MUX_DIAG1_RAW_PROCESSING,
+                   __ATOMIC_RELEASE);
   // Pool entries for queued candidates are contiguous from
   // pool_tail in adc_seq order; copy out before correlate
   // (pool slots are freed only after processing).
   static mux_diag1_usb_entry_t captured_copy[MUX_DIAG1_RING_ENTRIES];
   if (kind == 0u) {
     for (uint32_t i = 0u; i < raw->usb_captured_count; i++) {
-      captured_copy[i] =
-          diag1.usb_pool[(diag1.pool_tail + i) &
-                         (MUX_DIAG1_USB_POOL_ENTRIES - 1u)];
+      captured_copy[i] = diag1.usb_pool[
+          (mux_diag1_load_acquire(&diag1.pool_tail) + i) &
+          (MUX_DIAG1_USB_POOL_ENTRIES - 1u)];
     }
     captured = captured_copy;
   }
@@ -2166,11 +2347,25 @@ static bool mux_diag1_deferred_one(mux_diag1_clock_fn clock_fn) {
   }
   diag1.deferred_processed++;
   diag1.processed_through_seq = raw->adc_seq;
-  if (kind == 0u) {
-    diag1.pool_tail += raw->usb_captured_count;
-    diag1.queue_tail++;
-  }
+  // Fix5 ownership return order: correlation/evidence/
+  // counts are complete and pool reads are done (captured
+  // copy).  Save return-needed values locally, FREE the
+  // slot, return the pool range, and release-publish
+  // queue_tail LAST.  After that publication the slot may
+  // already hold a new READY candidate written by an ADC
+  // interrupt, so nothing here touches raw again.
+  // Dedicated HT/fault free without advancing queue_tail
+  // (no double-FREE through a common tail).
+  const uint32_t captured_count = raw->usb_captured_count;
   __atomic_store_n(&raw->state, MUX_DIAG1_RAW_FREE, __ATOMIC_RELEASE);
+  if (kind == 0u) {
+    mux_diag1_store_release(
+        &diag1.pool_tail,
+        mux_diag1_load_acquire(&diag1.pool_tail) + captured_count);
+    MUX_DIAG1_TEST_HOOK(MUX_DIAG1_TEST_HOOK_BEFORE_TAIL_PUBLISH);
+    mux_diag1_store_release(&diag1.queue_tail, queue_tail + 1u);
+    MUX_DIAG1_TEST_HOOK(MUX_DIAG1_TEST_HOOK_AFTER_TAIL_PUBLISH);
+  }
   return true;
 }
 
@@ -2541,12 +2736,14 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     uint32_t gover = diag1.t0_group_over[group];
     if (group == 1u) {
       gcount += diag1.disp_fast_no;
-      gtotal += diag1.fast_no_total_lo;
+      gtotal += diag1.fast_no_total_lo +
+                ((uint64_t)diag1.fast_no_total_hi << 32u);
       if (diag1.fast_no_max > gmax) gmax = diag1.fast_no_max;
       gover += diag1.fast_no_over;
     } else if (group == 2u) {
       gcount += diag1.disp_prio_unknown;
-      gtotal += diag1.prio_unknown_total_lo;
+      gtotal += diag1.prio_unknown_total_lo +
+                ((uint64_t)diag1.prio_unknown_total_hi << 32u);
       if (diag1.prio_unknown_max > gmax) gmax = diag1.prio_unknown_max;
       gover += diag1.prio_unknown_over;
     }
@@ -2568,7 +2765,7 @@ void mux_diag1_assemble(uint32_t snapshot_id, uint32_t reset_id,
     D1_SKIP();
     D1_SKIP();
   }
-  D1_SET(diag1.usb_latest_seq);
+  D1_SET(mux_diag1_load_acquire(&diag1.usb_latest_seq));
   D1_SET(diag1.consumed_seq);
   D1_SET(diag1.contradiction_event_count);
   D1_SET(diag1.contradiction_adc_isr_count);
@@ -2841,24 +3038,64 @@ bool mux_diag1_command_page(uint16_t page_index,
 }
 
 #if defined(MUX_DIAG1_TEST_HOOKS)
-void mux_diag1_test_reset(void) { memset(&diag1, 0, sizeof(diag1)); }
+void mux_diag1_test_reset(void) {
+  memset(&diag1, 0, sizeof(diag1));
+  mux_diag1_test_hook = NULL;
+}
 void mux_diag1_test_ring_clear_seq(uint32_t seq) {
-  diag1.ring[(seq - 1u) & (MUX_DIAG1_RING_ENTRIES - 1u)].seq = 0u;
+  for (uint32_t i = 0u; i < MUX_DIAG1_RING_ENTRIES; i++) {
+    if (diag1.ring[i].seq == seq) {
+      diag1.ring[i].seq = 0u;
+    }
+  }
 }
 void mux_diag1_test_ring_bump_started(uint32_t count) {
-  diag1.usb_next_seq += count;
-  diag1.usb_latest_seq += count;
+  for (uint32_t i = 0u; i < count; i++) {
+    const uint32_t seq =
+        diag1.usb_next_seq == 0u ? 1u : diag1.usb_next_seq;
+    diag1.usb_next_seq = mux_diag1_seq_next(seq);
+    mux_diag1_store_release(&diag1.usb_latest_seq, seq);
+    diag1.usb_write_pos++;
+    mux_diag1_store_release(&diag1.usb_pub_pos,
+                            diag1.usb_write_pos);
+  }
+  diag1.consumed_pos = diag1.usb_write_pos;
+  diag1.consumed_seq =
+      mux_diag1_load_acquire(&diag1.usb_latest_seq);
+}
+void mux_diag1_test_arm_usb_rollover(uint32_t next_seq,
+                                     uint32_t pub_pos) {
+  diag1.usb_next_seq = next_seq;
+  diag1.usb_write_pos = pub_pos;
+  mux_diag1_store_release(&diag1.usb_pub_pos, pub_pos);
+  const uint32_t latest =
+      pub_pos == 0u ? 0u : mux_diag1_seq_prev(next_seq);
+  mux_diag1_store_release(&diag1.usb_latest_seq, latest);
+  diag1.consumed_pos = pub_pos;
+  diag1.consumed_seq = latest;
 }
 void mux_diag1_test_set_usb_seq_odd(bool odd) {
   diag1.usb_seq = odd ? 1u : 0u;
 }
-uint32_t mux_diag1_test_latest_seq(void) { return diag1.usb_latest_seq; }
+uint32_t mux_diag1_test_latest_seq(void) {
+  return mux_diag1_load_acquire(&diag1.usb_latest_seq);
+}
 uint32_t mux_diag1_test_consumed_seq(void) { return diag1.consumed_seq; }
 uint32_t mux_diag1_test_pending_count(void) {
   return mux_diag1_pending_count();
 }
 const mux_diag1_adc_result_t *mux_diag1_test_last_result(void) {
   return &diag1.last_deferred_result;
+}
+void mux_diag1_test_set_fast_no_total_lo(uint32_t value) {
+  diag1.fast_no_total_lo = value;
+}
+void mux_diag1_test_set_deferred_hook(mux_diag1_test_hook_fn fn) {
+  mux_diag1_test_hook = fn;
+}
+uint32_t mux_diag1_test_pool_used(void) {
+  return mux_diag1_load_acquire(&diag1.pool_head) -
+         mux_diag1_load_acquire(&diag1.pool_tail);
 }
 #endif
 
