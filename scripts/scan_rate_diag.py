@@ -6299,13 +6299,13 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
         if relation == 2 and intervening != 0:
             corrupt("Mux DMA phase Diag1 v6 immediate "
                     "relation intervening_count is not 0")
-        if relation == 3 and intervening == 0:
-            corrupt("Mux DMA phase Diag1 v6 intervening "
-                    "relation intervening_count is 0")
-        if relation in (0, 4) and intervening is not None:
+        if relation in (0, 1, 4) and intervening is not None:
+            # Unknown relation / unknown distance and the
+            # no-normal cases keep intervening_count null;
+            # it is never a measured zero there.
             corrupt("Mux DMA phase Diag1 v6 primary "
                     "relation intervening_count present "
-                    "without a preceding normal")
+                    "without a known intervening distance")
         if normal_occ is None and generation is not None:
             corrupt("Mux DMA phase Diag1 v6 primary "
                     "relation generation_change present "
@@ -6313,16 +6313,20 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
         if normal_occ is not None and generation not in (0, 1):
             corrupt("Mux DMA phase Diag1 v6 primary "
                     "relation generation_change is not 0/1")
+        normal_prefix = \
+            "occ_normal_before_primary_occurrence_"
+        primary_prefix = "occ_primary_fault_occurrence_"
+        # Fix8 F8-1: intervening with count 0 is the
+        # restart-with-no-completed-ISR case, accepted
+        # only under the full exception conditions below
+        # plus the F8-3 previous-event identity check.
+        restart_no_intervening = False
         if normal_occ is not None and primary_occ is not None:
             expect_generation = int(
-                fields["occ_normal_before_primary_occurrence_"
-                       "reset_id"] !=
-                fields["occ_primary_fault_occurrence_"
-                       "reset_id"] or
-                fields["occ_normal_before_primary_occurrence_"
-                       "start_serial"] !=
-                fields["occ_primary_fault_occurrence_"
-                       "start_serial"])
+                fields[normal_prefix + "reset_id"] !=
+                fields[primary_prefix + "reset_id"] or
+                fields[normal_prefix + "start_serial"] !=
+                fields[primary_prefix + "start_serial"])
             if generation != expect_generation:
                 corrupt("Mux DMA phase Diag1 v6 primary "
                         "relation generation_change "
@@ -6332,19 +6336,47 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                         "relation across a generation "
                         "change")
             seq_diff = (
-                fields["occ_primary_fault_occurrence_adc_seq"]
-                - fields["occ_normal_before_primary_"
-                         "occurrence_adc_seq"]) & 0xFFFFFFFF
+                fields[primary_prefix + "adc_seq"]
+                - fields[normal_prefix + "adc_seq"]) \
+                & 0xFFFFFFFF
             if relation == 2 and seq_diff != 1:
                 corrupt("Mux DMA phase Diag1 v6 immediate "
                         "relation adc_seq difference is "
                         "not 1")
-            if intervening is not None and \
-                    seq_diff < 0x80000000 and \
-                    intervening != seq_diff - 1:
-                corrupt("Mux DMA phase Diag1 v6 primary "
-                        "relation intervening_count "
-                        "disagrees with adc_seq difference")
+            if relation == 3:
+                if intervening is None:
+                    if seq_diff < 0x80000000:
+                        corrupt(
+                            "Mux DMA phase Diag1 v6 "
+                            "intervening relation "
+                            "intervening_count absent with "
+                            "a known adc_seq difference")
+                elif seq_diff >= 0x80000000 or \
+                        intervening != seq_diff - 1:
+                    corrupt("Mux DMA phase Diag1 v6 primary "
+                            "relation intervening_count "
+                            "disagrees with adc_seq "
+                            "difference")
+                restart_no_intervening = (
+                    intervening == 0 and generation == 1
+                    and seq_diff == 1
+                    and fields[normal_prefix + "reset_id"]
+                    == fields["reset_id"]
+                    and fields[primary_prefix + "reset_id"]
+                    == fields["reset_id"]
+                    and fields[normal_prefix + "start_serial"]
+                    != fields[primary_prefix
+                              + "start_serial"])
+                if intervening == 0 and \
+                        not restart_no_intervening:
+                    corrupt("Mux DMA phase Diag1 v6 "
+                            "intervening relation "
+                            "intervening_count is 0 without "
+                            "a restart generation change")
+        # Fix8 F8-3: previous-event identity.  The five
+        # fields are all-valid or all-unmeasured; a present
+        # record belongs to a primary fault in this RESET
+        # generation, with a known path and timing flag.
         prev_names = ("previous_path", "previous_adc_seq",
                       "previous_start_serial",
                       "previous_reset_id",
@@ -6356,19 +6388,113 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                     "relation previous-event fields are "
                     "partially unmeasured")
         if all(prev_present):
-            if fields["primary_relation_previous_path"] >= 6 \
-                    or fields["primary_relation_previous_"
-                              "timing_valid"] not in (0, 1):
+            if primary_occ is None:
                 corrupt("Mux DMA phase Diag1 v6 primary "
-                        "relation previous_path/"
-                        "previous_timing_valid is unknown")
-            if relation == 2 and fields[
-                    "primary_relation_previous_adc_seq"] != \
-                    fields["occ_normal_before_primary_"
-                           "occurrence_adc_seq"]:
-                corrupt("Mux DMA phase Diag1 v6 immediate "
-                        "relation previous event is not "
-                        "the preceding normal")
+                        "relation previous-event record "
+                        "without a "
+                        "primary_fault_occurrence")
+            if fields["primary_relation_previous_reset_id"] \
+                    != fields["reset_id"]:
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation "
+                        "primary_relation_previous_reset_id "
+                        "disagrees with the snapshot "
+                        "reset_id")
+            if fields["primary_relation_previous_path"] >= 6:
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation "
+                        "primary_relation_previous_path "
+                        "is unknown")
+            if fields["primary_relation_previous_"
+                      "timing_valid"] not in (0, 1):
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation "
+                        "primary_relation_previous_"
+                        "timing_valid is unknown")
+            # HT path/serial consistency with the fixed
+            # startup serial: a repeat startup HT is not
+            # the retained first record, so only its
+            # serial can be checked; a restart HT must
+            # not carry the startup serial even when its
+            # own slot record has since been replaced.
+            if fields["occ_startup_ht_valid"] is not None:
+                if fields["primary_relation_previous_path"] \
+                        == 0 and fields[
+                            "primary_relation_previous_"
+                            "start_serial"] != fields[
+                                "occ_startup_ht_start_serial"]:
+                    corrupt(
+                        "Mux DMA phase Diag1 v6 primary "
+                        "relation startup_ht "
+                        "primary_relation_previous_"
+                        "start_serial disagrees with "
+                        "start_serial")
+                if fields["primary_relation_previous_path"] \
+                        == 1 and fields[
+                            "primary_relation_previous_"
+                            "start_serial"] == fields[
+                                "occ_startup_ht_start_serial"]:
+                    corrupt(
+                        "Mux DMA phase Diag1 v6 primary "
+                        "relation restart_ht "
+                        "primary_relation_previous_"
+                        "start_serial disagrees with "
+                        "start_serial")
+            if relation in (2, 3) and (
+                    fields["primary_relation_previous_"
+                           "adc_seq"] + 1) & 0xFFFFFFFF != \
+                    fields[primary_prefix + "adc_seq"]:
+                # Immediate and intervening both name the
+                # ISR directly before the primary fault.
+                # Unknown relation never infers adjacency
+                # from sparse history, so it is exempt.
+                corrupt("Mux DMA phase Diag1 v6 primary "
+                        "relation "
+                        "primary_relation_previous_adc_seq "
+                        "is not immediately before the "
+                        "primary_fault_occurrence adc_seq")
+
+            def check_previous_against(prefix, event):
+                for prev_name, occ_name in (
+                        ("previous_reset_id", "reset_id"),
+                        ("previous_start_serial",
+                         "start_serial"),
+                        ("previous_adc_seq", "adc_seq"),
+                        ("previous_path", "path"),
+                        ("previous_timing_valid",
+                         "timing_valid")):
+                    if fields[f"primary_relation_{prev_name}"] \
+                            != fields[prefix + occ_name]:
+                        corrupt(
+                            "Mux DMA phase Diag1 v6 "
+                            f"primary relation {event} "
+                            f"primary_relation_{prev_name} "
+                            f"disagrees with {occ_name}")
+
+            if relation == 2 or restart_no_intervening:
+                # The previous event is the preceding
+                # normal itself, timing-invalid occurrence
+                # records included; the two normal routes
+                # are not interchangeable.
+                check_previous_against(
+                    normal_prefix,
+                    "normal_before_primary_occurrence")
+            elif relation == 3:
+                # Intervening: the previous event is not
+                # fixed to the last normal.  Cross-check a
+                # retained HT slot only when it carries
+                # the same adc_seq identifier; a replaced
+                # restart slot holds a non-corresponding
+                # later record and must not be matched
+                # against the old previous event.
+                for event in ("restart_ht", "startup_ht"):
+                    prefix = f"occ_{event}_"
+                    if fields[prefix + "valid"] is not None \
+                            and fields["primary_relation_"
+                                       "previous_adc_seq"] \
+                            == fields[prefix + "adc_seq"]:
+                        check_previous_against(prefix, event)
+                        break
         elif relation in (2, 3):
             corrupt("Mux DMA phase Diag1 v6 primary "
                     "relation without a previous-event "
@@ -6477,6 +6603,105 @@ def parse_mux_phase_diag1_record(data: bytes, info: dict) -> dict:
                             f"post_a2 {path} {record} "
                             "remaining_cycles disagrees "
                             "with entry_to_a3_cycles")
+            if post_enabled:
+                # Fix8 F8-4: each route aggregate must
+                # agree with that route's same-event detail
+                # records.  The max entry_to_a3 aggregate
+                # pair and its detail are one measurement:
+                # exact cycles and adc_seq, 0 included,
+                # and neither side may be missing alone
+                # (a wrapped valid count of 0 does not
+                # make a present detail unmeasured).
+                detail_valid = {
+                    record: fields[
+                        f"post_a2_{path}_{record}_valid"]
+                    for record in MUX_DIAG1_POST_RECORD_NAMES}
+                if (detail_valid["max_inclusive"] is None) \
+                        != (detail_valid["max_entry_to_a3"]
+                            is None):
+                    corrupt(f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} max_inclusive/"
+                            "max_entry_to_a3 detail present "
+                            "on one side only")
+                for kind in ("max_post_a2",
+                             "max_entry_to_a3"):
+                    if (fields[f"post_a2_{path}_{kind}_"
+                               "cycles"] is None) != \
+                            (detail_valid["max_entry_to_a3"]
+                             is None):
+                        corrupt(
+                            f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} "
+                            f"post_a2_{path}_{kind}_cycles "
+                            "and the max_entry_to_a3 "
+                            "detail are present on one "
+                            "side only")
+                if detail_valid["max_entry_to_a3"] \
+                        is not None:
+                    prefix = (f"post_a2_{path}_"
+                              "max_entry_to_a3_")
+                    if fields[f"post_a2_{path}_"
+                              "max_entry_to_a3_cycles"] != \
+                            fields[prefix
+                                   + "entry_to_a3_cycles"]:
+                        corrupt(
+                            f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} "
+                            f"post_a2_{path}_"
+                            "max_entry_to_a3_cycles "
+                            "disagrees with the "
+                            "max_entry_to_a3 detail "
+                            "entry_to_a3_cycles")
+                    if fields[f"post_a2_{path}_"
+                              "max_entry_to_a3_seq"] != \
+                            fields[prefix + "adc_seq"]:
+                        corrupt(
+                            f"Mux DMA phase Diag1 v6 "
+                            f"post_a2 {path} "
+                            f"post_a2_{path}_"
+                            "max_entry_to_a3_seq disagrees "
+                            "with the max_entry_to_a3 "
+                            "detail adc_seq")
+                # Each detail value stays within its route
+                # maximum.  The three maxima may come from
+                # different ISRs: their adc_seqs need not
+                # match and maxima are never added.  Detail
+                # reset_id is since-boot retained and is
+                # not compared with this snapshot.
+                for record in MUX_DIAG1_POST_RECORD_NAMES:
+                    if detail_valid[record] is None:
+                        continue
+                    prefix = f"post_a2_{path}_{record}_"
+                    maxima = (
+                        ("inclusive_cycles",
+                         fields[f"path_{path}_"
+                                "max_inclusive_cycles"],
+                         f"path_{path}_"
+                         "max_inclusive_cycles"),
+                        ("post_a2_cycles",
+                         fields[f"post_a2_{path}_"
+                                "max_post_a2_cycles"],
+                         f"post_a2_{path}_"
+                         "max_post_a2_cycles"),
+                        ("entry_to_a3_cycles",
+                         fields[f"post_a2_{path}_"
+                                "max_entry_to_a3_cycles"],
+                         f"post_a2_{path}_"
+                         "max_entry_to_a3_cycles"),
+                    )
+                    for name, maximum, max_name in maxima:
+                        if maximum is None:
+                            corrupt(
+                                f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} {record} "
+                                f"{prefix}{name} present "
+                                f"without {max_name}")
+                        if fields[prefix + name] > maximum:
+                            corrupt(
+                                f"Mux DMA phase Diag1 v6 "
+                                f"post_a2 {path} {record} "
+                                f"{prefix}{name} exceeds "
+                                f"{max_name}")
     if fields["diag_enabled"] != 1 or fields["allow_one_step"] != 0 \
             or fields["allow_step0_complete"] != 0 \
             or fields["profile_enabled"] != 0:
@@ -7886,6 +8111,8 @@ def _print_mux_phase_diag1(result: dict):
             f"  diag1 primary_relation={relation.get('state')} "
             f"intervening={relation.get('intervening_count')} "
             f"generation_change={relation.get('generation_change')} "
+            f"restart_intervened="
+            f"{relation.get('generation_change') is True} "
             f"previous={relation.get('previous_path')}"
             f"@{relation.get('previous_adc_seq')} "
             f"restart_ht_replacements="

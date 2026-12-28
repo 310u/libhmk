@@ -11,6 +11,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1088,6 +1089,233 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(
             normal["max_entry_to_a3"]["next_entry_interval"],
             15552)
+
+    def capture_diag1_raw(self, scenario, exe):
+        # Run the real CLI once, capturing the exact OP17
+        # record bytes the FW produced so corruption tests
+        # copy that valid input and mutate one field.
+        captured = {}
+        original = scan_rate_diag.parse_mux_phase_diag1_record
+
+        def wrapper(raw, info):
+            captured["raw"] = bytes(raw)
+            captured["info"] = dict(info)
+            return original(raw, info)
+
+        scan_rate_diag.parse_mux_phase_diag1_record = wrapper
+        try:
+            result = self.run_cli(scenario, exe=exe)
+        finally:
+            scan_rate_diag.parse_mux_phase_diag1_record = original
+        return captured, result
+
+    def assert_diag1_raw_mutation_rejected(
+            self, captured, field, value):
+        raw = bytearray(captured["raw"])
+        index = scan_rate_diag.MUX_PHASE_DIAG1_V6_FIELDS.index(
+            field)
+        struct.pack_into("<I", raw, index * 4, value & 0xFFFFFFFF)
+        with self.assertRaises(
+                scan_rate_diag.ProfileError) as ctx:
+            scan_rate_diag.parse_mux_phase_diag1_record(
+                bytes(raw), captured["info"])
+        self.assertEqual(ctx.exception.reason,
+                         "corrupt_phase_diag1_record")
+        self.assertIn(field, str(ctx.exception))
+
+    def test_diag1_fix8_restart_no_intervening(self):
+        # F8-1: M-1/M/0 serial 1 HT/normal/normal, then
+        # seq 1 serial 2 primary fault, no restart HT.
+        # FW relation is intervening/0/generation_change;
+        # CLI must accept it in OFF and ON, keep those
+        # values in JSON, and show the restart in display.
+        for post_a2 in (False, True):
+            exe = build_harness(self.tmp.name, diag=True,
+                                post_a2=post_a2)
+            device, exit_code, stdout, stderr, obj = \
+                self.run_cli(
+                    "diag1_fix8_restart_no_intervening",
+                    exe=exe)
+            self.assertEqual(exit_code, 0, stderr)
+            self.assertIn(scan_rate_diag.
+                          MUX_OP_PHASE_DIAG1_SNAPSHOT,
+                          device.ops)
+            self.assertIn(scan_rate_diag.
+                          MUX_OP_PHASE_DIAG1_PAGE, device.ops)
+            r = obj["diag1"]["record"]
+            events = r["diag1_events"]
+            self.assertEqual(events["startup_ht"]["adc_seq"],
+                             0xFFFFFFFE)
+            self.assertEqual(
+                events["startup_ht"]["start_serial"], 1)
+            self.assertIsNone(events["restart_ht"])
+            self.assertEqual(
+                events["normal_before_primary_occurrence"]
+                ["adc_seq"], 0)
+            self.assertEqual(
+                events["normal_before_primary_occurrence"]
+                ["start_serial"], 1)
+            self.assertEqual(
+                events["primary_fault_occurrence"]["adc_seq"],
+                1)
+            self.assertEqual(
+                events["primary_fault_occurrence"]
+                ["start_serial"], 2)
+            relation = r["diag1_primary_relation"]
+            self.assertEqual(relation["state"], "intervening")
+            self.assertEqual(relation["intervening_count"], 0)
+            self.assertTrue(relation["generation_change"])
+            self.assertEqual(relation["previous_path"],
+                             "normal_fast_no")
+            self.assertEqual(relation["previous_adc_seq"], 0)
+            self.assertEqual(
+                relation["previous_start_serial"], 1)
+            self.assertIn("restart_intervened=True", stdout)
+            post = r["diag1_post_a2"]
+            self.assertEqual(post["enabled"], post_a2)
+            if post_a2:
+                self.assertEqual(
+                    post["paths"]["startup_ht"]["count"], 1)
+                self.assertEqual(
+                    post["paths"]["restart_ht"]["count"], 0)
+                self.assertIsNone(
+                    post["paths"]["restart_ht"]
+                    ["max_entry_to_a3_cycles"])
+
+    def test_diag1_fix8_ht_same_serial_and_sequence(self):
+        # F8-2: every ISR serial 2, HT/normal/HT/primary.
+        # The repeat HT is startup side, never restart.
+        for post_a2 in (False, True):
+            exe = build_harness(self.tmp.name, diag=True,
+                                post_a2=post_a2)
+            device, exit_code, stdout, stderr, obj = \
+                self.run_cli("diag1_fix8_ht_same_serial",
+                             exe=exe)
+            self.assertEqual(exit_code, 0, stderr)
+            r = obj["diag1"]["record"]
+            paths = r["diag1_paths"]
+            self.assertEqual(paths["startup_ht"]["count"], 2)
+            self.assertEqual(paths["restart_ht"]["count"], 0)
+            events = r["diag1_events"]
+            self.assertEqual(events["startup_ht"]["adc_seq"],
+                             1)
+            self.assertEqual(
+                events["startup_ht"]["start_serial"], 2)
+            self.assertIsNone(events["restart_ht"])
+            relation = r["diag1_primary_relation"]
+            self.assertEqual(relation["state"], "intervening")
+            self.assertEqual(relation["intervening_count"], 1)
+            self.assertFalse(relation["generation_change"])
+            self.assertEqual(relation["previous_path"],
+                             "startup_ht")
+            self.assertEqual(relation["previous_adc_seq"], 3)
+            self.assertEqual(
+                relation["restart_ht_replacement_count"], 0)
+            if post_a2:
+                post = r["diag1_post_a2"]["paths"]
+                self.assertEqual(post["startup_ht"]["count"],
+                                 2)
+                self.assertEqual(post["restart_ht"]["count"],
+                                 0)
+        # HT serials 2,2,3,3,4: startup 2, restart 3,
+        # startup slot first serial 2, restart slot
+        # serial 4, one replacement.
+        for post_a2 in (False, True):
+            exe = build_harness(self.tmp.name, diag=True,
+                                post_a2=post_a2)
+            device, exit_code, stdout, stderr, obj = \
+                self.run_cli(
+                    "diag1_fix8_ht_serial_sequence", exe=exe)
+            self.assertEqual(exit_code, 0, stderr)
+            r = obj["diag1"]["record"]
+            paths = r["diag1_paths"]
+            self.assertEqual(paths["startup_ht"]["count"], 2)
+            self.assertEqual(paths["restart_ht"]["count"], 3)
+            events = r["diag1_events"]
+            self.assertEqual(events["startup_ht"]["adc_seq"],
+                             1)
+            self.assertEqual(
+                events["startup_ht"]["start_serial"], 2)
+            self.assertEqual(events["restart_ht"]["adc_seq"],
+                             5)
+            self.assertEqual(
+                events["restart_ht"]["start_serial"], 4)
+            self.assertEqual(
+                r["diag1_primary_relation"]
+                ["restart_ht_replacement_count"], 1)
+            if post_a2:
+                post = r["diag1_post_a2"]["paths"]
+                self.assertEqual(post["startup_ht"]["count"],
+                                 2)
+                self.assertEqual(post["restart_ht"]["count"],
+                                 3)
+
+    def test_diag1_fix8_previous_mutations_from_post_a2(self):
+        # F8-3: copy the valid immediate record from
+        # diag1_fix7_post_a2 (previous reset 0, serial 2,
+        # path 2) and mutate one previous field at a time.
+        exe = build_harness(self.tmp.name, diag=True)
+        captured, result = self.capture_diag1_raw(
+            "diag1_fix7_post_a2", exe)
+        device, exit_code, stdout, stderr, obj = result
+        self.assertEqual(exit_code, 0, stderr)
+        relation = obj["diag1"]["record"][
+            "diag1_primary_relation"]
+        self.assertEqual(relation["state"], "immediate")
+        self.assertEqual(relation["previous_reset_id"], 0)
+        self.assertEqual(relation["previous_start_serial"], 2)
+        self.assertEqual(relation["previous_path"],
+                         "normal_fast_no")
+        # Original input is accepted again unchanged.
+        scan_rate_diag.parse_mux_phase_diag1_record(
+            captured["raw"], captured["info"])
+        for field, value in (
+                ("primary_relation_previous_reset_id", 99),
+                ("primary_relation_previous_start_serial", 99),
+                ("primary_relation_previous_path", 4),
+                ("primary_relation_previous_timing_valid", 0),
+                ("primary_relation_previous_adc_seq", 2)):
+            self.assert_diag1_raw_mutation_rejected(
+                captured, field, value)
+
+    def test_diag1_fix8_post_a2_mutations_from_harness(self):
+        # F8-4: ON startup_ht detail is seq 1, inclusive
+        # 6900, post_a2 321, entry_to_a3 7221, remaining
+        # 8331.  Mutating only the aggregate seq or only
+        # the aggregate time (7221 -> 15551, still below
+        # the period) must be rejected naming the field.
+        exe = build_harness(self.tmp.name, diag=True,
+                            post_a2=True)
+        captured, result = self.capture_diag1_raw(
+            "diag1_fix7_post_a2", exe)
+        device, exit_code, stdout, stderr, obj = result
+        self.assertEqual(exit_code, 0, stderr)
+        entry = obj["diag1"]["record"]["diag1_post_a2"][
+            "paths"]["startup_ht"]
+        self.assertEqual(entry["max_entry_to_a3_seq"], 1)
+        self.assertEqual(entry["max_entry_to_a3_cycles"],
+                         7221)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["adc_seq"], 1)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["inclusive_cycles"],
+            6900)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["post_a2_cycles"], 321)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["entry_to_a3_cycles"],
+            7221)
+        self.assertEqual(
+            entry["max_entry_to_a3"]["remaining_cycles"],
+            8331)
+        scan_rate_diag.parse_mux_phase_diag1_record(
+            captured["raw"], captured["info"])
+        for field, value in (
+                ("post_a2_startup_ht_max_entry_to_a3_seq", 88),
+                ("post_a2_startup_ht_max_entry_to_a3_cycles",
+                 15551)):
+            self.assert_diag1_raw_mutation_rejected(
+                captured, field, value)
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)

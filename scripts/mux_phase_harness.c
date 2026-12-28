@@ -851,20 +851,25 @@ static void scenario_diag1_ex(int mode) {
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
 
-  if (mode == 15 || mode == 16 || mode == 17) {
+  if (mode >= 15 && mode <= 20) {
     // Fix7: mode 15 is the derived M-1/M/0/1 restart-HT
     // intervening scenario; mode 16 is one startup HT with
     // inclusive_end = entry - 1 and capture 100; mode 17
     // exercises post-a2 records (a3 supplied explicitly;
-    // aggregation only in the post-a2 build).
+    // aggregation only in the post-a2 build).  Fix8: mode
+    // 18 is M-1/M/0/1 with serial 1 HT/normal/normal then
+    // a serial 2 primary fault and no restart HT between;
+    // mode 19 keeps every ISR at serial 2 (HT/normal/HT/
+    // primary); mode 20 is HT serials 2,2,3,3,4.
 #if defined(MUX_DIAG1_TEST_HOOKS)
-    if (mode == 15) {
+    if (mode == 15 || mode == 18) {
       mux_diag1_test_arm_adc_rollover(0xFFFFFFFDu);
       mux_dma_state.phase_total_comparisons = 1u;
       mux_dma_state.phase_both_accept = 1u;
     }
 #endif
-    const uint32_t count = mode == 16 ? 1u : 4u;
+    const uint32_t count =
+        mode == 16 ? 1u : mode == 20 ? 5u : 4u;
     for (uint32_t i = 0u; i < count; i++) {
       const uint32_t entry = 100000u + i * 15552u;
       mux_diag1_adc_input_t in;
@@ -877,7 +882,16 @@ static void scenario_diag1_ex(int mode) {
       in.judgement_end_valid = true;
       in.uptime_ms = 100u;
       in.uptime_valid = true;
-      in.start_serial = (mode == 15 && i < 2u) ? 1u : 2u;
+      if (mode == 20) {
+        const uint32_t serials[5] = {2u, 2u, 3u, 3u, 4u};
+        in.start_serial = serials[i];
+      } else if (mode == 15) {
+        in.start_serial = i < 2u ? 1u : 2u;
+      } else if (mode == 18) {
+        in.start_serial = i < 3u ? 1u : 2u;
+      } else {
+        in.start_serial = 2u;
+      }
       in.boundary = 56u;
       in.half_flag = true;
       in.legacy_count = 1u;
@@ -885,15 +899,18 @@ static void scenario_diag1_ex(int mode) {
       in.attempts[0].t0_delta = 260u;
       in.attempts[0].t1_delta = 406u;
       in.attempts[0].valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
-      if (mode == 15) {
+      if (mode == 15 || mode == 18 || mode == 19) {
+        const bool held = i == 0u ||
+                          (mode == 15 && i == 2u) ||
+                          (mode == 19 && i == 2u);
         in.publish_outcome =
-            (i == 0u || i == 2u) ? MUX_DIAG1_OUTCOME_HELD
-            : i == 3u            ? MUX_DIAG1_OUTCOME_FAULT
-                                 : MUX_DIAG1_OUTCOME_PUBLISHED;
+            held ? MUX_DIAG1_OUTCOME_HELD
+            : i == 3u ? MUX_DIAG1_OUTCOME_FAULT
+                      : MUX_DIAG1_OUTCOME_PUBLISHED;
         in.first_fault_relation =
             i == 3u ? MUX_DIAG1_FIRST_FAULT_THIS
                     : MUX_DIAG1_FIRST_FAULT_NONE;
-      } else if (mode == 16) {
+      } else if (mode == 16 || mode == 20) {
         in.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
       } else {
         in.publish_outcome =
@@ -911,7 +928,7 @@ static void scenario_diag1_ex(int mode) {
                                      : in.exit_cycle + 900u;
       mux_diag1_adc_finish(&in, &res, a2, 100u);
 #if defined(HMK_MUX_DIAG1_POST_A2) && HMK_MUX_DIAG1_POST_A2
-      if (mode == 17) {
+      if (mode >= 17) {
         mux_diag1_post_a2_finish(a2 + 321u);
       }
 #endif
@@ -1695,6 +1712,25 @@ int main(int argc, char **argv) {
       scenario_step0_confirmed();
     }
     scenario_diag1_ex(17);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix8_restart_no_intervening") ==
+             0) {
+    for (uint32_t i = 0u; i < 4u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(18);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix8_ht_same_serial") == 0) {
+    for (uint32_t i = 0u; i < 4u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(19);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix8_ht_serial_sequence") == 0) {
+    for (uint32_t i = 0u; i < 5u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(20);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();

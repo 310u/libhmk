@@ -5440,12 +5440,23 @@ int main(void) {
             post_a2_normal_fast_no_max_post_a2_cycles=321,
             post_a2_normal_fast_no_max_post_a2_seq=7,
             post_a2_normal_fast_no_max_entry_to_a3_cycles=7221,
-            post_a2_normal_fast_no_max_entry_to_a3_seq=7)
+            post_a2_normal_fast_no_max_entry_to_a3_seq=7,
+            path_normal_fast_no_count=1,
+            path_normal_fast_no_inclusive_valid_count=1,
+            path_normal_fast_no_capture_invalid_count=1,
+            path_normal_fast_no_max_inclusive_cycles=6900,
+            path_normal_fast_no_max_inclusive_seq=7)
         observed |= {
             "post_a2_normal_fast_no_max_post_a2_cycles",
             "post_a2_normal_fast_no_max_post_a2_seq",
             "post_a2_normal_fast_no_max_entry_to_a3_cycles",
-            "post_a2_normal_fast_no_max_entry_to_a3_seq"}
+            "post_a2_normal_fast_no_max_entry_to_a3_seq",
+            "path_normal_fast_no_inclusive_valid_count",
+            "path_normal_fast_no_inclusive_invalid_count",
+            "path_normal_fast_no_capture_valid_count",
+            "path_normal_fast_no_capture_invalid_count",
+            "path_normal_fast_no_max_inclusive_cycles",
+            "path_normal_fast_no_max_inclusive_seq"}
         for record_name in ("max_inclusive", "max_entry_to_a3"):
             prefix = f"post_a2_normal_fast_no_{record_name}_"
             for name, value in (
@@ -5481,6 +5492,538 @@ int main(void) {
                 mux_phase_diag1_v6_record_bytes(
                     evidence=True, **bad), info)
         self.assertIn("remaining_cycles", str(ctx.exception))
+
+    def _diag1_fix8_relation_overrides(
+            self, relation=3, intervening=0, generation=1,
+            normal_seq=0, normal_serial=1, normal_path=2,
+            normal_timing=1, primary_seq=1, primary_serial=2,
+            previous="normal", restart_occ=None,
+            startup_occ=None, replacements=0):
+        # Synthetic v6 relation record (reset_id 2).  The
+        # previous event defaults to the preceding normal;
+        # pass a dict for an explicit previous event, or
+        # None for no previous record.  normal_seq=None /
+        # primary_seq=None omit that occurrence slot.
+        overrides = {"primary_relation_state": relation,
+                     "restart_ht_replacement_count":
+                     replacements}
+        observed = set()
+
+        def add_occ(event, seq, serial, path, timing):
+            values = {
+                "valid": 1, "timing_valid": timing,
+                "capture_valid": 1, "start_serial": serial,
+                "reset_id": 2, "adc_seq": seq, "path": path,
+                "reason_mask": 0x10, "disposition": 4,
+                "t0_cycles": 260, "capture_cycles": 100,
+                "next_state": 0, "entry_cycle": 100000,
+            }
+            if timing:
+                values.update(core_cycles=6000,
+                              post_core_cycles=900,
+                              inclusive_cycles=6900)
+            for name, value in values.items():
+                overrides[f"occ_{event}_{name}"] = value
+                observed.add(f"occ_{event}_{name}")
+
+        if normal_seq is not None:
+            add_occ("normal_before_primary_occurrence",
+                    normal_seq, normal_serial, normal_path,
+                    normal_timing)
+        if primary_seq is not None:
+            add_occ("primary_fault_occurrence", primary_seq,
+                    primary_serial, 4, 1)
+        if restart_occ is not None:
+            add_occ("restart_ht", restart_occ["adc_seq"],
+                    restart_occ["start_serial"], 1,
+                    restart_occ.get("timing_valid", 1))
+        if startup_occ is not None:
+            add_occ("startup_ht", startup_occ["adc_seq"],
+                    startup_occ["start_serial"], 0,
+                    startup_occ.get("timing_valid", 1))
+        if intervening is not None:
+            overrides["primary_relation_intervening_count"] = \
+                intervening
+            observed.add("primary_relation_intervening_count")
+        if generation is not None:
+            overrides[
+                "primary_relation_generation_change"] = \
+                generation
+            observed.add("primary_relation_generation_change")
+        if previous == "normal":
+            previous = {
+                "path": normal_path, "adc_seq": normal_seq,
+                "start_serial": normal_serial, "reset_id": 2,
+                "timing_valid": normal_timing,
+            }
+        if previous is not None:
+            for name, value in previous.items():
+                overrides[f"primary_relation_previous_{name}"] \
+                    = value
+                observed.add(
+                    f"primary_relation_previous_{name}")
+        overrides["_observed"] = observed
+        return overrides
+
+    def _parse_diag1_fix8(self, overrides):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 6}
+        return scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v6_record_bytes(
+                evidence=True, **overrides), info)
+
+    def _assert_diag1_fix8_corrupt(self, overrides, *names):
+        with self.assertRaises(
+                scan_rate_diag.ProfileError) as ctx:
+            self._parse_diag1_fix8(overrides)
+        self.assertEqual(ctx.exception.reason,
+                         "corrupt_phase_diag1_record")
+        for name in names:
+            self.assertIn(name, str(ctx.exception))
+
+    def test_phase_diag1_fix8_restart_no_intervening(self):
+        # Same serial normal -> fault M -> 0: immediate.
+        record = self._parse_diag1_fix8(
+            self._diag1_fix8_relation_overrides(
+                relation=2, intervening=0, generation=0,
+                normal_seq=0xFFFFFFFF, normal_serial=2,
+                primary_seq=0, primary_serial=2))
+        relation = record["diag1_primary_relation"]
+        self.assertEqual(relation["state"], "immediate")
+        self.assertEqual(relation["intervening_count"], 0)
+        self.assertFalse(relation["generation_change"])
+        # Serial change normal -> fault, 0 -> 1 and
+        # M -> 0: intervening 0 with generation change.
+        for normal_seq, primary_seq in (
+                (0, 1), (0xFFFFFFFF, 0)):
+            record = self._parse_diag1_fix8(
+                self._diag1_fix8_relation_overrides(
+                    normal_seq=normal_seq,
+                    primary_seq=primary_seq))
+            relation = record["diag1_primary_relation"]
+            self.assertEqual(relation["state"],
+                             "intervening")
+            self.assertEqual(relation["intervening_count"],
+                             0)
+            self.assertTrue(relation["generation_change"])
+            self.assertEqual(relation["previous_adc_seq"],
+                             normal_seq)
+        # Serial change normal -> restart HT -> fault:
+        # intervening 1, previous is the restart HT.
+        record = self._parse_diag1_fix8(
+            self._diag1_fix8_relation_overrides(
+                intervening=1, normal_seq=0, primary_seq=2,
+                previous={"path": 1, "adc_seq": 1,
+                          "start_serial": 2, "reset_id": 2,
+                          "timing_valid": 1},
+                restart_occ={"adc_seq": 1,
+                             "start_serial": 2}))
+        relation = record["diag1_primary_relation"]
+        self.assertEqual(relation["intervening_count"], 1)
+        self.assertEqual(relation["previous_path"],
+                         "restart_ht")
+        # Corrupt variants, one change from the valid
+        # intervening-0 base each.
+        base = self._diag1_fix8_relation_overrides()
+        # Same serial with intervening 0.
+        bad = self._diag1_fix8_relation_overrides(
+            normal_serial=2, primary_serial=2, generation=0)
+        self._assert_diag1_fix8_corrupt(
+            bad, "intervening_count")
+        # Different serial with immediate.
+        bad = dict(base)
+        bad["primary_relation_state"] = 2
+        self._assert_diag1_fix8_corrupt(bad, "immediate")
+        # Intervening 0 but ADC seq difference 2.
+        bad = self._diag1_fix8_relation_overrides(
+            primary_seq=2)
+        self._assert_diag1_fix8_corrupt(
+            bad, "intervening_count")
+        # Generation-change flag contradicts the serials.
+        bad = dict(base)
+        bad["primary_relation_generation_change"] = 0
+        self._assert_diag1_fix8_corrupt(
+            bad, "generation_change")
+        # Previous record missing.
+        bad = self._diag1_fix8_relation_overrides(
+            previous=None)
+        self._assert_diag1_fix8_corrupt(bad, "previous")
+        # Normal occurrence reset_id off the snapshot.
+        bad = dict(base)
+        bad["occ_normal_before_primary_occurrence_"
+            "reset_id"] = 99
+        self._assert_diag1_fix8_corrupt(
+            bad, "normal_before_primary_occurrence",
+            "reset_id")
+        # Unknown-distance intervening keeps null count:
+        # seq difference in the ambiguous half-turn range.
+        record = self._parse_diag1_fix8(
+            self._diag1_fix8_relation_overrides(
+                intervening=None, generation=0,
+                normal_seq=0, normal_serial=2,
+                primary_seq=0x80000001, primary_serial=2,
+                previous={"path": 1,
+                          "adc_seq": 0x80000000,
+                          "start_serial": 2, "reset_id": 2,
+                          "timing_valid": 1}))
+        self.assertIsNone(record["diag1_primary_relation"]
+                          ["intervening_count"])
+        # No preceding normal and unknown relation keep
+        # their meanings (null intervening / generation).
+        record = self._parse_diag1_fix8(
+            self._diag1_fix8_relation_overrides(
+                relation=4, intervening=None, generation=None,
+                normal_seq=None, primary_seq=4,
+                primary_serial=2,
+                previous={"path": 0, "adc_seq": 3,
+                          "start_serial": 2, "reset_id": 2,
+                          "timing_valid": 1}))
+        relation = record["diag1_primary_relation"]
+        self.assertEqual(relation["state"],
+                         "no_preceding_normal")
+        self.assertIsNone(relation["intervening_count"])
+        self.assertIsNone(relation["generation_change"])
+
+    def test_phase_diag1_fix8_previous_event_checks(self):
+        # Valid immediate: previous is the preceding
+        # normal (seq 3, serial 2, path 2, timing valid).
+        base = self._diag1_fix8_relation_overrides(
+            relation=2, intervening=0, generation=0,
+            normal_seq=3, normal_serial=2, primary_seq=4,
+            primary_serial=2)
+        self._parse_diag1_fix8(base)
+        # One previous field mutated at a time.
+        for field, value in (
+                ("previous_reset_id", 99),
+                ("previous_start_serial", 99),
+                ("previous_path", 4),
+                ("previous_path", 3),
+                ("previous_timing_valid", 0),
+                ("previous_adc_seq", 2)):
+            bad = dict(base)
+            bad[f"primary_relation_{field}"] = value
+            self._assert_diag1_fix8_corrupt(bad, field)
+        # Timing-invalid preceding normal: the occurrence
+        # record is still the identity to match.
+        invalid = self._diag1_fix8_relation_overrides(
+            relation=2, intervening=0, generation=0,
+            normal_seq=3, normal_serial=2, normal_timing=0,
+            primary_seq=4, primary_serial=2)
+        self._parse_diag1_fix8(invalid)
+        bad = dict(invalid)
+        bad["primary_relation_previous_timing_valid"] = 1
+        self._assert_diag1_fix8_corrupt(
+            bad, "previous_timing_valid")
+        # Intervening with a restart HT previous event:
+        # the matching restart slot is cross-checked.
+        restart = self._diag1_fix8_relation_overrides(
+            intervening=1, normal_seq=0, primary_seq=2,
+            previous={"path": 1, "adc_seq": 1,
+                      "start_serial": 2, "reset_id": 2,
+                      "timing_valid": 1},
+            restart_occ={"adc_seq": 1, "start_serial": 2})
+        self._parse_diag1_fix8(restart)
+        for field, value in (
+                ("previous_reset_id", 99),
+                ("previous_start_serial", 99),
+                ("previous_path", 0),
+                ("previous_timing_valid", 0),
+                ("previous_adc_seq", 0)):
+            bad = dict(restart)
+            bad[f"primary_relation_{field}"] = value
+            self._assert_diag1_fix8_corrupt(bad, field)
+        # Only the latest restart slot remains (replaced
+        # after the primary fault): no match with the
+        # non-corresponding record is required.
+        replaced = self._diag1_fix8_relation_overrides(
+            intervening=1, normal_seq=0, primary_seq=2,
+            previous={"path": 1, "adc_seq": 1,
+                      "start_serial": 2, "reset_id": 2,
+                      "timing_valid": 1},
+            restart_occ={"adc_seq": 10, "start_serial": 3},
+            replacements=1)
+        self._parse_diag1_fix8(replaced)
+        # Repeat startup HT previous event: not the
+        # retained first record (seq 1), but its serial
+        # must still be the startup serial.
+        repeat_startup = self._diag1_fix8_relation_overrides(
+            intervening=1, generation=0, normal_seq=2,
+            normal_serial=2, primary_seq=4,
+            primary_serial=2,
+            previous={"path": 0, "adc_seq": 3,
+                      "start_serial": 2, "reset_id": 2,
+                      "timing_valid": 1},
+            startup_occ={"adc_seq": 1, "start_serial": 2})
+        self._parse_diag1_fix8(repeat_startup)
+        bad = dict(repeat_startup)
+        bad["primary_relation_previous_start_serial"] = 99
+        self._assert_diag1_fix8_corrupt(
+            bad, "previous_start_serial")
+        # Replaced restart slot: a restart HT previous
+        # event still must not carry the startup serial.
+        replaced_serial = \
+            self._diag1_fix8_relation_overrides(
+                intervening=1, normal_seq=10,
+                primary_seq=12,
+                previous={"path": 1, "adc_seq": 11,
+                          "start_serial": 2, "reset_id": 2,
+                          "timing_valid": 1},
+                restart_occ={"adc_seq": 20,
+                             "start_serial": 3},
+                startup_occ={"adc_seq": 9,
+                             "start_serial": 1},
+                replacements=1)
+        self._parse_diag1_fix8(replaced_serial)
+        bad = dict(replaced_serial)
+        bad["primary_relation_previous_start_serial"] = 1
+        self._assert_diag1_fix8_corrupt(
+            bad, "previous_start_serial")
+        # Unknown relation: sparse history is not inferred
+        # adjacent, but the previous record itself is
+        # still checked for reset/path/timing validity.
+        unknown = self._diag1_fix8_relation_overrides(
+            relation=1, intervening=None, generation=0,
+            normal_seq=0, normal_serial=2, primary_seq=10,
+            primary_serial=2,
+            previous={"path": 0, "adc_seq": 5,
+                      "start_serial": 2, "reset_id": 2,
+                      "timing_valid": 1})
+        self._parse_diag1_fix8(unknown)
+        for field, value in (
+                ("previous_reset_id", 99),
+                ("previous_path", 6),
+                ("previous_timing_valid", 2)):
+            bad = dict(unknown)
+            bad[f"primary_relation_{field}"] = value
+            self._assert_diag1_fix8_corrupt(bad, field)
+        # Previous record without a primary fault.
+        bad = self._diag1_fix8_relation_overrides(
+            relation=0, intervening=None, generation=None,
+            normal_seq=None, primary_seq=None,
+            previous={"path": 2, "adc_seq": 3,
+                      "start_serial": 2, "reset_id": 2,
+                      "timing_valid": 1})
+        self._assert_diag1_fix8_corrupt(bad, "previous")
+
+    def _diag1_fix8_post_overrides(self):
+        # ON startup_ht: detail seq 1, inclusive 6900,
+        # post_a2 321, entry_to_a3 7221, remaining 8331.
+        overrides = {"post_a2_enabled": 1}
+        observed = set()
+        for path in scan_rate_diag.MUX_DIAG1_PATH_NAMES:
+            for name in ("count", "invalid_count",
+                         "missing_count",
+                         "over_period_count"):
+                overrides[f"post_a2_{path}_{name}"] = 0
+                observed.add(f"post_a2_{path}_{name}")
+        overrides.update(
+            post_a2_startup_ht_count=1,
+            post_a2_startup_ht_max_post_a2_cycles=321,
+            post_a2_startup_ht_max_post_a2_seq=1,
+            post_a2_startup_ht_max_entry_to_a3_cycles=7221,
+            post_a2_startup_ht_max_entry_to_a3_seq=1,
+            path_startup_ht_count=1,
+            path_startup_ht_inclusive_valid_count=1,
+            path_startup_ht_inclusive_invalid_count=0,
+            path_startup_ht_capture_valid_count=0,
+            path_startup_ht_capture_invalid_count=1,
+            path_startup_ht_max_inclusive_cycles=6900,
+            path_startup_ht_max_inclusive_seq=1)
+        observed |= {
+            "post_a2_startup_ht_max_post_a2_cycles",
+            "post_a2_startup_ht_max_post_a2_seq",
+            "post_a2_startup_ht_max_entry_to_a3_cycles",
+            "post_a2_startup_ht_max_entry_to_a3_seq",
+            "path_startup_ht_inclusive_valid_count",
+            "path_startup_ht_inclusive_invalid_count",
+            "path_startup_ht_capture_valid_count",
+            "path_startup_ht_capture_invalid_count",
+            "path_startup_ht_max_inclusive_cycles",
+            "path_startup_ht_max_inclusive_seq",
+        }
+        for record_name in ("max_inclusive",
+                            "max_entry_to_a3"):
+            prefix = f"post_a2_startup_ht_{record_name}_"
+            for name, value in (
+                    ("valid", 1), ("reset_id", 2),
+                    ("start_serial", 2), ("adc_seq", 1),
+                    ("inclusive_cycles", 6900),
+                    ("post_a2_cycles", 321),
+                    ("entry_to_a3_cycles", 7221),
+                    ("remaining_cycles", 8331),
+                    ("next_entry_interval", 15552)):
+                overrides[prefix + name] = value
+                observed.add(prefix + name)
+        overrides["_observed"] = observed
+        return overrides
+
+    def test_phase_diag1_fix8_post_a2_aggregate_detail(self):
+        base = self._diag1_fix8_post_overrides()
+        record = self._parse_diag1_fix8(base)
+        entry = record["diag1_post_a2"]["paths"][
+            "startup_ht"]
+        self.assertEqual(entry["max_entry_to_a3_cycles"],
+                         7221)
+        self.assertEqual(entry["max_entry_to_a3"]
+                         ["remaining_cycles"], 8331)
+        # Aggregate seq / time mutated one at a time.
+        # 15551 is below the period, so the over-period
+        # count check alone cannot catch it.
+        for field, value in (
+                ("post_a2_startup_ht_max_entry_to_a3_seq",
+                 88),
+                ("post_a2_startup_ht_max_entry_to_a3_cycles",
+                 15551)):
+            bad = dict(base)
+            bad[field] = value
+            self._assert_diag1_fix8_corrupt(
+                bad, "startup_ht",
+                field.rsplit("_", 1)[-1]
+                if field.endswith("_seq")
+                else "max_entry_to_a3_cycles")
+        # One side missing: aggregate pair without the
+        # detail, and detail without the aggregate pair
+        # (count wrapped to 0 must not mask it).
+        bad = dict(base)
+        bad["_observed"] = set(base["_observed"])
+        bad["_unobserved"] = {
+            f"post_a2_startup_ht_max_entry_to_a3_{name}"
+            for name in ("valid", "reset_id", "start_serial",
+                         "adc_seq", "inclusive_cycles",
+                         "post_a2_cycles",
+                         "entry_to_a3_cycles",
+                         "remaining_cycles",
+                         "next_entry_interval")}
+        bad["_observed"] -= bad["_unobserved"]
+        self._assert_diag1_fix8_corrupt(
+            bad, "startup_ht", "max_entry_to_a3")
+        bad = dict(base)
+        bad["_observed"] = set(base["_observed"]) - {
+            "post_a2_startup_ht_max_entry_to_a3_cycles",
+            "post_a2_startup_ht_max_entry_to_a3_seq"}
+        bad["_unobserved"] = {
+            "post_a2_startup_ht_max_entry_to_a3_cycles",
+            "post_a2_startup_ht_max_entry_to_a3_seq"}
+        bad["post_a2_startup_ht_count"] = 0
+        self._assert_diag1_fix8_corrupt(
+            bad, "startup_ht", "max_entry_to_a3")
+        # Valid-count rollover: count 0 with aggregate
+        # and detail present is measured, not unmeasured.
+        rolled = dict(base)
+        rolled["post_a2_startup_ht_count"] = 0
+        self._parse_diag1_fix8(rolled)
+        # Measured zero is valid on both sides.
+        zero = dict(base)
+        zero.update(
+            post_a2_startup_ht_max_post_a2_cycles=0,
+            post_a2_startup_ht_max_post_a2_seq=0,
+            post_a2_startup_ht_max_entry_to_a3_cycles=0,
+            post_a2_startup_ht_max_entry_to_a3_seq=0,
+            path_startup_ht_max_inclusive_cycles=0,
+            path_startup_ht_max_inclusive_seq=0)
+        for record_name in ("max_inclusive",
+                            "max_entry_to_a3"):
+            prefix = f"post_a2_startup_ht_{record_name}_"
+            zero.update({
+                prefix + "adc_seq": 0,
+                prefix + "inclusive_cycles": 0,
+                prefix + "post_a2_cycles": 0,
+                prefix + "entry_to_a3_cycles": 0,
+                prefix + "remaining_cycles": 15552,
+            })
+        self._parse_diag1_fix8(zero)
+        # Detail values exceeding the route maxima.
+        bad = dict(base)
+        bad.update(
+            post_a2_startup_ht_max_inclusive_inclusive_cycles=7000,
+            post_a2_startup_ht_max_inclusive_entry_to_a3_cycles=7321,
+            post_a2_startup_ht_max_inclusive_remaining_cycles=8231,
+            path_startup_ht_max_inclusive_cycles=7000)
+        self._assert_diag1_fix8_corrupt(
+            bad, "startup_ht", "entry_to_a3_cycles")
+        bad = dict(base)
+        bad.update(
+            post_a2_startup_ht_max_inclusive_inclusive_cycles=6800,
+            post_a2_startup_ht_max_inclusive_post_a2_cycles=400,
+            post_a2_startup_ht_max_inclusive_entry_to_a3_cycles=7200,
+            post_a2_startup_ht_max_inclusive_remaining_cycles=8352)
+        self._assert_diag1_fix8_corrupt(
+            bad, "startup_ht", "post_a2_cycles")
+        bad = dict(base)
+        bad.update(
+            post_a2_startup_ht_max_inclusive_inclusive_cycles=7000,
+            post_a2_startup_ht_max_inclusive_post_a2_cycles=100,
+            post_a2_startup_ht_max_inclusive_entry_to_a3_cycles=7100,
+            post_a2_startup_ht_max_inclusive_remaining_cycles=8452)
+        self._assert_diag1_fix8_corrupt(
+            bad, "startup_ht", "inclusive_cycles")
+        # Max inclusive ISR != max entry_to_a3 ISR is a
+        # valid record; maxima are never added together.
+        different = dict(base)
+        different.update(
+            post_a2_startup_ht_count=2,
+            post_a2_startup_ht_max_post_a2_cycles=5000,
+            post_a2_startup_ht_max_post_a2_seq=2,
+            post_a2_startup_ht_max_entry_to_a3_cycles=11900,
+            post_a2_startup_ht_max_entry_to_a3_seq=2,
+            path_startup_ht_count=2,
+            path_startup_ht_inclusive_valid_count=2,
+            path_startup_ht_capture_invalid_count=2,
+            path_startup_ht_max_inclusive_cycles=10000,
+            path_startup_ht_max_inclusive_seq=1,
+            post_a2_startup_ht_max_inclusive_adc_seq=1,
+            post_a2_startup_ht_max_inclusive_inclusive_cycles=10000,
+            post_a2_startup_ht_max_inclusive_post_a2_cycles=100,
+            post_a2_startup_ht_max_inclusive_entry_to_a3_cycles=10100,
+            post_a2_startup_ht_max_inclusive_remaining_cycles=5452,
+            post_a2_startup_ht_max_entry_to_a3_adc_seq=2,
+            post_a2_startup_ht_max_entry_to_a3_inclusive_cycles=6900,
+            post_a2_startup_ht_max_entry_to_a3_post_a2_cycles=5000,
+            post_a2_startup_ht_max_entry_to_a3_entry_to_a3_cycles=11900,
+            post_a2_startup_ht_max_entry_to_a3_remaining_cycles=3652)
+        record = self._parse_diag1_fix8(different)
+        entry = record["diag1_post_a2"]["paths"][
+            "startup_ht"]
+        self.assertEqual(entry["max_inclusive"]["adc_seq"],
+                         1)
+        self.assertEqual(entry["max_entry_to_a3"]
+                         ["adc_seq"], 2)
+        # ON all-invalid: no maxima, no details.
+        invalid = dict(base)
+        invalid["_observed"] = set(base["_observed"])
+        invalid["_unobserved"] = {
+            name for name in base["_observed"]
+            if name.startswith("post_a2_startup_ht_max_")}
+        invalid["_observed"] -= invalid["_unobserved"]
+        invalid.update(post_a2_startup_ht_count=2,
+                       post_a2_startup_ht_invalid_count=2)
+        self._parse_diag1_fix8(invalid)
+        # Pre-RESET detail records keep their reset_id;
+        # it is not compared with the snapshot.
+        old = dict(base)
+        for record_name in ("max_inclusive",
+                            "max_entry_to_a3"):
+            old[f"post_a2_startup_ht_{record_name}_"
+                "reset_id"] = 1
+        self._parse_diag1_fix8(old)
+        # Negative remaining is a valid signed value.
+        negative = dict(base)
+        negative.update(
+            post_a2_startup_ht_over_period_count=1,
+            post_a2_startup_ht_max_post_a2_cycles=9000,
+            post_a2_startup_ht_max_entry_to_a3_cycles=15900)
+        for record_name in ("max_inclusive",
+                            "max_entry_to_a3"):
+            prefix = f"post_a2_startup_ht_{record_name}_"
+            negative.update({
+                prefix + "post_a2_cycles": 9000,
+                prefix + "entry_to_a3_cycles": 15900,
+                prefix + "remaining_cycles":
+                (-348) & 0xFFFFFFFF,
+            })
+        record = self._parse_diag1_fix8(negative)
+        self.assertEqual(
+            record["diag1_post_a2"]["paths"]["startup_ht"]
+            ["max_entry_to_a3"]["remaining_cycles"], -348)
 
     def test_phase_diag1_unknown_version_unsupported(self):
         features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT

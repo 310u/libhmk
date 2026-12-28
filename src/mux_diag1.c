@@ -2424,8 +2424,24 @@ static void mux_diag1_record_path_event(
        result->disposition == MUX_DIAG1_DISP_DEDICATED_FAULT);
   uint32_t path;
   if (input->publish_outcome == MUX_DIAG1_OUTCOME_HELD) {
-    path = diag1.ht_seen ? MUX_DIAG1_PATH_RESTART_HT
-                         : MUX_DIAG1_PATH_STARTUP_HT;
+    // Fix8 F8-2: the first HT after RESET fixes the
+    // startup serial in its dedicated occurrence slot
+    // (timing-invalid occurrences included).  Repeats of
+    // that serial stay on the startup side; the first HT
+    // of any other serial is restart side, and repeats
+    // of a restart serial stay there.  Equality only --
+    // serial magnitude is never compared, so rollover
+    // needs no special case.  ht_last_start_serial keeps
+    // tracking the latest HT serial for the slot update
+    // below; no new state or ISR scan is added.
+    const mux_diag1_event_t *startup_ht =
+        &diag1.occ_events[MUX_DIAG1_OCC_STARTUP_HT];
+    const bool startup_side =
+        !diag1.ht_seen || !startup_ht->valid ||
+        (input->start_serial == startup_ht->start_serial &&
+         input->reset_id == startup_ht->reset_id);
+    path = startup_side ? MUX_DIAG1_PATH_STARTUP_HT
+                        : MUX_DIAG1_PATH_RESTART_HT;
   } else if (primary) {
     path = MUX_DIAG1_PATH_PRIMARY_FAULT;
   } else if (outcome_fault) {
@@ -2491,10 +2507,12 @@ static void mux_diag1_record_path_event(
   if (input->publish_outcome == MUX_DIAG1_OUTCOME_HELD) {
     // Startup HT is fixed for the RESET generation; the
     // restart slot holds the first HT of the latest restart
-    // serial (replacement count = serial changes that
-    // evicted a previous restart record; the startup record
-    // is never evicted).  Same-serial repeats never
-    // overwrite the first occurrence of that serial.
+    // serial.  Same-serial repeats on either side never
+    // overwrite the first occurrence of that serial and
+    // never count as replacements; the replacement count
+    // rises only when a different-serial HT evicts the
+    // existing restart record.  The startup record is
+    // never evicted.
     if (path == MUX_DIAG1_PATH_STARTUP_HT) {
       if (!diag1.occ_events[MUX_DIAG1_OCC_STARTUP_HT].valid) {
         diag1.occ_events[MUX_DIAG1_OCC_STARTUP_HT] = ev;
