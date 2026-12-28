@@ -3612,6 +3612,13 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
     if version >= 4:
         unobserved.update(
             name for name in names if name.startswith("first_ht_"))
+    if version >= 5:
+        unobserved.update(
+            name for name in names
+            if name.startswith("event_") or
+            (name.startswith("path_") and not name.startswith("path_tail_mask_") and
+             not name.endswith(("_count",
+                                "_over_period_count"))))
     if evidence:
         fields.update(
             usb_hs_count=1, usb_total_count=1, usb_max_cycles=1700,
@@ -3743,23 +3750,34 @@ def mux_phase_diag1_v2_record_bytes(evidence=False, version=2,
     unobserved.difference_update(overrides.pop("_observed", ()))
     fields.update(overrides)
     masks = [0] * layout[3]
-    tail_start = (len(names)
-                  - len(scan_rate_diag.MUX_PHASE_DIAG1_V4_TAIL_FIELDS)
-                  if version >= 4 else len(names))
-    tail_masks = [0, 0, 0]
+    segments = []
+    if version >= 4:
+        segments.append((
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V3_FIELDS),
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V4_TAIL_FIELDS),
+            [0, 0, 0], "deferred_tail_mask_"))
+    if version >= 5:
+        segments.append((
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V4_FIELDS),
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V5_TAIL_FIELDS),
+            [0, 0, 0, 0], "path_tail_mask_"))
     for index, name in enumerate(names):
         if name in unobserved:
             continue
-        if index >= tail_start:
-            offset = index - tail_start
-            tail_masks[offset // 32] |= 1 << (offset % 32)
-        else:
+        placed = False
+        for seg_start, seg_len, seg_masks, _prefix in segments:
+            if seg_start <= index < seg_start + seg_len:
+                offset = index - seg_start
+                seg_masks[offset // 32] |= 1 << (offset % 32)
+                placed = True
+                break
+        if not placed:
             masks[index // 32] |= 1 << (index % 32)
     for i in range(layout[3]):
         fields[f"valid_mask_{i}"] = masks[i]
-    if version >= 4:
-        for i in range(3):
-            fields[f"deferred_tail_mask_{i}"] = tail_masks[i]
+    for _start, _len, seg_masks, prefix in segments:
+        for i, mask in enumerate(seg_masks):
+            fields[f"{prefix}{i}"] = mask
     return struct.pack(
         "<" + "I" * len(names),
         *[fields[name] & 0xFFFFFFFF for name in names],
@@ -3774,6 +3792,11 @@ def mux_phase_diag1_v3_record_bytes(evidence=False, **overrides):
 def mux_phase_diag1_v4_record_bytes(evidence=False, **overrides):
     return mux_phase_diag1_v2_record_bytes(
         evidence=evidence, version=4, **overrides)
+
+
+def mux_phase_diag1_v5_record_bytes(evidence=False, **overrides):
+    return mux_phase_diag1_v2_record_bytes(
+        evidence=evidence, version=5, **overrides)
 
 
 class FakeMuxPhaseDevice:
@@ -4950,10 +4973,20 @@ int main(void) {
                          "first_retry_deadline_fail_valid")
         # Fix4 v4 anchors: 71-field tail after the v3 prefix.
         self.assertEqual(
-            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1293)
-        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 5172)
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V4_FIELDS), 1293)
         self.assertEqual(
-            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 111)
+            scan_rate_diag.MUX_PHASE_DIAG1_V4_BYTES, 5172)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_V4_PAGE_COUNT, 111)
+        # Fix6 v5 anchors: 100-field tail after the v4 prefix.
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_FIELDS), 1393)
+        self.assertEqual(scan_rate_diag.MUX_PHASE_DIAG1_BYTES, 5572)
+        self.assertEqual(
+            scan_rate_diag.MUX_PHASE_DIAG1_PAGE_COUNT, 119)
+        self.assertEqual(
+            len(scan_rate_diag.MUX_PHASE_DIAG1_V5_TAIL_FIELDS),
+            100)
         self.assertEqual(
             len(scan_rate_diag.MUX_PHASE_DIAG1_V4_TAIL_FIELDS), 71)
         fields = scan_rate_diag.MUX_PHASE_DIAG1_FIELDS
@@ -4961,6 +4994,10 @@ int main(void) {
         self.assertEqual(fields[1251], "first_ht_valid")
         self.assertEqual(fields[1292],
                          "first_retry_deadline_fail_usb_captured_count")
+        self.assertEqual(fields[1293], "path_tail_mask_0")
+        self.assertEqual(fields[1297], "path_startup_ht_count")
+        self.assertEqual(fields[1392],
+                         "event_primary_fault_entry_cycle")
         self.assertEqual(
             len(scan_rate_diag.MUX_DIAG1_EVIDENCE_HEADER_FIELDS), 75)
         header = os.path.join(
@@ -4970,7 +5007,8 @@ int main(void) {
             text = f.read()
         self.assertIn("MUX_DIAG1_FIELDS = 1222", text)
         self.assertIn("MUX_DIAG1_VALID_MASKS 39", text)
-        self.assertIn("MUX_DIAG1_VERSION 4", text)
+        self.assertIn("MUX_DIAG1_VERSION 5", text)
+        self.assertIn("MUX_DIAG1_V5_TAIL_FIELDS 100", text)
         self.assertIn("MUX_DIAG1_V4_TAIL_FIELDS 71", text)
         mux_header = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "..",
@@ -5065,6 +5103,48 @@ int main(void) {
         self.assertIsNone(record["c1_config"])
         self.assertEqual(record["current_config"]["period_n"], 1944)
 
+    def test_phase_diag1_v5_paths_events_and_corruption(self):
+        info = {"snapshot_id": 5, "reset_id": 2, "version": 5}
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v5_record_bytes(evidence=True), info)
+        self.assertEqual(record["diag1_version"], 5)
+        self.assertEqual(
+            record["diag1_paths"]["normal_fast_no"]["count"], 0)
+        self.assertIsNone(record["diag1_paths"]["normal_fast_no"]
+                          ["max_inclusive_cycles"])
+        self.assertIsNone(
+            record["diag1_events"]["primary_fault"])
+        # Same-event normal max with measured zero capture.
+        overrides = {}
+        for name, value in (
+                ("valid", 1), ("start_serial", 2),
+                ("reset_id", 2), ("adc_seq", 0), ("path", 3),
+                ("reason_mask", 0x20), ("disposition", 4),
+                ("t0_cycles", 274), ("core_cycles", 10949),
+                ("capture_cycles", 0),
+                ("post_core_cycles", 5803),
+                ("inclusive_cycles", 16752),
+                ("next_entry_interval", 17512),
+                ("next_state", 1), ("entry_cycle", 100000)):
+            overrides[f"event_normal_max_{name}"] = value
+        overrides["_observed"] = set(overrides)
+        record = scan_rate_diag.parse_mux_phase_diag1_record(
+            mux_phase_diag1_v5_record_bytes(
+                evidence=True, **overrides), info)
+        ev = record["diag1_events"]["normal_max"]
+        self.assertEqual(ev["adc_seq"], 0)
+        self.assertEqual(ev["capture_cycles"], 0)
+        self.assertEqual(ev["path"], "normal_detailed")
+        self.assertEqual(ev["next_entry_interval"], 17512)
+        # Partial event is corruption.
+        bad = dict(overrides)
+        bad["_unobserved"] = {"event_normal_max_core_cycles"}
+        bad["_observed"] = set(overrides["_observed"]) - {"event_normal_max_core_cycles"}
+        with self.assertRaises(scan_rate_diag.ProfileError):
+            scan_rate_diag.parse_mux_phase_diag1_record(
+                mux_phase_diag1_v5_record_bytes(
+                    evidence=True, **bad), info)
+
     def test_phase_diag1_unknown_version_unsupported(self):
         features = (0x1F | scan_rate_diag.MUX_FEATURE_PHASE_EXT
                     | scan_rate_diag.MUX_FEATURE_PHASE_RETRY
@@ -5074,7 +5154,7 @@ int main(void) {
             ext="ok", retry="ok", b13="ok", diag1="ok",
             b13_record=mux_phase_b13_record_bytes(profile=False),
             b13_profile=0, query_features=features,
-            diag1_version=5)
+            diag1_version=6)
         with self.assertRaises(scan_rate_diag.ProfileError) as ctx:
             scan_rate_diag.fetch_mux_phase(device)
         self.assertEqual(ctx.exception.reason,

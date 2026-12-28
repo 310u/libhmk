@@ -89,7 +89,7 @@
 // per serial), usb_stored_count (first-come, max 4) and
 // usb_evidence_omitted_count = candidate - stored.
 
-#define MUX_DIAG1_VERSION 4u
+#define MUX_DIAG1_VERSION 5u
 #define MUX_DIAG1_QUEUE_ENTRIES 8u
 #define MUX_DIAG1_USB_POOL_ENTRIES 32u
 #define MUX_DIAG1_DEFERRED_PER_CALL_MAX 2u
@@ -370,7 +370,7 @@ typedef struct {
 // Filled after all observations (never between the final
 // publish guard and commit); the outcome fields are completed
 // by the outcome path before analog_mux_isr_exit().
-typedef struct {
+typedef struct mux_diag1_adc_input_s {
   uint32_t entry_cycle;
   uint32_t first_t0_cycle;
   uint32_t first_gpio_pre_cycle;
@@ -407,6 +407,12 @@ typedef struct {
   uint32_t prev_good_entry_cycle;
   uint32_t prev_good_isr_cycles;
   uint32_t prev_good_cnt;
+  // Fix6: detail transcription deferred until a save slot
+  // is owned.  FAST_NO never calls it; on save it writes
+  // only the valid attempts directly into the slot input.
+  // NULL in host tests (attempts already filled).  Cleared
+  // in the raw slot so deferred never calls it.
+  void (*fill_detail)(struct mux_diag1_adc_input_s *dst);
 } mux_diag1_adc_input_t;
 
 typedef struct {
@@ -451,7 +457,36 @@ typedef struct {
   uint32_t disposition;
   uint32_t slot_index;
   uint32_t reason_mask;
+  // Fix6: record start success, distinct from adc_seq
+  // (which wraps through 0).  finish closes exactly the
+  // records finalize started, on every branch.
+  bool record_started;
+  uint32_t path; // MUX_DIAG1_PATH_* (Fix6 F6-4)
 } mux_diag1_adc_result_t;
+
+// Fix6 F6-4 per-path diagnostic cost paths.
+enum {
+  MUX_DIAG1_PATH_STARTUP_HT = 0,
+  MUX_DIAG1_PATH_RESTART_HT = 1,
+  MUX_DIAG1_PATH_NORMAL_FAST_NO = 2,
+  MUX_DIAG1_PATH_NORMAL_DETAILED = 3,
+  MUX_DIAG1_PATH_PRIMARY_FAULT = 4,
+  MUX_DIAG1_PATH_SECONDARY_FAULT = 5,
+  MUX_DIAG1_PATH_COUNT = 6,
+};
+// Fix6 event slots / next-entry state.
+enum {
+  MUX_DIAG1_EVENT_SERIAL_FIRST_HT = 0,
+  MUX_DIAG1_EVENT_NORMAL_MAX = 1,
+  MUX_DIAG1_EVENT_NORMAL_BEFORE_PRIMARY = 2,
+  MUX_DIAG1_EVENT_PRIMARY_FAULT = 3,
+  MUX_DIAG1_EVENT_COUNT = 4,
+};
+enum {
+  MUX_DIAG1_NEXT_NONE = 0,
+  MUX_DIAG1_NEXT_IMMEDIATE = 1,
+  MUX_DIAG1_NEXT_INTERVENING = 2,
+};
 
 // Fix4 capture disposition: exactly one per counted ISR.
 enum {
@@ -712,6 +747,13 @@ bool mux_diag1_command_page(uint16_t page_index,
 // covering the v3 prefix).  Layout documented in
 // scripts/scan_rate_diag.py MUX_PHASE_DIAG1_V4_TAIL_FIELDS.
 #define MUX_DIAG1_V4_TAIL_FIELDS 71u
+// Fix6 v5 tail appended after the v4 tail: 4 mask words,
+// 6 paths x 6 fields, 4 events x 15 fields = 100 fields.
+// Layout documented in scripts/scan_rate_diag.py
+// MUX_PHASE_DIAG1_V5_TAIL_FIELDS.
+#define MUX_DIAG1_V5_TAIL_FIELDS 100u
+#define MUX_DIAG1_V5_PATH_FIELDS 6u
+#define MUX_DIAG1_V5_EVENT_FIELDS 15u
 #define MUX_DIAG1_VALID_MASKS 39u
 enum {
   MUX_DIAG1_F_VERSION = 0,
@@ -741,7 +783,9 @@ enum {
   MUX_DIAG1_F_FIRST_FAULT_VALID = 858,
   MUX_DIAG1_F_FIRST_RETRY_DEADLINE_FAIL_VALID = 1040,
   MUX_DIAG1_F_V4_TAIL = 1222,
-  MUX_DIAG1_FIELDS = 1222 + MUX_DIAG1_V4_TAIL_FIELDS,
+  MUX_DIAG1_F_V5_TAIL = 1222 + MUX_DIAG1_V4_TAIL_FIELDS,
+  MUX_DIAG1_FIELDS = 1222 + MUX_DIAG1_V4_TAIL_FIELDS +
+                     MUX_DIAG1_V5_TAIL_FIELDS,
 };
 #define MUX_DIAG1_RECORD_BYTES (MUX_DIAG1_FIELDS * 4u)
 #define MUX_DIAG1_RECORD_PAGES                                                 \
@@ -754,6 +798,12 @@ _Static_assert(MUX_DIAG1_F_FIRST_T0_OVER_VALID +
                            MUX_DIAG1_EVIDENCE_BLOCK_FIELDS ==
                    MUX_DIAG1_F_V4_TAIL,
                "diag1 v4 tail follows evidence blocks");
+_Static_assert(MUX_DIAG1_V5_TAIL_FIELDS ==
+                   4u + MUX_DIAG1_PATH_COUNT *
+                            MUX_DIAG1_V5_PATH_FIELDS +
+                        MUX_DIAG1_EVENT_COUNT *
+                            MUX_DIAG1_V5_EVENT_FIELDS,
+               "diag1 v5 tail layout");
 _Static_assert(MUX_DIAG1_EVIDENCE_BLOCK_FIELDS == 182u,
                "diag1 evidence block size");
 
@@ -787,4 +837,5 @@ uint32_t mux_diag1_test_pool_used(void);
 // consumed is armed at pub_pos.
 void mux_diag1_test_arm_usb_rollover(uint32_t next_seq,
                                      uint32_t pub_pos);
+void mux_diag1_test_arm_adc_rollover(uint32_t adc_isr_count);
 #endif

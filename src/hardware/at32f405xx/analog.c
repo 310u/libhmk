@@ -2459,6 +2459,32 @@ static uint32_t analog_diag1_judgement_end_cycle;
 static bool analog_diag1_judgement_end_valid;
 static bool analog_diag1_deadline_next_start;
 
+static void analog_diag1_fill_detail(mux_diag1_adc_input_t *dst) {
+  for (uint32_t i = 0u; i < dst->total_count && i < 3u; i++) {
+    const mux_dma_ext_attempt_t *attempt = &analog_mux_ext_scratch[i];
+    mux_diag1_attempt_t *out = &dst->attempts[i];
+    out->t0_delta = attempt->t0_delta;
+    out->t1_delta = attempt->t1_delta;
+    out->adc_before = attempt->adc_before;
+    out->adc_after = attempt->adc_after;
+    out->gpio_before = attempt->gpio_before;
+    out->gpio_after = attempt->gpio_after;
+    out->odt = attempt->odt;
+    out->cnt_before = attempt->cnt_before;
+    out->cnt_after = attempt->cnt_after;
+    out->flags_before = attempt->flags_before;
+    out->flags_after = attempt->flags_after;
+    out->tail_cnt = analog_mux_phase_scratch[i].tail_cnt;
+    out->tail_gpio = analog_mux_phase_scratch[i].tail_gpio;
+    out->tail_valid = analog_mux_phase_scratch[i].tail_valid;
+    out->phase_classification =
+        analog_mux_phase_selection.attempt_classifications[i];
+    out->phase_reject_reason =
+        analog_mux_phase_selection.attempt_reject_reasons[i];
+    out->valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+  }
+}
+
 static void analog_diag1_fill_pending(
     uint32_t entry_cycle, uint32_t first_gpio_pre_cycle, bool half_flag,
     uint32_t legacy_count, uint32_t total_count,
@@ -2483,29 +2509,13 @@ static void analog_diag1_fill_pending(
   input->half_flag = half_flag;
   input->legacy_count = legacy_count;
   input->total_count = total_count;
-  for (uint32_t i = 0u; i < total_count && i < 3u; i++) {
-    const mux_dma_ext_attempt_t *attempt = &analog_mux_ext_scratch[i];
-    mux_diag1_attempt_t *out = &input->attempts[i];
-    out->t0_delta = attempt->t0_delta;
-    out->t1_delta = attempt->t1_delta;
-    out->adc_before = attempt->adc_before;
-    out->adc_after = attempt->adc_after;
-    out->gpio_before = attempt->gpio_before;
-    out->gpio_after = attempt->gpio_after;
-    out->odt = attempt->odt;
-    out->cnt_before = attempt->cnt_before;
-    out->cnt_after = attempt->cnt_after;
-    out->flags_before = attempt->flags_before;
-    out->flags_after = attempt->flags_after;
-    out->tail_cnt = analog_mux_phase_scratch[i].tail_cnt;
-    out->tail_gpio = analog_mux_phase_scratch[i].tail_gpio;
-    out->tail_valid = analog_mux_phase_scratch[i].tail_valid;
-    out->phase_classification =
-        analog_mux_phase_selection.attempt_classifications[i];
-    out->phase_reject_reason =
-        analog_mux_phase_selection.attempt_reject_reasons[i];
-    out->valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
-  }
+  // Fix6 F6-1: attempts are not transcribed here (before
+  // a1).  finalize calls fill_detail only when a save
+  // slot is owned, writing valid attempts directly into
+  // that slot; FAST_NO creates no detailed array.  The
+  // scratch sources are ISR-static and unchanged between
+  // here and finalize in the same ISR.
+  input->fill_detail = analog_diag1_fill_detail;
   input->old_fault_reason = verdict->fault_reason;
   input->old_detail_reason = verdict->detail_reason;
   input->old_fail_mask = verdict->fail_mask;

@@ -851,6 +851,74 @@ static void scenario_diag1_ex(int mode) {
   };
   mux_diag1_note_nvic_snapshot(&snapshot);
 
+  if (mode == 14) {
+    // Fix6: USB pos0 carryover + ADC rollover + paths.
+#if defined(MUX_DIAG1_TEST_HOOKS)
+    mux_diag1_test_arm_usb_rollover(0xFFFFFFFFu, 0xFFFFFFFEu);
+    mux_diag1_test_arm_adc_rollover(0xFFFFFFFDu);
+    // Wrapped phase totals matching the ADC count after
+    // the four rollover ISRs (M-2 + 4 = 1).
+    mux_dma_state.phase_total_comparisons = 1u;
+    mux_dma_state.phase_both_accept = 1u;
+#endif
+    for (uint32_t i = 0u; i < 3u; i++) {
+      const mux_diag1_usb_event_input_t event = {
+          .irq_id = MUX_DIAG1_IRQ_OTGHS,
+          .entry_cycle = i < 2u ? 100100u + i * 300u : 106100u,
+          .exit_cycle = i < 2u ? 100300u + i * 300u : 106300u,
+          .gintsts = MUX_DIAG1_GINT_RXFLVL,
+          .gintmsk = 0xFFFFFFFFu,
+          .gint_valid = true,
+          .dma1_active = true,
+          .dma1_valid = true,
+          .retto_base = false,
+          .retto_valid = true,
+          .ms_at_exit = 100u,
+          .ms_valid = true,
+          .clock_fn = diag1_mock_clock,
+      };
+      diag1_mock_log_end = event.exit_cycle;
+      mux_diag1_usb_publish(&event);
+    }
+    const uint32_t entries[4] = {100000u, 115552u, 131104u,
+                                 148616u};
+    const uint32_t t0s[4] = {260u, 300u, 320u, 235u};
+    for (uint32_t i = 0u; i < 4u; i++) {
+      mux_diag1_adc_input_t in;
+      memset(&in, 0, sizeof(in));
+      in.entry_cycle = entries[i];
+      in.first_t0_cycle = entries[i] + t0s[i];
+      in.first_gpio_pre_cycle = in.first_t0_cycle + 20u;
+      in.exit_cycle = entries[i] + 6000u;
+      in.judgement_end_cycle = in.first_t0_cycle + 363u;
+      in.judgement_end_valid = true;
+      in.uptime_ms = 100u;
+      in.uptime_valid = true;
+      in.start_serial = 2u;
+      in.boundary = 56u;
+      in.half_flag = true;
+      in.legacy_count = 1u;
+      in.total_count = 1u;
+      in.attempts[0].t0_delta = t0s[i];
+      in.attempts[0].t1_delta = t0s[i] + 146u;
+      in.attempts[0].valid_mask = MUX_DIAG1_ATTEMPT_VALID_ALL;
+      in.publish_outcome =
+          i == 0u ? MUX_DIAG1_OUTCOME_HELD
+                  : i == 3u ? MUX_DIAG1_OUTCOME_FAULT
+                            : MUX_DIAG1_OUTCOME_PUBLISHED;
+      in.first_fault_relation =
+          i == 3u ? MUX_DIAG1_FIRST_FAULT_THIS
+                  : MUX_DIAG1_FIRST_FAULT_NONE;
+      in.early_action = MUX_DMA_EARLY_STOP_STABLE;
+      mux_diag1_adc_result_t res;
+      mux_diag1_adc_finalize(&in, &res);
+      mux_diag1_adc_finish(&in, &res,
+                           in.exit_cycle + (i == 2u ? 5803u : 900u),
+                           100u);
+    }
+    mux_diag1_deferred_drain(NULL);
+    return;
+  }
   if (mode >= 11) {
     // Fix5 scenarios; input builder shared by all three.
     mux_diag1_adc_result_t res;
@@ -1537,6 +1605,12 @@ int main(int argc, char **argv) {
                     "diag1_fix5_usb_rollover") == 0) {
     scenario_step0_confirmed();
     scenario_diag1_ex(13);
+  } else if (strcmp(scenario_name,
+                    "diag1_fix6_rollover") == 0) {
+    for (uint32_t i = 0u; i < 4u; i++) {
+      scenario_step0_confirmed();
+    }
+    scenario_diag1_ex(14);
 #endif
   } else if (strcmp(scenario_name, "mixed") == 0) {
     scenario_one_step_confirmed();

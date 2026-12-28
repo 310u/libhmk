@@ -2719,6 +2719,174 @@ static void test_fix5_usb_rollover_carryover_race_reset(void) {
       0u, mux_diag1_test_last_result()->usb_event_count);
 }
 
+// Fix6 F6-5a: physical position passes 0 while published
+// serial skips 0.  arm(M, M-1): M and 1 inside [a0,a1),
+// 2 after a1 (carryover at physical pos 0).
+static void test_fix6_usb_pos0_carryover(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_test_arm_usb_rollover(SEQ_M, SEQ_M - 1u);
+  publish_usb(100100u, 100300u, MUX_DIAG1_GINT_RXFLVL); // M
+  publish_usb(100400u, 100600u, MUX_DIAG1_GINT_RXFLVL); // 1
+  publish_usb(106100u, 106300u, MUX_DIAG1_GINT_RXFLVL); // 2 after a1
+  mux_diag1_adc_input_t input = make_input(100000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(
+      2u, mux_diag1_test_last_result()->usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(0u,
+      mux_diag1_test_last_result()->missing_count);
+  TEST_ASSERT_EQUAL_UINT32(1u, mux_diag1_test_consumed_seq());
+  TEST_ASSERT_EQUAL_UINT32(2u, mux_diag1_test_latest_seq());
+  input = make_input(105000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_diag1_test_last_result()->usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(2u, mux_diag1_test_consumed_seq());
+  // All carryover / a1 equality: no progress keeps cursor.
+  setup_diag();
+  mux_diag1_test_arm_usb_rollover(SEQ_M, SEQ_M - 1u);
+  publish_usb(106000u, 106200u, MUX_DIAG1_GINT_RXFLVL); // M at a1
+  input = make_input(100000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(
+      0u, mux_diag1_test_last_result()->usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(SEQ_M - 1u,
+                           mux_diag1_test_consumed_seq());
+  input = make_input(105000u, 260u);
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(
+      1u, mux_diag1_test_last_result()->usb_event_count);
+  TEST_ASSERT_EQUAL_UINT32(SEQ_M, mux_diag1_test_consumed_seq());
+}
+
+// Fix6 F6-5b: ADC count rollover must close the record
+// exactly once (guard even), keep pending resolvable and
+// order dedicated vs normal across M-1, M, 0, 1.
+static void test_fix6_adc_rollover_close_and_order(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_test_arm_adc_rollover(SEQ_M - 2u);
+  // M-1: dedicated HT.  M: normal queued (max).  0: normal.
+  // 1: normal.  Deferred not run until all captured.
+  mux_diag1_adc_input_t input = make_input(100000u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u);
+  TEST_ASSERT_EQUAL_UINT32(SEQ_M - 1u, result.adc_seq);
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_DISP_DEDICATED_HT,
+                           result.disposition);
+  input = make_input(200000u, 300u);
+  capture_only(&input, &result, 900u);
+  TEST_ASSERT_EQUAL_UINT32(SEQ_M, result.adc_seq);
+  input = make_input(300000u, 320u);
+  capture_only(&input, &result, 900u);
+  TEST_ASSERT_EQUAL_UINT32(0u, result.adc_seq);
+  input = make_input(400000u, 340u);
+  capture_only(&input, &result, 900u);
+  TEST_ASSERT_EQUAL_UINT32(1u, result.adc_seq);
+  uint32_t adc_seq = 0u;
+  uint32_t usb_seq = 0u;
+  TEST_ASSERT_TRUE(mux_diag1_snapshot_seqs(&adc_seq, &usb_seq));
+  TEST_ASSERT_EQUAL_UINT32(4u, mux_diag1_test_pending_count());
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_diag1_test_pending_count());
+  const uint32_t *fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(4u, fields[MUX_DIAG1_F_V4_TAIL +
+                                      TAIL_PROCESSED]);
+  TEST_ASSERT_EQUAL_UINT32(0u, fields[MUX_DIAG1_F_V4_TAIL +
+                                      TAIL_PENDING]);
+  TEST_ASSERT_EQUAL_UINT32(1u, fields[MUX_DIAG1_F_V4_TAIL + 17u]);
+  // Freeze + RESET combination at rollover.
+  setup_diag();
+  mux_diag1_test_arm_adc_rollover(SEQ_M - 1u);
+  input = make_input(100000u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u); // M dedicated HT
+  input = make_input(200000u, 300u);
+  capture_only(&input, &result, 900u); // 0 queued
+  TEST_ASSERT_EQUAL_UINT32(0u, result.adc_seq);
+  mux_diag1_note_reset(); // queued expires, dedicated survives
+  TEST_ASSERT_TRUE(mux_diag1_snapshot_seqs(&adc_seq, &usb_seq));
+  mux_diag1_deferred_drain(NULL);
+  TEST_ASSERT_EQUAL_UINT32(0u, mux_diag1_test_pending_count());
+  fields = assemble_fields();
+  TEST_ASSERT_EQUAL_UINT32(1u, fields[MUX_DIAG1_F_V4_TAIL +
+                                      TAIL_EXPIRED]);
+}
+
+// Fix6 F6-4: per-path aggregates and same-event records
+// (serial first HT, normal max, normal before primary,
+// primary fault) through the v5 tail.
+static void test_fix6_path_event_records(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input = make_input(100000u, 260u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_HELD;
+  capture_only(&input, &result, 900u); // startup HT seq1
+  input = make_input(115552u, 260u);
+  capture_only(&input, &result, 900u); // FAST_NO seq2 (tie)
+  input = make_input(131104u, 260u);
+  capture_only(&input, &result, 900u); // FAST_NO seq3
+  TEST_ASSERT_EQUAL_UINT32(MUX_DIAG1_DISP_FAST_NO,
+                           result.disposition);
+  input = make_input(146656u, 274u);
+  capture_only(&input, &result, 5803u); // normal max seq4
+  input = make_input(164168u, 235u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_THIS;
+  capture_only(&input, &result, 5852u); // primary seq5
+  input = make_input(179720u, 240u);
+  input.publish_outcome = MUX_DIAG1_OUTCOME_FAULT;
+  input.first_fault_relation = MUX_DIAG1_FIRST_FAULT_AFTER;
+  capture_only(&input, &result, 900u); // secondary/cutoff
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  const uint32_t *v5 = &fields[MUX_DIAG1_F_V5_TAIL];
+  // path counts: startup1 restart0 fast2 detailed1
+  // primary1 secondary1
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u + 0u * 6u]);
+  TEST_ASSERT_EQUAL_UINT32(0u, v5[4u + 1u * 6u]);
+  TEST_ASSERT_EQUAL_UINT32(2u, v5[4u + 2u * 6u]);
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u + 3u * 6u]);
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u + 4u * 6u]);
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[4u + 5u * 6u]);
+  // normal detailed max inclusive = 6000+5803, seq4, over0
+  TEST_ASSERT_EQUAL_UINT32(11803u, v5[4u + 3u * 6u + 1u]);
+  TEST_ASSERT_EQUAL_UINT32(4u, v5[4u + 3u * 6u + 2u]);
+  const uint32_t ev = 4u + 36u;
+  // serial first HT event seq1, next interval 15552 imm.
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[ev + 0u * 15u + 3u]);
+  TEST_ASSERT_EQUAL_UINT32(15552u, v5[ev + 0u * 15u + 12u]);
+  TEST_ASSERT_EQUAL_UINT32(1u, v5[ev + 0u * 15u + 13u]);
+  // normal max = normal before primary = seq4 same event.
+  TEST_ASSERT_EQUAL_UINT32(4u, v5[ev + 1u * 15u + 3u]);
+  TEST_ASSERT_EQUAL_UINT32(4u, v5[ev + 2u * 15u + 3u]);
+  TEST_ASSERT_EQUAL_UINT32(274u, v5[ev + 2u * 15u + 7u]);
+  TEST_ASSERT_EQUAL_UINT32(17512u, v5[ev + 2u * 15u + 12u]);
+  // primary fault seq5.
+  TEST_ASSERT_EQUAL_UINT32(5u, v5[ev + 3u * 15u + 3u]);
+  TEST_ASSERT_EQUAL_UINT32(235u, v5[ev + 3u * 15u + 7u]);
+}
+
+// Fix6 F6-1: valid attempts only are copied into the slot;
+// unused attempt bytes never reach evidence.
+static void test_fix6_valid_attempts_only(void) {
+  mux_diag1_adc_result_t result;
+  mux_diag1_adc_input_t input = make_input(100000u, 2000u);
+  input.total_count = 1u;
+  input.attempts[1].t0_delta = 0xDEADBEEFu;
+  input.attempts[2].t0_delta = 0xCAFEBABEu;
+  capture_only(&input, &result, 900u);
+  mux_diag1_deferred_drain(NULL);
+  const uint32_t *fields = assemble_fields();
+  // max_t0 evidence attempt1 masked out.
+  const uint32_t attempt1 =
+      MUX_DIAG1_F_MAX_T0_VALID + 75u + 17u;
+  TEST_ASSERT_FALSE(field_present(fields, attempt1));
+  TEST_ASSERT_EQUAL_UINT32(
+      2000u, fields[MUX_DIAG1_F_MAX_T0_VALID + 75u]);
+}
+
 int main(void) {
   UNITY_BEGIN();
   RUN_TEST(test_overlap_table_synthetic);
@@ -2766,5 +2934,9 @@ int main(void) {
   RUN_TEST(test_fix5_usb_rollover_basic);
   RUN_TEST(test_fix5_usb_rollover_sequence_16_and_over);
   RUN_TEST(test_fix5_usb_rollover_carryover_race_reset);
+  RUN_TEST(test_fix6_usb_pos0_carryover);
+  RUN_TEST(test_fix6_adc_rollover_close_and_order);
+  RUN_TEST(test_fix6_path_event_records);
+  RUN_TEST(test_fix6_valid_attempts_only);
   return UNITY_END();
 }

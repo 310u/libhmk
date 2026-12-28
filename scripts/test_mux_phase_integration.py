@@ -566,7 +566,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         self.assertEqual(r["segment_t0_overlap_cycles"], 1698)
         self.assertEqual(r["nvic_unexpected_mask"], 0)
         self.assertEqual(r["mount_count"], 1)
-        self.assertEqual(diag1["info"]["version"], 4)
+        self.assertEqual(diag1["info"]["version"], 5)
         self.assertEqual(r["c1_config"]["period_n"], 1944)
         self.assertEqual(r["c1_config"]["compare_k"], 540)
         self.assertEqual(r["current_config"]["start_serial"], 2)
@@ -644,7 +644,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_missing_u2", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 4)
+        self.assertEqual(obj["diag1"]["info"]["version"], 5)
         ev = obj["diag1"]["record"]["diag1_evidence"]["max_t0"]
         self.assertEqual(ev["usb_class"], "usb")
         self.assertEqual(ev["t0_handler_overlap_cycles"], 1698)
@@ -691,7 +691,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_prio_mismatch", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 4)
+        self.assertEqual(obj["diag1"]["info"]["version"], 5)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -747,7 +747,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
             "diag1_fix3_missing_u2_mixed", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
         self.assertEqual(obj["diag1"]["status"], "ok")
-        self.assertEqual(obj["diag1"]["info"]["version"], 4)
+        self.assertEqual(obj["diag1"]["info"]["version"], 5)
         self.assertEqual(obj["diag1"]["info"]["snapshot_id"],
                          obj["info"]["snapshot_id"])
         r = obj["diag1"]["record"]
@@ -810,7 +810,7 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         device, exit_code, stdout, stderr, obj = self.run_cli(
             "diag1_pending", exe=exe)
         self.assertEqual(exit_code, 0, stderr)
-        self.assertEqual(obj["diag1"]["info"]["version"], 4)
+        self.assertEqual(obj["diag1"]["info"]["version"], 5)
         r = obj["diag1"]["record"]
         self.assertEqual(r["adc_isr_count"], 1)
         d = r["diag1_deferred"]
@@ -969,6 +969,35 @@ class MuxPhaseIntegrationTest(unittest.TestCase):
         seqs = [u["seq"] for u in ev["usb_events"]]
         self.assertEqual(
             seqs, [0xFFFFFFFE, 0xFFFFFFFF, 1, 2])
+
+    def test_diag1_fix6_rollover_paths_events(self):
+        # Fix6: ADC seq M-1/M/0/1 + USB pos0 carryover,
+        # v5 paths/events through OP8/OP16/17 JSON.
+        exe = build_harness(self.tmp.name, diag=True)
+        device, exit_code, stdout, stderr, obj = self.run_cli(
+            "diag1_fix6_rollover", exe=exe)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(obj["diag1"]["info"]["version"], 5)
+        r = obj["diag1"]["record"]
+        self.assertEqual(r["ring_consumed_seq"], 2)
+        self.assertEqual(r["ring_latest_seq"], 2)
+        d = r["diag1_deferred"]
+        self.assertEqual(d["pending_count"], 0)
+        self.assertTrue(d["complete"])
+        paths = r["diag1_paths"]
+        self.assertEqual(paths["startup_ht"]["count"], 1)
+        self.assertEqual(paths["normal_detailed"]["count"], 2)
+        self.assertEqual(paths["primary_fault"]["count"], 1)
+        events = r["diag1_events"]
+        self.assertEqual(
+            events["serial_first_ht"]["adc_seq"], 0xFFFFFFFE)
+        self.assertEqual(events["normal_max"]["adc_seq"], 0)
+        self.assertEqual(
+            events["normal_before_primary"]["adc_seq"], 0)
+        self.assertEqual(events["primary_fault"]["adc_seq"], 1)
+        self.assertEqual(
+            events["normal_before_primary"]
+            ["next_entry_interval"], 17512)
 
     def test_diag1_old_firmware_unsupported(self):
         exe = build_harness(self.tmp.name, diag=True)
