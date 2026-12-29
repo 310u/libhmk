@@ -39,3 +39,29 @@ trial_id は整数または null。artifacts と next_actions は配列。非該
   行・群の reference_only は真偽値、reasons は文字列配列。excluded は除外された行の理由。
   基準不成立時と除外行の delta.absolute、delta.relative は null。基準0では比率のみ null。
   基準が複数なら終了2。基準不成立または測定不成立のゲート6は性能FAILの7より優先する。
+
+## A2 Fix2 の整合性と出力範囲
+
+- 6経路の post_a2_*、path_*_max_inclusive_* と diag1_post_a2、diag1_paths を照合する。
+  v6 の有効フラグは整数1、未測定の詳細は null。構造化 enabled のみ真偽値。
+  残余は平坦側の符号なし32ビットを符号付きに変換する（4294967101 → −195）。
+  A3_RAW_CONFLICT は矛盾、A3_RAW_MISSING は片側欠落。後者だけなら PARTIAL。
+  平坦な post_a2_ / path_ / valid_mask_ キーと byte_length、diag1_version がすべてない
+  旧形式・合成入力のみ構造化値単独で検査する。OFF の未測定値は0に置き換えない。
+- 最大Post A2と、母集団が一致する場合の最大Inclusiveは最大Entry→A3以下。
+  A3_MAX_BOUNDS は上限矛盾。欠測・無効なしの1件では両詳細の世代、seq、時間と
+  集計seqを照合する（A3_SINGLE_EVENT_CONFLICT）。経路件数の和が32ビットを超えるか
+  adc_isr_count より大きい場合、周回の可能性がある。1件と断定できず詳細が異なる場合は
+  A3_WRAP_UNCERTAIN で保留する。0件でも保持された最大値を検査する。
+  evidence の reason、key、value、threshold、unit、seq で比較元と比較値を追跡する。
+- 比較ハッシュは文字列のASCII十六進64桁のみ。比較用コピーでは小文字に統一する。
+  INVALID_BODY_SHA256、INVALID_BUILD_FINGERPRINT は来歴の形式不正。該当行の
+  absolute、relative は null。基準不成立では全行が対象。形式確認で verified にはならない。
+- 共有版では measurement.json に匿名ID（英数字で始まる英数字・ハイフン・下線の1〜32文字、
+  または16進64桁）、ハッシュ、試行・転送情報、条件を保存する。wait_seconds は有限の
+  非負数または null。dfu_leave の欠測は WAIT_MISSING、30秒未満は実値と WAIT_SHORT。
+  already_running には待機条件を適用しない。取得履歴は定義済みの操作・時刻・理由のみ。
+  before/after は状態と障害フィールド、phase は既知の数値フィールドと構成・経路・イベント・
+  遅延処理・A3の構造化値、snapshot.txt は定義済みの符号なし整数を保持する。
+  未定義のキーや配列は除外し、不正なスカラーは null または省略とする。
+  共有用 summary、comparison、handoff はこのデータから再計算する。

@@ -10,6 +10,12 @@ from .conditions import normalize
 from .common import Stop, digest, require
 
 
+DELIVERY_CODES = {"DELIVERY_FAILURE", "MANIFEST", "PLAN", "MANIFEST_IDENTITY", "WRITE_RECORD",
+                  "RAW_BACKUP", "RAW_VERIFY", "RAW_LEAVE", "RAW_WRITE", "TARGET", "BINARY",
+                  "READBACK", "RECOVERY_HASH", "TRANSFER_ORDER", "LEAVE_74", "LEAVE_CONFIRMATION",
+                  "VERSION"}
+
+
 def identifier(value):
     return digest(json.dumps(value, sort_keys=True).encode())
 
@@ -125,11 +131,11 @@ def decode(files):
     if not all(diagnostics.values()):
         issues.append("MISSING_DIAGNOSTIC")
     settings = intent.get("settings", {})
-    wait = meta.get("wait_seconds")
+    wait = acquisition.seconds(meta.get("wait_seconds"))
     if enumerated and all(type(x) is int for x in enumerated) and operations:
         observed = (operations[0][0]-max(enumerated))/1e9
-        if wait is None:
-            wait = observed
+        if "wait_seconds" not in meta:
+            wait = acquisition.seconds(observed)
         elif observed < 30 and transfers:
             issues.append("WAIT_SHORT")
     startup = meta.get("startup", "dfu_leave" if transfers else "unknown")
@@ -226,10 +232,7 @@ def decode(files):
         errors.append("LEAVE_CONFIRMATION")
     if shared:
         errors.extend(k for k in original.get("reason_codes", {}).get("delivery", [])
-                      if k in {"DELIVERY_FAILURE", "MANIFEST", "PLAN", "MANIFEST_IDENTITY", "WRITE_RECORD",
-                               "RAW_BACKUP", "RAW_VERIFY", "RAW_LEAVE", "RAW_WRITE", "TARGET", "BINARY",
-                               "READBACK", "RECOVERY_HASH", "TRANSFER_ORDER", "LEAVE_74", "LEAVE_CONFIRMATION",
-                               "VERSION"})
+                      if k in DELIVERY_CODES)
     if errors:
         delivery, evidence = "FAIL", "unknown"
     compiled = manifest.get("compiled", {})

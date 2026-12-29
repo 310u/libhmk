@@ -1,3 +1,4 @@
+import re
 import statistics
 from .conditions import normalize
 from .records import identifier
@@ -12,11 +13,18 @@ def stats(values):
                 sample_sd=statistics.stdev(series) if len(series)>1 else None)
 
 
+def hash_value(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        return value.lower()
+
+
 def row(s):
     prev, primary, config = s["previous"], s["primary"], s["c1_config"]
     paths = s["paths"]
     conditions = {k: s.get(k) for k in ("body_sha256", "variant", "build_kind", "build_fingerprint", "startup",
                                         "version", "port", "conditions")}
+    for key in ("body_sha256", "build_fingerprint"):
+        conditions[key] = hash_value(conditions[key])
     conditions["conditions"] = normalize(s.get("conditions", {}))
     conditions.update({k: config.get(k) for k in ("hclk_hz", "adc_hz", "tmr2_hz", "period_n",
                                                   "compare_k", "requested_delay_us")})
@@ -50,8 +58,10 @@ def aggregate(rows):
 def exclusion(r):
     if r["measurement"] != "VALID":
         return r["measurement"]
-    if not all((r["id"], r["session_id"], r["trial_id"], r["conditions"]["body_sha256"],
-                r["conditions"]["build_fingerprint"])):
+    for key in ("body_sha256", "build_fingerprint"):
+        if r["conditions"][key] is None:
+            return "INVALID_"+key.upper()
+    if not all((r["id"], r["session_id"], r["trial_id"])):
         return "PROVENANCE"
     if r["delivery"] not in ("PASS", "PASS_WITH_WARNING"):
         return "DELIVERY"

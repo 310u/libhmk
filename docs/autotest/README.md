@@ -148,3 +148,19 @@ C1 の公開数は現世代で正の32ビット符号なし整数を必要とす
 ON では経路ごとに同じイベントの inclusive と post_a2 の和を検算し、周期以上を違反とする。
 故障経路も整合性を確認する。A3 後の復帰余裕は未測定。既存の inclusive 13500、
 capture 2000 cycles の上限も適用する。比較・停止時の扱いは [HANDOFF](HANDOFF.md) を参照。
+
+## A2 Fix2 の再解析と共有
+
+`analyze --session "$h04" --trial 1 --gate` は、正常に取得できた性能違反なら7、
+測定が無効または証拠不足なら6を返す。ゲートなしの解析成功は0。
+例えば同じ経路で最大Post A2が最大Entry→A3を超える場合は A3_MAX_BOUNDS、
+平坦な値と構造化した値が異なる場合は A3_RAW_CONFLICT で INVALID / INCONCLUSIVE になる。
+実測の H04 は 13610 + 2137 = 15747 cycles、残余 −195 cycles で VALID / FAIL。
+
+比較用の body_sha256 と build_fingerprint は両方とも64桁のASCII十六進数が必要。
+不正な基準では差分を計算しない。不正候補は集計から除く。来歴不足でも単体解析は可能。
+共有時は既知の診断値、取得履歴、匿名IDと申告条件を選び、そこから集計・根拠を再生成する。
+自由記述や独自の追加フィールドは引き継がれない。欠測の扱いは [JSON仕様](JSON.md) を参照。
+
+実機不要の回帰テストは
+`python -m unittest discover -s scripts -p 'test_autotest_a2_fix2*.py' -v`。

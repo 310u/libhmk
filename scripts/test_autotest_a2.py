@@ -57,7 +57,7 @@ class Comparison(unittest.TestCase):
     def test_sample(self):
         from scripts.autotest.compare import compare
         s = analyze(synthetic())
-        s.update(body_sha256="a", session_id="one", usb_c1=0)
+        s.update(body_sha256="a"*64, session_id="one", usb_c1=0)
         second = dict(s, measurement_id="other")
         result = compare([s, second, s, dict(second, measurement_id="ci", build_kind="ci")])
         self.assertEqual(len(result["groups"]), 2)
@@ -271,7 +271,7 @@ class References(unittest.TestCase):
                                           capture_cycles=capture, core_cycles=core, adc_seq=seq-1),
                            primary=dict(inclusive_cycles=fault, adc_seq=seq), usb_c1=usb,
                            variant="on" if key=="H04" else "off", session_id=key,
-                           measurement_id=key, body_sha256="on" if key=="H04" else "off")
+                           measurement_id=key, body_sha256=("b" if key=="H04" else "a")*64)
             samples.append(summary)
         groups = compare(samples)["groups"]
         self.assertEqual(len(groups), 2)

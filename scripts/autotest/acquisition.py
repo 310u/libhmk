@@ -1,17 +1,28 @@
 """Portable acquisition evidence. Keep only typed fields, never command lines."""
-import math
+import sys
 
 from .common import require
 
 ORDER = ["before.json", "snapshot.txt", "after.json", "phase.json"]
 INVALID = {"COMMAND_ORDER", "COMMAND_FAILED", "COMMAND_TIMING", "SNAPSHOT_CONFLICT",
            "ACQUISITION_CONFLICT", "AMBIGUOUS_COMMAND", "ORIGINAL_INVALID", "CONDITIONS_CONFLICT"}
-CODES = INVALID | {"WAIT_SHORT", "WAIT_MISSING", "NO_COMMAND_HISTORY", "BAD_ARGV", "INVALID_JSON",
+# Preserve diagnostics that may become unrepresentable after type filtering.
+RETAINED = {"A3_RAW_CONFLICT", "A3_RAW_MISSING", "A3_SINGLE_EVENT_CONFLICT", "A3_WRAP_UNCERTAIN",
+            "A3_MAX_BOUNDS", "A3_COUNT", "A3_MAX", "A3_SEQ", "A3_REMAINING", "A3_CONFLICT",
+            "A3_OVER_CONFLICT", "PUBLICATION_TYPE", "GENERATION", "TIMING_CONFLICT", "FAULT_CONFLICT",
+            "FAULT_CHANGED", "EVENT_GENERATION", "RAW_EVENT_CONFLICT", "PERIOD", "SNAPSHOT_ID",
+            "VARIANT", "VERSION"}
+CODES = INVALID | RETAINED | {"WAIT_SHORT", "WAIT_MISSING", "NO_COMMAND_HISTORY", "BAD_ARGV", "INVALID_JSON",
                    "MISSING_DIAGNOSTIC", "ORIGINAL_PARTIAL", "LEGACY_ARCHIVE", "SNAPSHOT_MISSING"}
 
 
+def seconds(wait):
+    if type(wait) in (int, float) and 0 <= wait <= sys.float_info.max:
+        return wait
+
+
 def wait_status(wait):
-    if type(wait) not in (int, float) or not math.isfinite(wait) or wait < 0:
+    if seconds(wait) is None:
         return "WAIT_MISSING"
     return "WAIT_SHORT" if wait < 30 else "OK"
 
@@ -65,12 +76,15 @@ def portable(record, summary):
     data = record["acquisition"]
     rows = []
     for r in data.get("operations", []):
-        row = {k: r.get(k) if type(r.get(k)) is int else None for k in ("start_ns", "end_ns", "rc")}
+        row = {}
+        for key, bits in (("start_ns", 63), ("end_ns", 63), ("rc", 31)):
+            n = r.get(key)
+            row[key] = n if type(n) is int and -(2**bits) <= n < 2**bits else None
         row.update(operation=r.get("operation") if r.get("operation") in ORDER else "unknown",
                    log_present=r.get("log_present") is True)
         rows.append(row)
     match = data.get("snapshot_match")
-    wait = record["wait_seconds"]
+    wait = seconds(record["wait_seconds"])
     return dict(schema_version=1, operations=rows, snapshot_match=match if type(match) is bool else None,
                 wait_seconds=wait, wait_status=wait_status(wait), measurement_id=record["measurement_id"],
                 measurement=summary["measurement"], issues=sorted(set(record["issues"]) & CODES))

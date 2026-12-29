@@ -1,5 +1,6 @@
 """Diag1 v6. Missing evidence never contributes a measured zero."""
 from .acquisition import INVALID
+from .v6 import check_maxima, check_raw, uint
 from .conditions import normalize
 from scripts.scan_rate_diag import (MUX_FAULT_REASON_NAMES, MUX_FAULT_DETAIL_NAMES,
                                     MUX_PHASE_REJECT_REASON_NAMES)
@@ -16,10 +17,6 @@ def delta32(start, end):
 
 def group(data, prefix):
     return {k[len(prefix):]: v for k, v in data.items() if k.startswith(prefix)}
-
-
-def uint(value):
-    return type(value) is int and 0 <= value < 2**32
 
 
 def check_a3(name, path, route, period, issues, invalid, limit):
@@ -213,9 +210,12 @@ def analyze(record):
                     or path.get(metric+"_valid_count") != path["count"]):
                 issues.append("TIMING_INCOMPLETE")
         limit(prefix+"over_period_count", path.get("over_period_count"), 0, unit="count")
+    check_raw(d, issues, invalid, evidence)
     if enabled:
         for name in (*ROUTES, "primary_fault", "secondary_fault"):
-            check_a3(name, paths.get(name) or {}, post.get("paths", {}).get(name) or {},
+            route = (post.get("paths") or {}).get(name) or {}
+            check_maxima(name, paths.get(name) or {}, route, d, issues, invalid, evidence)
+            check_a3(name, paths.get(name) or {}, route,
                      period, issues, invalid, limit)
     relation = d.get("diag1_primary_relation") or {}
     prev = dict(events.get("normal_before_primary") or {})
@@ -278,7 +278,9 @@ def analyze(record):
     if record["startup"] == "dfu_leave":
         evidence.append(dict(file="acquisition.json", key="wait_seconds", value=record.get("wait_seconds"),
                              threshold=30, unit="seconds", seq=None))
-    if INVALID.intersection(issues):
+    if "ORIGINAL_INVALID" in issues:
+        invalid.append("ORIGINAL_INVALID")
+    if (INVALID - {"ORIGINAL_INVALID"}).intersection(issues):
         invalid.append("ACQUISITION")
     if record["startup"] != "dfu_leave":
         issues.append("STARTUP_REFERENCE")
