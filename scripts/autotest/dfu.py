@@ -13,19 +13,73 @@ from .common import require, save, digest
 ADDRESS = "0x08000000"
 
 
+_FIELD = re.compile(r'([a-z]+)=("[^"]*"|[0-9a-fA-F]+)(,\s*|$)')
+
+
 def layout(text):
-    rows = [line for line in text.splitlines() if "Found DFU:" in line and "alt=0," in line]
-    require(len(rows) == 1 and re.fullmatch(
-        r'Found DFU: \[2e3c:df11\].*path="1-4",\s*intf=0,\s*alt=0,\s*'
-        r'name="@Internal Flash\s*/0x08000000/128\*0*2Kg",\s*serial="[^"]*"',
-        rows[0]), "FLASH_LAYOUT")
+    identity = None
+    seen = set()
+    for line in text.splitlines():
+        if "Found DFU:" not in line:
+            continue
+        header = re.match(r'Found DFU: \[2e3c:df11\]\s+', line)
+        require(header, "FLASH_LAYOUT")
+        pos = header.end()
+        fields = {}
+        while pos < len(line):
+            match = _FIELD.match(line, pos)
+            require(match and match[1] not in fields, "FLASH_LAYOUT")
+            fields[match[1]] = match[2]
+            pos = match.end()
+            require(not match[3] or pos < len(line), "FLASH_LAYOUT")
+
+        require(fields.keys() == {"ver", "devnum", "cfg", "intf", "path", "alt", "name", "serial"}
+                and fields["path"] == f'"{device.PORT}"' and fields["intf"] == "0"
+                and re.fullmatch(r"[0-9a-fA-F]{4}", fields["ver"])
+                and fields["devnum"].isdecimal() and fields["cfg"].isdecimal()
+                and fields["serial"].startswith('"') and fields["name"].startswith('"'),
+                "FLASH_LAYOUT")
+        alt = fields.pop("alt")
+        name = fields.pop("name")
+        require(alt in ("0", "1") and alt not in seen and
+                (identity is None or identity == fields), "FLASH_LAYOUT")
+        identity = fields
+        seen.add(alt)
+        if alt == "0":
+            require(re.fullmatch(r'"@Internal Flash\s*/0x08000000/128\*0*2Kg"', name),
+                    "FLASH_LAYOUT")
+    require("0" in seen, "FLASH_LAYOUT")
+
+
+# Only accept known 0.11 output before the terminal sequence. In particular
+# "No error" is safe only as part of the complete idle status line.
+_LEAVE_PREFIX = {
+    "dfu-util 0.11",
+    "Copyright 2005-2009 Weston Schmidt, Harald Welte and OpenMoko Inc.",
+    "Copyright 2010-2021 Tormod Volden and Stefan Schmidt",
+    "This program is Free Software and has ABSOLUTELY NO WARRANTY",
+    "Please report bugs to http://sourceforge.net/p/dfu-util/tickets/",
+    "Opening DFU capable USB device...",
+    "Device ID 2e3c:df11",
+    "Device DFU version 011a",
+    "Claiming USB DFU Interface...",
+    "Setting Alternate Interface #0 ...",
+    "Determining device status...",
+    "DFU state(2) = dfuIDLE, status(0) = No error condition is present",
+    "DFU mode device DFU version 011a",
+    "Device returned transfer size 2048",
+}
 
 
 def known_leave(text):
-    lines = [s.strip().removeprefix("dfu-util: ") for s in text.splitlines()]
-    markers = ["Upload done.", "Submitting leave request...", "Error during download get_status"]
-    return [s for s in lines if s in markers or re.search(
-        r"error|failed|cannot|timeout|warning|unable|invalid", s, re.I)] == markers and lines[-1] == markers[-1]
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    if lines[-3:] != ["Upload done.", "Submitting leave request...",
+                      "dfu-util: Error during download get_status"]:
+        return False
+    return all(line in _LEAVE_PREFIX or
+               re.fullmatch(r'DfuSe interface name: "Internal Flash *"', line) or
+               re.fullmatch(r"Upload\s+\[[-= >]*\]\s+(?:100|\d{1,2})%\s+\d+ bytes", line)
+               for line in lines[:-3])
 
 
 def transfer(run, address, flag, file, leave=False, pinned=None):
@@ -36,7 +90,8 @@ def transfer(run, address, flag, file, leave=False, pinned=None):
     if flag == "-D":
         require(file.read_bytes() == pinned, "INPUT_CHANGED")
     rc, log = run(*base, "-s", address, flag, file, timeout=120, check=False)
-    require(rc == 0 or (leave and rc == 74 and known_leave(log)), "TRANSFER", 5)
+    leave_read = leave and flag == "-U" and re.fullmatch(ADDRESS + r":[1-9][0-9]*:leave", address)
+    require(rc == 0 or (leave_read and rc == 74 and known_leave(log)), "TRANSFER", 5)
     return rc
 
 

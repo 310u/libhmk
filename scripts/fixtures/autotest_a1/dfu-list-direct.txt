@@ -1,0 +1,2 @@
+Found DFU: [2e3c:df11] ver=0200, devnum=22, cfg=1, intf=0, path="1-4", alt=1, name="@Option byte   /0x1FFFF800/01*512g", serial="AT32"
+Found DFU: [2e3c:df11] ver=0200, devnum=22, cfg=1, intf=0, path="1-4", alt=0, name="@Internal Flash   /0x08000000/128*002Kg", serial="AT32"

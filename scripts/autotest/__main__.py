@@ -14,6 +14,9 @@ from .common import ROOT, Runner, Stop, digest, require, save
 
 
 class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
     def error(self, message):
         raise Stop(message, 2)
 
@@ -152,6 +155,7 @@ def process(args, out):
         require(args.allow_flash and not blocks, "EXECUTION_BLOCKED")
         with port_lock() as port:
             fcntl.flock(port, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            require(build.source(run) == manifest["source"], "SOURCE_CHANGED")
             execution = folder/"delivery"
             execution.mkdir()
             out["next_actions"] = ["MANUAL_REVIEW"]

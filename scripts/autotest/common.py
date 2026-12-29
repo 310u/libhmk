@@ -35,7 +35,7 @@ class Runner:
         self.folder = folder
         self.code = code
 
-    def __call__(self, *args, timeout=30, check=True, env=None):
+    def __call__(self, *args, timeout=30, check=True, env=None, binary=False):
         argv = list(map(str, args))
         start = time.time_ns()
         prefix = self.folder / str(start)
@@ -50,4 +50,4 @@ class Runner:
                 raise Stop("PROCESS_ERROR", self.code) from exc
         save(prefix.with_suffix(".json"), dict(rc=rc, end=time.time_ns()))
         require(not check or rc == 0, "PROCESS_FAILED", self.code)
-        return rc, log.read_text(errors="replace")
+        return rc, log.read_bytes() if binary else log.read_text(errors="replace")

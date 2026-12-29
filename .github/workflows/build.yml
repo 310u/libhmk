@@ -73,6 +73,9 @@ jobs:
       - name: Install PlatformIO Core
         run: pip install --upgrade platformio
 
+      - name: Test offline AutoTest A1 workflow
+        run: python -m unittest discover -s scripts -p 'test_autotest_a1*.py' -v
+
       - name: Test scan diagnostic CLI
         run: python -m unittest discover -s scripts -p test_scan_rate_diag.py
 

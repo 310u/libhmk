@@ -7,7 +7,7 @@ import struct
 import sys
 import zlib
 
-from .common import ROOT, Runner, digest, require, save
+from .common import ROOT, Runner, Stop, digest, require, save
 
 BASE = 0x08000000
 LIMIT = 184 * 1024
@@ -28,13 +28,52 @@ def body(data):
     return data[:n]
 
 
-def source(run):
-    state = {name: digest(run("git", *cmd)[1].encode()) for name, cmd in (
-        ("head", ["rev-parse", "HEAD"]), ("status", ["status", "--porcelain"]),
-        ("diff", ["diff", "--binary", "HEAD"]),
-        ("untracked", ["ls-files", "--others", "--exclude-standard"]))}
+_INPUT_DIRS = {"src", "include", "hardware", "keyboards", "linker", "scripts",
+               "lib", "boards", "test"}
+_INPUT_TYPES = {".c", ".cc", ".cpp", ".cxx", ".c++", ".s", ".asm", ".h", ".hh",
+                ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".ld", ".lds", ".a", ".o",
+                ".py", ".json", ".ini", ".tcc"}
 
-    state["cli"] = {p.name: digest(p.read_bytes()) for p in Path(__file__).parent.glob("*.py")}
+
+def input_digest(file):
+    try:
+        require(file.resolve(strict=True) == file and file.is_file(), "SOURCE_CHANGED")
+        return digest(file.read_bytes())
+    except (OSError, RuntimeError) as exc:
+        raise Stop("SOURCE_CHANGED") from exc
+
+
+def untracked_inputs(raw):
+    require(not raw or raw.endswith(b"\0"), "SOURCE_CHANGED")
+    inputs = {}
+    for encoded in sorted(raw.split(b"\0")[:-1]):
+        name = os.fsdecode(encoded)
+        path = Path(name)
+        require(path.parts and not path.is_absolute() and ".." not in path.parts,
+                "SOURCE_CHANGED")
+        if any(part in (".pio", ".venv", "venv", "__pycache__") for part in path.parts):
+            continue
+        if path.parts[0] not in _INPUT_DIRS and not (
+                len(path.parts) == 1 and path.suffix.lower() in {".py", ".h", ".ld"}):
+            continue
+        if path.suffix.lower() in {".log", ".zip", ".txt", ".md", ".pyc"}:
+            continue
+        if path.suffix.lower() == ".json" and path.parts[0] not in {"boards", "lib"}:
+            if path.name != "keyboard.json" and path.parts[:2] != ("scripts", "schema"):
+                continue
+        require(path.suffix.lower() in _INPUT_TYPES and not name.endswith("/"), "SOURCE_CHANGED")
+        inputs[name] = input_digest(ROOT / path)
+    return inputs
+
+
+def source(run):
+    state = {name: digest(run("git", *cmd, binary=True)[1]) for name, cmd in (
+        ("head", ["rev-parse", "HEAD"]), ("status", ["status", "--porcelain"]),
+        ("diff", ["diff", "--binary", "HEAD"]))}
+    raw = run("git", "ls-files", "-z", "--others", "--exclude-standard", binary=True)[1]
+    state["untracked"] = digest(raw)
+    state["inputs"] = untracked_inputs(raw)
+    state["cli"] = {p.name: input_digest(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
     return state
 
 

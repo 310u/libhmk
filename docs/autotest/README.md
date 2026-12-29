@@ -37,3 +37,23 @@ A1 は信頼できるローカル作業ツリーとセッションを前提と�
 既知の recovery.bin のハッシュと suffix を検証してアプリ領域だけを復元する。
 本体長の読戻し一致後にのみ leave し、再列挙を確認する。backup.raw は
 配布binとして使わない。復旧元が不明なら書き込まず担当者に引き継ぐ。
+
+## Fix1 の入力照合とオフライン試験
+
+ビルド前後、plan、run（実行時はポートロック取得後にも）で HEAD、Git 状態、
+追跡差分、未追跡一覧、CLI 本体を照合する。旧 manifest は SOURCE_CHANGED
+で停止する。再ビルドして新しい plan を確認すること。許可フラグは省略不可。
+
+Git の未追跡一覧（標準の ignore を適用）から、src、include、hardware、
+keyboards、linker、scripts、lib、boards、test 配下の C/C++、アセンブラ、
+ヘッダ、リンカスクリプト、ライブラリ、Python、ini、keyboard.json、
+scripts/schema と boards・lib の JSON、直下の .py・.h・.ld を対象とする。
+manifest の source.inputs は相対パスと内容の SHA256 を記録する。
+生成設定・生成ヘッダは従来どおり成果物として別途保存する。
+.pio、venv、.venv、__pycache__、測定 ZIP・ログ・テキスト、対象外の
+JSON やリポジトリ外の出力は内容を読まない。対象ディレクトリ内で
+種類不明の入力、リンク、読取失敗を検出した場合は停止する。
+
+Linux の memfd と fcntl ファイルシールを使う。実機不要の回帰試験は
+`python -m unittest discover -s scripts -p 'test_autotest_a1*.py' -v`。
+scripts/fixtures/autotest_a1 の実機抜粋に模擬応答を組み合わせる。
