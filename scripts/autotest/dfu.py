@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import device
+from . import device, measure
 from .build import LIMIT, body
 from .common import Stop, require, save, digest
 
@@ -115,6 +115,8 @@ class Session:
     folder: Path
     size: int
     initial: Identity | None = None
+    no_write: bool = False
+    reads: int = 0
 
     def confirm(self, run, base, stage):
         audit = dict(stage=stage, initial=self.initial, current=None)
@@ -141,6 +143,12 @@ class Session:
 def transfer(run, address, flag, file, leave=False, pinned=None, *, session, count_write=None):
     base = ["dfu-util", "-d", device.DFU, "-p", device.PORT, "-a", "0"]
     stage = "write" if flag == "-D" else Path(file).stem
+    if session.no_write:
+        allowed = [(f"{ADDRESS}:{LIMIT}", False), (f"{ADDRESS}:{session.size}", False),
+                   (f"{ADDRESS}:{session.size}:leave", True)]
+        require(flag == "-U" and session.reads < len(allowed)
+                and (address, leave) == allowed[session.reads], "READ_ONLY")
+        session.reads += 1
     session.confirm(run, base, stage)
     if flag == "-D":
         require(file.read_bytes() == pinned, "INPUT_CHANGED")
@@ -156,13 +164,7 @@ def transfer(run, address, flag, file, leave=False, pinned=None, *, session, cou
     return rc
 
 
-def probe(run, *args):
-    run(sys.executable, "-c",
-        "from scripts.autotest.device import diagnostic; import sys; diagnostic('send', *sys.argv[1:])",
-        *args)
-
-
-def deliver(folder, run, data, recovery, variant, count_write):
+def deliver(folder, run, data, recovery, variant, count_write, *, no_write=False, context=None):
     app, current = body(data), body(recovery)
     for name, blob in (("full.bin", data), ("recovery.bin", recovery)):
         with (folder/name).open("xb") as f:
@@ -171,10 +173,10 @@ def deliver(folder, run, data, recovery, variant, count_write):
             os.fsync(f.fileno())
         run("dfu-suffix", "-c", folder/name)
     device.check(device.NORMAL)
-    probe(run, "--bootloader")
+    measure.probe(run, "--bootloader")
     device.wait(device.DFU, run)
 
-    session = Session(folder, len(app))
+    session = Session(folder, len(app), no_write=no_write)
 
     def upload(name, size, leave=False):
         path = folder/name
@@ -187,6 +189,8 @@ def deliver(folder, run, data, recovery, variant, count_write):
         return blob, rc
 
     backup, _ = upload("backup.raw", LIMIT)
+    if no_write:
+        require(backup.startswith(app), "READ_ONLY_MISMATCH")
     require(backup.startswith(current), "UNKNOWN_FIRMWARE")
     write = not backup.startswith(app)
     if write:
@@ -207,13 +211,5 @@ def deliver(folder, run, data, recovery, variant, count_write):
         blob, rc = upload("leave.raw" if leave else "verify.raw", len(app), leave)
         require(blob == app and digest(blob) == digest(app), "READBACK", 5)
     device.wait(device.NORMAL, run)
-    time.sleep(30)
-    phase = folder/"phase.json"
-    probe(run, "--mux-fault", "--fault-json", folder/"before.json")
-    probe(run, "--mux-dma")
-    probe(run, "--mux-fault", "--fault-json", folder/"after.json")
-    probe(run, "--mux-phase", "--phase-json", phase)
-    diag = json.loads(phase.read_text())["diag1"]
-    require(diag["info"]["version"] == 6 and
-            diag["record"]["diag1_post_a2"]["enabled"] is (variant == "on"), "VERSION", 5)
+    measure.acquire(folder, run, variant, "dfu_leave", context)
     return dict(written=write, delivery="PASS_WITH_WARNING" if rc else "PASS")

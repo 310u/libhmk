@@ -1,0 +1,8 @@
+{
+  "source": "A2 instruction terminal summary (cycles), not captured firmware",
+  "fields": ["startup_ht", "core", "capture", "inclusive", "interval", "fault_seq", "fault_inclusive", "usb"],
+  "H02": [13048,13702,2878,17131,19420,4,24330,0],
+  "H03": [13055,13682,2852,17080,19330,4,24332,0],
+  "H04": [13134,11350,1582,13610,16547,3,22399,0],
+  "H05": [13055,13682,2852,17080,19330,4,24332,0]
+}

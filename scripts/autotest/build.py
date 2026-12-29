@@ -100,13 +100,13 @@ def walk_error(exc):
     raise Stop("SOURCE_CHANGED") from exc
 
 
-def generated():
-    return {name: input_digest(ROOT/name) for name in _GENERATED}
+def generated(root):
+    return {name: input_digest(root/name) for name in _GENERATED}
 
 
-def dependencies(env):
+def dependencies(env, root):
     """GCC -save-temps=obj emits line markers next to each project object."""
-    output = ROOT/".pio/build"/env
+    output = root/".pio/build"/env
     objects = sorted((output/"src").rglob("*.o"))
     require(objects, "SOURCE_CHANGED")
     names = set()
@@ -124,7 +124,7 @@ def dependencies(env):
                     name = os.fsdecode(marker[1])
                     if first:
                         require(Path(name).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
-                                and (ROOT/name).with_suffix(".o") == ROOT/obj.relative_to(output),
+                                and (root/name).with_suffix(".o") == root/obj.relative_to(output),
                                 "SOURCE_CHANGED")
                         first = False
                     if name not in ("<built-in>", "<command-line>"):
@@ -135,26 +135,22 @@ def dependencies(env):
 
     project = {}
     for name in sorted(names):
-        original = ROOT/name
+        original = root/name
         file = Path(os.path.abspath(original))
         require(original.resolve() == file, "SOURCE_CHANGED")
-        if file.is_relative_to(TOOLS.parents[1]) or file.is_relative_to(ROOT/".pio/libdeps"/env):
+        if file.is_relative_to(TOOLS.parents[1]) or file.is_relative_to(root/".pio/libdeps"/env):
             continue
-        require(any(file.is_relative_to(ROOT/d) for d in _PROJECT), "SOURCE_CHANGED")
-        project[file.relative_to(ROOT).as_posix()] = input_digest(file)
+        require(any(file.is_relative_to(root/d) for d in _PROJECT), "SOURCE_CHANGED")
+        project[file.relative_to(root).as_posix()] = input_digest(file)
     require(all(name in project for name in _GENERATED[1:]), "SOURCE_CHANGED")
     return project
 
 
-def compiled(variant):
+def compiled(variant, root=None):
+    root = root or ROOT
     env = target(variant)
-    return dict(version=2, env=env, generated=generated(), linker={_LINKER: input_digest(ROOT/_LINKER)},
-                dependencies=dependencies(env))
-
-
-def verify_source(run, manifest):
-    require(source(run) == manifest["source"] and manifest.get("compiled")
-            and compiled(manifest["variant"]) == manifest["compiled"], "SOURCE_CHANGED")
+    return dict(version=2, env=env, generated=generated(root), linker={_LINKER: input_digest(root/_LINKER)},
+                dependencies=dependencies(env, root))
 
 
 def source(run):
@@ -204,24 +200,29 @@ def target(variant):
 
 
 def build(folder, variant):
-    run = Runner(folder, 4)
-    before = source(run)
+    from .reuse import isolate, shared
+    audit = Runner(folder, 4)
+    before = source(audit)
+    original = shared()
+    work = folder/"workspace"
+    isolate(work, before)
+    run = Runner(folder, 4, cwd=work)
     env = target(variant)
-    output = ROOT / ".pio/build" / env
+    output = work / ".pio/build" / env
     run(sys.executable, "setup.py", "-k", KB, env=dict(os.environ, LIBHMK_STACK_USAGE="1"))
-    setup_inputs = generated()
-    require(before == source(run), "SOURCE_CHANGED")
+    setup_inputs = generated(work)
+    require(before == source(audit), "SOURCE_CHANGED")
     run("pio", "--version")
     run(TOOLS / "arm-none-eabi-gcc", "--version")
     run("pio", "run", "-e", env, "-t", "clean", timeout=180)
     require(not (output / "firmware.bin").exists(), "STALE", 4)
     run("pio", "run", "-e", env, "-v", timeout=600)
-    actual = compiled(variant)
+    actual = compiled(variant, work)
     # The PlatformIO pre-scripts regenerate metadata (including its GUID) and RGB.
     for name in ("platformio.ini", _GENERATED[-1]):
         require(setup_inputs[name] == actual["generated"][name], "SOURCE_CHANGED")
-    for path in (output/"firmware.bin", output/"firmware.elf", ROOT/"platformio.ini",
-                 *(ROOT/name for name in _GENERATED[1:]), ROOT/_LINKER):
+    for path in (output/"firmware.bin", output/"firmware.elf", work/"platformio.ini",
+                 *(work/name for name in _GENERATED[1:]), work/_LINKER):
         shutil.copyfile(path, folder/path.name)
     checks = {
         "python_tests": run(sys.executable, "-m", "unittest", "discover", "-s", "scripts",
@@ -233,10 +234,14 @@ def build(folder, variant):
         checks[script] = run(sys.executable, f"scripts/{script}.py", "--keyboard", KB,
                              flag, path, check=False)[0]
     info = inspect(folder, variant, run)
-    require(actual == compiled(variant), "SOURCE_CHANGED")
-    require(before == source(run), "SOURCE_CHANGED")
-    hashes = {p.name: digest(p.read_bytes()) for p in folder.iterdir()}
-    save(folder/"manifest.json", dict(variant=variant, source=before, checks=checks,
+    require(actual == compiled(variant, work), "SOURCE_CHANGED")
+    require(before == source(audit), "SOURCE_CHANGED")
+    require(original == shared(), "SOURCE_CHANGED")
+    files = [p for p in folder.iterdir() if p.is_file()]
+    files += [work/name for name in set(actual["dependencies"]) | set(_GENERATED) | {_LINKER}]
+    files += [p for p in (output/"src").rglob("*") if p.suffix in (".i", ".ii", ".o")]
+    hashes = {p.relative_to(folder).as_posix(): input_digest(p) for p in files}
+    save(folder/"manifest.json", dict(variant=variant, isolation=1, shared=original, source=before, checks=checks,
                                       compiled=actual, setup_generated=setup_inputs,
                                       files=hashes, **info))
     return info, checks

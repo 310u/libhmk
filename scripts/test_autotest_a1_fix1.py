@@ -45,6 +45,7 @@ class RepoCase(unittest.TestCase):
         self.root = Path(tmp)
         self.repo = self.root / "repo"
         self.repo.mkdir()
+        (self.repo/"setup.py").touch()
         for args in (["init", "-q"], ["-c", "user.name=Test", "-c", "user.email=a@example.org",
                                      "commit", "-qm", "base", "--allow-empty"]):
             subprocess.run(["git", *args], cwd=self.repo, check=True, timeout=10)
@@ -183,6 +184,10 @@ class Offline:
                 return 1, ""
             if "--mux-dma" in args and self.case == "diagnostic":
                 raise common.Stop("PROCESS_FAILED", 5)
+            if "--fault-json" in args:
+                args[-1].write_text('{"state":"VALID"}')
+            if "--mux-dma" in args:
+                return 0, "fallback_count : 1"
             if "--phase-json" in args:
                 diag = {"info": {"version": 5 if self.case == "version" else 6},
                         "record": {"diag1_post_a2": {"enabled": self.case == "variant"}}}
@@ -271,7 +276,7 @@ class CommandCase(RepoCase):
         self.enterContext(patch.object(cli, "port_lock", lambda: tempfile.TemporaryFile()))
         self.delivery = self.enterContext(patch.object(dfu, "deliver", wraps=dfu.deliver))
 
-        def runner(folder):
+        def runner(folder, code=5):
             real = common.Runner(folder)
             return lambda *a, **kw: (real if a[0] == "git" else self.hw)(*a, **kw)
 

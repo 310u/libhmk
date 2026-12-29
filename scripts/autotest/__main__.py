@@ -9,7 +9,7 @@ import sys
 import tempfile
 import uuid
 
-from . import build, device, dfu
+from . import build, device, reuse, session
 from .common import ROOT, Runner, Stop, digest, require, save
 
 
@@ -24,24 +24,47 @@ class Parser(argparse.ArgumentParser):
 def parse():
     parser = Parser()
     subs = parser.add_subparsers(dest="command", required=True)
-    for name in ("doctor", "init", "build", "plan", "run"):
+    for name in ("doctor", "init", "build", "plan", "run", "status", "analyze", "compare", "export", "measure"):
         sub = subs.add_parser(name)
         sub.add_argument("--json", action="store_true")
-        if name != "doctor":
+        if name not in ("doctor", "compare"):
             sub.add_argument("--session", type=Path, required=True)
+        if name in ("analyze", "compare"):
+            sub.add_argument("--gate", action="store_true")
+        if name in ("analyze", "export"):
+            sub.add_argument("--trial", type=int, required=True)
+        if name == "compare":
+            sub.add_argument("--baseline", type=Path, required=True)
+            sub.add_argument("--trial", type=Path, required=True, action="append")
+            sub.add_argument("--change")
+        if name == "export":
+            sub.add_argument("--output", type=Path, required=True)
         if name == "init":
             sub.add_argument("--port", choices=[device.PORT], required=True)
             for limit in ("trials", "writes"):
-                sub.add_argument("--max-"+limit, type=int, choices=range(1,11), default=10)
-        if name in ("build", "plan"):
+                sub.add_argument("--max-"+limit, type=int, choices=range(int(limit == "trials"), 11), default=10)
+        if name in ("build", "plan", "measure"):
             sub.add_argument("--variant", choices=["off", "on"], required=True)
+        if name == "build":
+            sub.add_argument("--reuse-build", type=Path)
+        if name == "measure":
+            sub.add_argument("--startup", choices=["already_running"], required=True)
+            sub.add_argument("--execute", action="store_true")
+        if name in ("plan", "run"):
+            sub.add_argument("--no-write", action="store_true")
         if name == "plan":
             sub.add_argument("--recovery", type=Path)
+            sub.add_argument("--repeat", type=int, choices=range(1,11), default=1)
+            sub.add_argument("--startup", choices=["dfu_leave"], default="dfu_leave")
+            sub.add_argument("--continue-on-performance-fail", action="store_true")
         if name == "run":
             sub.add_argument("--plan-id", required=True)
             sub.add_argument("--execute", action="store_true")
             sub.add_argument("--allow-flash", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "run" and args.allow_flash and args.no_write:
+        parser.error("CONFLICTING_PERMISSIONS")
+    return args
 
 
 def doctor(out):
@@ -68,6 +91,9 @@ def identifier(plan):
 
 
 def process(args, out):
+    if args.command in ("analyze", "status", "compare", "export"):
+        from . import offline
+        return offline.process(args, out)
     if args.command == "doctor":
         return doctor(out)
     root = args.session.resolve()
@@ -77,17 +103,49 @@ def process(args, out):
         root.mkdir(parents=True, mode=0o700)
         save(config, dict(session_id=uuid.uuid4().hex, port=args.port,
                           max_trials=args.max_trials, max_writes=args.max_writes))
+        save(root/"limits.json", load(config))
     settings = load(config)
+    if (root/"limits.json").exists():
+        require(load(root/"limits.json") == settings, "LIMITS_CHANGED")
     out["session_id"] = settings["session_id"]
     require(settings["port"] == device.PORT and 1 <= settings["max_trials"] <= 10
-            and 1 <= settings["max_writes"] <= 10, "CONFIG", 2)
+            and 0 <= settings["max_writes"] <= 10, "CONFIG", 2)
     if args.command == "init":
         out["next_actions"] = ["BUILD"]
         return
     with config.open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         trials = sorted(root.glob("trial-[0-9][0-9][0-9][0-9]"))
+        if args.command == "measure":
+            out.update(operations=["FAULT", "DMA", "FAULT", "PHASE"], startup=args.startup)
+            if not args.execute:
+                out["status"] = "DRY_RUN"
+                return
+            from .measure import acquire
+            session.check_idle(root)
+            require(len(trials) < settings["max_trials"], "TRIAL_LIMIT", 8)
+            with port_lock() as port:
+                fcntl.flock(port, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                request = session.start(root, out, dict(variant=args.variant, startup=args.startup))
+                folder = root/f"trial-{len(trials)+1:04}"
+                folder.mkdir()
+                save(folder/"variant.json", args.variant)
+                delivery = folder/"delivery"
+                delivery.mkdir()
+                context = dict(session_id=settings["session_id"], trial_id=len(trials)+1,
+                               execution_id=out["execution_id"], port=settings["port"])
+                save(delivery/"intent.json", dict(settings=settings, variant=args.variant, trial_id=len(trials)+1))
+                try:
+                    out.update(acquire(delivery, Runner(delivery, 6), args.variant, args.startup, context))
+                    save(delivery/"result.json", dict(delivery="NOT_APPLICABLE", written=False))
+                    session.finish(root, request, out, "MEASURED", measurement_id=out["measurement_id"])
+                except Exception as exc:
+                    save(delivery/"failure.json", dict(error=str(exc)))
+                    session.finish(root, request, out, "STOPPED", stop_reason=str(exc))
+                    raise
+                return
         if args.command == "build":
+            session.check_idle(root)
             number = len(trials)+1
             require(number <= settings["max_trials"], "TRIAL_LIMIT", 8)
             folder = root/f"trial-{number:04}"
@@ -96,12 +154,19 @@ def process(args, out):
             save(folder/"variant.json", args.variant)
             with (ROOT/"setup.py").open() as build_lock:
                 fcntl.flock(build_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                info, checks = build.build(folder, args.variant)
+                if args.reuse_build:
+                    info, checks = reuse.reuse(args.reuse_build, folder, args.variant)
+                else:
+                    info, checks = build.build(folder, args.variant)
             out.update(info, checks=checks, next_actions=["PLAN"])
             require(not any(checks.values()), "BUILD_CHECK_FAILED", 4)
             return
+        if not settings["max_writes"]:
+            require(args.no_write, "NO_WRITE_REQUIRED")
         if args.command == "plan":
-            matches = [p for p in trials if load(p/"variant.json") == args.variant]
+            require(args.no_write or (args.repeat == 1 and not args.continue_on_performance_fail),
+                    "REPEAT_REQUIRES_NO_WRITE", 2)
+            matches = [p for p in trials if (p/"manifest.json").is_file() and load(p/"variant.json") == args.variant]
             require(matches, "NO_BUILD", 2)
             folder = matches[-1]
             recovery = str(args.recovery.resolve()) if args.recovery else None
@@ -110,28 +175,48 @@ def process(args, out):
                     "PLAN_ID", 2)
             saved = load(root/(args.plan_id+".json"))
             require(identifier(saved) == args.plan_id, "INVALID_PLAN")
+            require(1 <= saved["trial_id"] <= len(trials), "STALE_PLAN")
             folder = trials[saved["trial_id"]-1]
+            require(saved.get("no_write", False) == args.no_write, "PERMISSION_MISMATCH")
             recovery = saved["recovery"]
         out.update(trial_id=trials.index(folder)+1, artifacts=[str(folder)])
-        manifest = load(folder/"manifest.json")
+        repeat = args.repeat if args.command == "plan" else saved.get("repeat", 1)
+        allow_failure = (args.continue_on_performance_fail if args.command == "plan"
+                         else saved.get("continue_on_performance_fail", False))
+        require(type(repeat) is int and 1 <= repeat <= 10 and (args.no_write or repeat == 1),
+                "INVALID_REPEAT", 2)
+        if (folder/"delivery").exists():
+            result = folder/"delivery/result.json"
+            out["previous_execution"] = load(result) if result.is_file() else {"stage":"INTERRUPTED"}
+            out["blocked"] = ["STALE_PLAN"]
+            if len(list(root.glob("trial-????/write.json"))) >= settings["max_writes"] and not args.no_write:
+                out["blocked"].append("WRITE_LIMIT")
+            if args.command == "run" and args.execute:
+                out["execution_id"] = uuid.uuid4().hex
+                session.event(root, out["execution_id"], "REJECTED", blocked=out["blocked"])
+            raise Stop("STALE_PLAN")
+        require(len(trials)+repeat-1 <= settings["max_trials"], "TRIAL_LIMIT", 8)
+        manifest = load(reuse.safe(folder, "manifest.json"))
+        require(load(folder/"variant.json") == manifest["variant"], "VARIANT")
         logs = Path(tempfile.mkdtemp(dir=root, prefix="audit-"))
         run = Runner(logs)
-        build.verify_source(run, manifest)
-        for name, expected in manifest["files"].items():
-            require(digest((folder/name).read_bytes()) == expected, "ARTIFACT_CHANGED")
+        reuse.verify(folder, manifest, run)
         data = (folder/"firmware.bin").read_bytes()
         require(digest(data) == manifest["sha256"], "INPUT_CHANGED")
-        known = Path(recovery).read_bytes() if recovery else None
+        if args.no_write:
+            require(not recovery, "READ_ONLY_USES_TARGET")
+        known = data if args.no_write else Path(recovery).read_bytes() if recovery else None
         if recovery:
             build.body(known)
             run("dfu-suffix", "-c", recovery)
         remaining = settings["max_writes"] - len(list(root.glob("trial-*/write.json")))
         blocks = []
-        if any(manifest["checks"].values()):
+        if (any(manifest["checks"].values()) or
+                (manifest.get("isolation") and set(manifest["checks"]) != reuse.CHECKS)):
             blocks.append("BUILD_CHECK_FAILED")
-        if not recovery:
+        if not recovery and not args.no_write:
             blocks.append("RECOVERY_REQUIRED")
-        if remaining <= 0:
+        if remaining <= 0 and not args.no_write:
             blocks.append("WRITE_LIMIT")
         plan = dict(settings=settings, trial_id=out["trial_id"], variant=manifest["variant"],
                     manifest=identifier(manifest), sha256=manifest["sha256"],
@@ -142,6 +227,12 @@ def process(args, out):
                                 "LEAVE_READ", "RETURN", "HID_VERSION"],
                     stop_on=["TARGET_CHANGE", "UNKNOWN_FIRMWARE", "TRANSFER_ERROR",
                              "MISMATCH", "TIMEOUT", "VERSION"])
+        plan.update(no_write=args.no_write, reboot=True, repeat=repeat, startup="dfu_leave",
+                    continue_on_performance_fail=allow_failure, reserved=len(trials),
+                    generated_policy="isolated" if manifest.get("isolation") else "legacy")
+        if args.no_write:
+            plan["operations"].remove("WRITE_IF_DIFFERENT")
+            plan["recovery_sha256"] = digest(data)
         pid = identifier(plan)
         out.update(plan=plan, plan_id=pid, next_actions=["REVIEW"])
         if args.command == "plan":
@@ -152,22 +243,12 @@ def process(args, out):
         if not args.execute:
             out["status"] = "DRY_RUN"
             return
-        require(args.allow_flash and not blocks, "EXECUTION_BLOCKED")
+        require((args.allow_flash or args.no_write) and not blocks, "EXECUTION_BLOCKED")
         with port_lock() as port:
             fcntl.flock(port, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            build.verify_source(run, manifest)
-            execution = folder/"delivery"
-            execution.mkdir()
-            out["next_actions"] = ["MANUAL_REVIEW"]
-            save(execution/"intent.json", plan)
-            try:
-                result = dfu.deliver(execution, Runner(execution), data, known, plan["variant"],
-                                     lambda: save(folder/"write.json", pid))
-                out.update(result, next_actions=["REVIEW"])
-            except Exception as exc:
-                save(execution/"failure.json", dict(error=str(exc), recovery="See docs/autotest/README.md"))
-                raise
-            save(execution/"result.json", result)
+            with (ROOT/"setup.py").open() as build_lock:
+                fcntl.flock(build_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                session.execute(root, folder, plan, pid, manifest, data, known, run, Runner, out)
 
 
 def port_lock():
@@ -176,11 +257,14 @@ def port_lock():
 
 def main():
     out = dict(schema_version=1, command=next(iter(sys.argv[1:]), None), session_id=None,
-               trial_id=None, status="OK", reason_code=None, artifacts=[], next_actions=[])
+               execution_id=None, measurement_id=None, stage=None, trial_id=None, status="OK", reason_code=None, artifacts=[], next_actions=[])
     code = 0
     try:
-        process(parse(), out)
-    except (Stop, OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        code = process(parse(), out) or 0
+    except BlockingIOError:
+        code = 3
+        out.update(status="FAILED", reason_code="BUSY")
+    except (Stop, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         code = exc.code if isinstance(exc, Stop) else (5 if "MANUAL_REVIEW" in out["next_actions"] else 2)
         out.update(status="FAILED", reason_code=str(exc))
     print(json.dumps(out, indent=None if "--json" in sys.argv else 2))

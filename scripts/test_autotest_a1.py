@@ -34,6 +34,7 @@ class A1(unittest.TestCase):
         self.enterContext(patch.object(device, "check", side_effect=lambda m: self.assertEqual(m,self.mode) or (1, 9)))
         self.enterContext(patch.object(device, "wait", side_effect=self.wait_mode))
         self.enterContext(patch.object(dfu.time, "sleep"))
+        self.enterContext(patch.object(dfu.time, "monotonic", side_effect=iter(range(0, 30000, 30))))
 
     def wait_mode(self, mode, run):
         self.mode = mode
@@ -44,6 +45,10 @@ class A1(unittest.TestCase):
     def fake(self, *args, **kwargs):
         self.calls.append(args)
         if args[0] != "dfu-util":
+            if "--fault-json" in args:
+                args[-1].write_text('{"state":"VALID"}')
+            if "--mux-dma" in args:
+                return 0, "fallback_count : 1"
             if "--phase-json" in args:
                 post = {"diag1_post_a2": {"enabled": False}}
                 args[-1].write_text(json.dumps({"diag1": {"info":{"version":6}, "record":post}}))

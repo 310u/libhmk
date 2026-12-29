@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,14 +25,22 @@ def digest(data):
 
 
 def save(path, value):
-    with path.open("x") as f:
+    # Publish only complete files and never replace a previous intent or result.
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent) as f:
         json.dump(value, f, sort_keys=True, indent=2)
         f.flush()
         os.fsync(f.fileno())
+        os.link(f.name, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 class Runner:
-    def __init__(self, folder, code=5):
+    def __init__(self, folder, code=5, cwd=None):
+        self.cwd = cwd or ROOT
         self.folder = folder
         self.code = code
 
@@ -43,7 +52,7 @@ class Runner:
         save(prefix.with_suffix(".argv"), argv)
         with log.open("xb") as out:
             try:
-                rc = subprocess.run(argv, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                rc = subprocess.run(argv, cwd=self.cwd, stdout=out, stderr=subprocess.STDOUT,
                                     timeout=timeout, env=env).returncode
             except (OSError, subprocess.TimeoutExpired) as exc:
                 save(prefix.with_suffix(".json"), dict(error=str(exc), end=time.time_ns()))

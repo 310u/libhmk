@@ -1,4 +1,4 @@
-# Mochiko40HE AutoTest A1
+# Mochiko40HE AutoTest A1・A2
 
 Fix8、Linux、Python 3.14 venv、PlatformIO 6.2、dfu-util 0.11、
 hidraw、標準の ~/.platformio/packages/toolchain-gccarmnoneeabi を想定。
@@ -14,7 +14,7 @@ python -m scripts.autotest run --session "$root" --plan-id ID --json
 ```
 
 ID は plan_id に置き換える。ON は variant に on を指定する。
-init は新規のみ。max-trials、max-writes は各 1〜10（既定10）。
+init は新規のみ。max-trials は 1〜10、max-writes は 0〜10（既定10）。
 build は毎回1試行を使う。trial-NNNN の manifest.json に本体と配布binの
 SHA256、検査終了値、ファイル別ハッシュを保存する。同じ時刻の .argv、
 .log、.json は引数、結合出力、終了記録。Git差分やバックアップを外部共有しない。
@@ -80,3 +80,48 @@ DFU 中は最初の一覧の識別情報と sysfs の busnum・devnum を転送�
 照合する。各段階の *.target.json と終了74の leave.progress.json を確認する。
 progress が null の場合は進捗表示なし。通常機復帰後は DFU 番号を引き継がない。
 最終照合と dfu-util の起動には時間差があるため、実行中は抜き差し禁止。
+
+## A2 オフライン解析
+
+過去の記録は読取専用。元の argv は実行しない。以下の例は USB 操作なし。
+出力は JSON の artifacts に示す一時ディレクトリに保存する。
+共有方法と判定の扱いは [HANDOFF](HANDOFF.md) と [JSON 仕様](JSON.md) を参照。
+
+```fish
+set h02 "$HOME/hmk-results/A1-H02-20261229-152433"
+set h03 "$HOME/hmk-results/A1-H03-20261229-153131"
+set h04 "$HOME/hmk-results/A1-H04-20261229-155641"
+set h05 "$HOME/hmk-results/A1-H05-20261229-160920"
+python -m scripts.autotest status --session "$h04" --json
+python -m scripts.autotest analyze --session "$h02" --trial 1 --json
+python -m scripts.autotest compare --baseline "$h02/trial-0001" --trial "$h03/trial-0001" --trial "$h05/trial-0001" --json
+python -m scripts.autotest export --session "$h03" --trial 1 --output "$HOME/H03-review.zip" --json
+python -m scripts.autotest analyze --session "$HOME/H03-review.zip" --trial 1 --json
+```
+
+## A2 固定ビルドと反復計画
+
+```fish
+set root "$HOME/hmk-results/a2-off-001"
+python -m scripts.autotest init --session "$root" --port 1-4 --max-trials 3 --max-writes 0
+and python -m scripts.autotest build --session "$root" --variant off --json
+and python -m scripts.autotest plan --session "$root" --variant off --no-write --repeat 3 --startup dfu_leave --json
+# 表示された ID を使い、送信なしで確認
+python -m scripts.autotest run --session "$root" --plan-id "$PLAN_ID" --no-write --json
+python -m scripts.autotest measure --session "$root" --variant off --startup already_running --json
+```
+
+A2 の build は trial 内の workspace で実行する。共有生成物を切り替えない。
+別の新規セッションで build に --reuse-build "$root/trial-0001" を指定すると、
+過去の計画、manifest、検査、ソース、中間ファイル、ELF、本体、suffix を
+確認した後、ビルドだけを取り込む。旧 A1 や不一致の記録は解析専用。
+元の生成物やソースを編集した場合は再ビルドする。セッションは信頼する
+ローカル記録に限る。ZIP を実行用に読み込まない。
+
+max-writes=0 では plan と run の双方に --no-write が必要。実行許可は別途必要。
+書き込み禁止の DFU でも再起動する。本体不一致では DFU に残る可能性がある。
+通常機と DFU の列挙、保存ログ、復旧元を人が確認する。measure は再起動しない。
+反復は書き込み禁止・DFU 離脱だけ。各回に1枠を使用し初回は build の枠を使う。
+既定は初回の性能不合格で停止する。既知障害の再現でのみ plan に
+--continue-on-performance-fail を指定する。無効な測定や転送失敗は続行不可。
+STOP ファイルで次操作を止める。中断した実行は再送せず、人が状態を確認する。
