@@ -57,3 +57,26 @@ JSON やリポジトリ外の出力は内容を読まない。対象ディレク
 Linux の memfd と fcntl ファイルシールを使う。実機不要の回帰試験は
 `python -m unittest discover -s scripts -p 'test_autotest_a1*.py' -v`。
 scripts/fixtures/autotest_a1 の実機抜粋に模擬応答を組み合わせる。
+
+## Fix2 のビルド記録と DFU 照合
+
+Fix2 では Git の記録に加え、Git の ignore に関係なく src、include、hardware、
+keyboards/mochiko40he、lib、linker、scripts、boards 内のビルド候補を列挙する。
+src/venv も対象。リポジトリ直下の venv や測定ディレクトリは走査しない。
+生成前、setup 後、検査後で候補の増減と SHA256 を照合する。生成設定の
+platformio.ini、metadata.h、rgb_coords.h、board_def.h は別に記録する。
+PlatformIO の pre スクリプトで再生成される metadata.h と rgb_coords.h は
+ビルド直後の値を基準とし、検査中の変更は許可しない。
+
+manifest の compiled（version 2）は対象環境、生成物、リンカスクリプト、
+実コンパイル依存の相対パスと SHA256 を含む。対象環境の .pio/build 配下で
+src の各 .o に対応する GCC の .i / .ii の行マーカーを読む。プロジェクト内の
+C/C++ とヘッダが対象。PlatformIO packages、環境別 libdeps の外部ライブラリ、
+外部起動アセンブリの内容は対象外。対応しない入力形式や参照先、欠落した
+中間ファイルは安全停止する。旧 manifest や、別ビルドで共有生成物が変わった
+試行は再ビルドが必要。各 variant は build → plan → dry-run の順で確認する。
+
+DFU 中は最初の一覧の識別情報と sysfs の busnum・devnum を転送ごとに
+照合する。各段階の *.target.json と終了74の leave.progress.json を確認する。
+progress が null の場合は進捗表示なし。通常機復帰後は DFU 番号を引き継がない。
+最終照合と dfu-util の起動には時間差があるため、実行中は抜き差し禁止。

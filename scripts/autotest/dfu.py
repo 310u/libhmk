@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from typing import NamedTuple
 import fcntl
 import json
 import os
@@ -8,12 +10,23 @@ from pathlib import Path
 
 from . import device
 from .build import LIMIT, body
-from .common import require, save, digest
+from .common import Stop, require, save, digest
 
 ADDRESS = "0x08000000"
 
 
 _FIELD = re.compile(r'([a-z]+)=("[^"]*"|[0-9a-fA-F]+)(,\s*|$)')
+
+
+class Identity(NamedTuple):
+    bus: int
+    port: str
+    vid_pid: str
+    devnum: int
+    cfg: str
+    intf: str
+    ver: str
+    serial: str
 
 
 def layout(text):
@@ -49,6 +62,9 @@ def layout(text):
             require(re.fullmatch(r'"@Internal Flash\s*/0x08000000/128\*0*2Kg"', name),
                     "FLASH_LAYOUT")
     require("0" in seen, "FLASH_LAYOUT")
+    return Identity(int(device.PORT.split("-")[0]), device.PORT, device.DFU,
+                    int(identity["devnum"]), identity["cfg"], identity["intf"],
+                    identity["ver"], identity["serial"].strip('"'))
 
 
 # Only accept known 0.11 output before the terminal sequence. In particular
@@ -71,27 +87,72 @@ _LEAVE_PREFIX = {
 }
 
 
-def known_leave(text):
+def known_leave(text, size, observed=None):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
-    if lines[-3:] != ["Upload done.", "Submitting leave request...",
-                      "dfu-util: Error during download get_status"]:
-        return False
-    return all(line in _LEAVE_PREFIX or
-               re.fullmatch(r'DfuSe interface name: "Internal Flash *"', line) or
-               re.fullmatch(r"Upload\s+\[[-= >]*\]\s+(?:100|\d{1,2})%\s+\d+ bytes", line)
-               for line in lines[:-3])
+    valid = lines[-3:] == ["Upload done.", "Submitting leave request...",
+                           "dfu-util: Error during download get_status"]
+    last = None
+    for line in lines[:-3] if valid else lines:
+        if line in _LEAVE_PREFIX or re.fullmatch(r'DfuSe interface name: "Internal Flash *"', line):
+            continue
+        match = re.fullmatch(r"Upload\s+\[[-= >]*\]\s+([0-9]{1,3})%\s+([0-9]{1,12}) bytes", line)
+        if not match:
+            valid = False
+            continue
+        percent, amount = map(int, match.groups())
+        if (percent > 100 or amount > size or
+                (last and (percent < last[0] or amount < last[1] or
+                           (last[0] == 100 and last[1] != amount)))):
+            valid = False
+        last = percent, amount
+    if observed is not None:
+        observed["progress"] = dict(percent=last[0], bytes=last[1]) if last else None
+    return valid and (last is None or last == (100, size))
 
 
-def transfer(run, address, flag, file, leave=False, pinned=None):
-    device.check(device.DFU)
+@dataclass
+class Session:
+    folder: Path
+    size: int
+    initial: Identity | None = None
+
+    def confirm(self, run, base, stage):
+        audit = dict(stage=stage, initial=self.initial, current=None)
+        try:
+            before = audit["before"] = device.check(device.DFU)
+            current = audit["current"] = layout(run(*base, "-l")[1])
+            after = audit["after"] = device.check(device.DFU)
+            require(before == after == (current.bus, current.devnum)
+                    and self.initial in (None, current), "DFU_SESSION_CHANGED")
+            self.initial = current
+            audit["initial"] = current
+        except (Stop, OSError, ValueError) as exc:
+            audit["failure"] = str(exc)
+            if self.initial is not None or not isinstance(exc, Stop):
+                raise Stop("DFU_SESSION_CHANGED") from exc
+            raise
+        finally:
+            for key in ("initial", "current"):
+                if audit[key] is not None:
+                    audit[key] = audit[key]._asdict()
+            save(self.folder / (stage+".target.json"), audit)
+
+
+def transfer(run, address, flag, file, leave=False, pinned=None, *, session, count_write=None):
     base = ["dfu-util", "-d", device.DFU, "-p", device.PORT, "-a", "0"]
-    layout(run(*base, "-l")[1])
-    device.check(device.DFU)
+    stage = "write" if flag == "-D" else Path(file).stem
+    session.confirm(run, base, stage)
     if flag == "-D":
         require(file.read_bytes() == pinned, "INPUT_CHANGED")
+        count_write()
     rc, log = run(*base, "-s", address, flag, file, timeout=120, check=False)
-    leave_read = leave and flag == "-U" and re.fullmatch(ADDRESS + r":[1-9][0-9]*:leave", address)
-    require(rc == 0 or (leave_read and rc == 74 and known_leave(log)), "TRANSFER", 5)
+    if rc == 74 and leave and flag == "-U" and address == f"{ADDRESS}:{session.size}:leave":
+        observed = dict(rc=rc, requested=session.size, progress=None)
+        valid = known_leave(log, session.size, observed)
+        save(session.folder/"leave.progress.json", observed)
+        require(valid, "TRANSFER", 5)
+    else:
+        require(rc == 0, "TRANSFER", 5)
     return rc
 
 
@@ -113,11 +174,13 @@ def deliver(folder, run, data, recovery, variant, count_write):
     probe(run, "--bootloader")
     device.wait(device.DFU, run)
 
+    session = Session(folder, len(app))
+
     def upload(name, size, leave=False):
         path = folder/name
         require(not os.path.lexists(path), "EXISTS")
         address = f"{ADDRESS}:{size}" + (":leave" if leave else "")
-        rc = transfer(run, address, "-U", path, leave)
+        rc = transfer(run, address, "-U", path, leave, session=session)
         blob = path.read_bytes()
         save(folder/(name+".json"), dict(size=len(blob), sha256=digest(blob), rc=rc))
         require(len(blob) == size, "SHORT_UPLOAD", 5)
@@ -136,8 +199,8 @@ def deliver(folder, run, data, recovery, variant, count_write):
             require(os.write(fd, data) == len(data), "PIN_FAILED")
             fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW |
                         fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
-            count_write()
-            transfer(run, ADDRESS, "-D", Path(f"/proc/{os.getpid()}/fd/{fd}"), pinned=data)
+            transfer(run, ADDRESS, "-D", Path(f"/proc/{os.getpid()}/fd/{fd}"), pinned=data,
+                     session=session, count_write=count_write)
         finally:
             os.close(fd)
     for leave in (False, True):

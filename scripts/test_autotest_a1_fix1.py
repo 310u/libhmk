@@ -28,7 +28,7 @@ class Replay(unittest.TestCase):
                 dfu.layout(text)
 
     def test_leave(self):
-        self.assertTrue(dfu.known_leave(LEAVE))
+        self.assertTrue(dfu.known_leave(LEAVE, 131172))
 
     def test_flags(self):
         for args in BAD:
@@ -102,7 +102,7 @@ class Negative(unittest.TestCase):
                  ZERO.replace("intf=0", "intf=1"), ZERO.replace("path=", "\npath="),
                  ZERO[:-1], ZERO.replace("1-4", "1-40"), ZERO.replace("0800", "0801"),
                  ZERO.replace("128", "127"), ZERO.replace("002", "004"), ZERO.replace("Kg", "Ka")]
-        with patch.object(device, "check"):
+        with patch.object(device, "check", return_value=(1, 22)):
             for text in cases:
                 with self.subTest(text=text):
                     calls = []
@@ -112,32 +112,36 @@ class Negative(unittest.TestCase):
                         return 0, text
 
                     with self.assertRaisesRegex(common.Stop, "FLASH_LAYOUT"):
-                        dfu.transfer(run, "0x08000000:188416", "-U", "backup")
+                        with tempfile.TemporaryDirectory() as tmp:
+                            dfu.transfer(run, "0x08000000:188416", "-U", "backup",
+                                         session=dfu.Session(Path(tmp), 131172))
                     self.assertEqual([a[-1] for a in calls], ["-l"])
 
     def test_leave_lines(self):
         banner = "dfu-util 0.11\n\n"
         progress = LEAVE.replace("Upload  ", "Upload  [   ]  0%  0 bytes\rUpload  ")
-        self.assertTrue(dfu.known_leave(banner + progress.replace("\n", "\r\n")+"\n"))
+        self.assertTrue(dfu.known_leave(banner + progress.replace("\n", "\r\n")+"\n", 131172))
         lines = LEAVE.splitlines()
         for i in range(-3, 0):
-            self.assertFalse(dfu.known_leave(LEAVE.replace(lines[i], "")))
-            self.assertFalse(dfu.known_leave(LEAVE.replace(lines[i], (lines[i]+"\n")*2)))
+            self.assertFalse(dfu.known_leave(LEAVE.replace(lines[i], ""), 131172))
+            self.assertFalse(dfu.known_leave(LEAVE.replace(lines[i], (lines[i]+"\n")*2), 131172))
         for extra in ("No error", "Warning", "timeout", "dfu-util: Error", "unknown"):
-            self.assertFalse(dfu.known_leave(extra+"\n"+LEAVE))
-        self.assertFalse(dfu.known_leave(LEAVE.replace("status(0)", "status(1)")))
-        self.assertFalse(dfu.known_leave(LEAVE.replace("dfuIDLE", "dfuERROR")))
-        self.assertFalse(dfu.known_leave("\n".join(lines[:-3]+lines[-3:][::-1])))
+            self.assertFalse(dfu.known_leave(extra+"\n"+LEAVE, 131172))
+        self.assertFalse(dfu.known_leave(LEAVE.replace("status(0)", "status(1)"), 131172))
+        self.assertFalse(dfu.known_leave(LEAVE.replace("dfuIDLE", "dfuERROR"), 131172))
+        self.assertFalse(dfu.known_leave("\n".join(lines[:-3]+lines[-3:][::-1]), 131172))
 
     def test_leave_request_required(self):
         def run(*args, **kwargs):
             return (0, LIST) if args[-1] == "-l" else (74, LEAVE)
 
-        with patch.object(device, "check"):
+        with patch.object(device, "check", return_value=(1, 22)):
             for address, leave in (("0x08000000:131172", True),
                                    ("0x08000000:131172:leave", False)):
                 with self.assertRaisesRegex(common.Stop, "TRANSFER"):
-                    dfu.transfer(run, address, "-U", "verify", leave)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        dfu.transfer(run, address, "-U", "verify", leave,
+                                     session=dfu.Session(Path(tmp), 131172))
 
 
 class Offline:
@@ -145,6 +149,7 @@ class Offline:
     def __init__(self, test):
         self.test = test
         self.calls = []
+        self.length = 131172
         self.data = base.firmware()
         self.old = base.firmware(132612, b'o')
         self.case = ""
@@ -161,6 +166,7 @@ class Offline:
 
     def check(self, mode):
         self.test.assertEqual(mode, self.mode)
+        return (1, 22)
 
     def sleep(self, seconds):
         self.clock += seconds
@@ -191,7 +197,7 @@ class Offline:
         if flag == "-D":
             self.test.assertEqual(address, dfu.ADDRESS)
             self.test.assertEqual(path.read_bytes(), self.data)
-            self.test.assertEqual(len(self.data), 131188)
+            self.test.assertEqual(len(self.data), self.length + 16)
             return (74 if self.case == "write" else 0), LEAVE
         self.test.assertEqual(flag, "-U")
         if path.name == "backup.raw":
@@ -199,7 +205,7 @@ class Offline:
             path.write_bytes(self.old[:-16].ljust(188416, b'\xff'))
             return (74 if self.case == "backup" else 0), LEAVE
         leave = path.name == "leave.raw"
-        self.test.assertEqual(address, "0x08000000:131172" + (":leave" if leave else ""))
+        self.test.assertEqual(address, f"0x08000000:{self.length}" + (":leave" if leave else ""))
         raw = self.data[:-16]
         if self.case == ("leave_diff" if leave else "verify_diff"):
             raw = raw[:-1] + b"!"
@@ -252,9 +258,12 @@ class Delivery(unittest.TestCase):
                 self.assertEqual(self.hw.transfers(), ["-U", "-D", "-U", "-U"][:count])
 
 
-class Command(RepoCase):
+class CommandCase(RepoCase):
     def setUp(self):
         super().setUp()
+        self.setup_session()
+
+    def setup_session(self):
         self.hw = Offline(self)
         self.session = self.root / "session"
         self.recovery = self.root / "known.bin"
@@ -272,7 +281,17 @@ class Command(RepoCase):
         self.trial.mkdir()
         common.save(self.trial/"variant.json", "off")
         (self.trial/"firmware.bin").write_bytes(self.hw.data)
-        self.manifest = dict(variant="off", source=build.source(self.runner), checks={"test": 0},
+        for name in (*build._GENERATED, build._LINKER):
+            file = self.repo/name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("generated")
+        obj = self.repo/".pio/build"/build.ENV/"src/new.o"
+        obj.parent.mkdir(parents=True)
+        obj.touch()
+        self.stream = obj.with_suffix(".i")
+        self.stream.write_text(''.join(f'# 1 "{name}"\n' for name in
+                                       ("src/new.c", *build._GENERATED[1:])))
+        self.manifest = dict(variant="off", compiled=build.compiled("off"), source=build.source(self.runner), checks={"test": 0},
                              files={}, sha256=common.digest(self.hw.data),
                              body_sha256=common.digest(self.hw.data[:-16]))
         self.write_manifest()
@@ -304,6 +323,8 @@ class Command(RepoCase):
         self.assertTrue(all(a[0] == "dfu-suffix" for a in self.hw.calls))
         self.assertFalse((self.trial/"write.json").exists())
 
+
+class Command(CommandCase):
     def test_permissions(self):
         plan = self.plan()
         for flags in BAD:

@@ -28,6 +28,8 @@ def check(mode):
     dev = USB / PORT
     if mode == NORMAL:
         require((dev/"speed").read_text().strip() == "480", "USB_SPEED")
+    else:
+        return int((dev/"busnum").read_text()), int((dev/"devnum").read_text())
 
 
 def select(entries):

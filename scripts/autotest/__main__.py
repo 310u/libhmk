@@ -116,7 +116,7 @@ def process(args, out):
         manifest = load(folder/"manifest.json")
         logs = Path(tempfile.mkdtemp(dir=root, prefix="audit-"))
         run = Runner(logs)
-        require(build.source(run) == manifest["source"], "SOURCE_CHANGED")
+        build.verify_source(run, manifest)
         for name, expected in manifest["files"].items():
             require(digest((folder/name).read_bytes()) == expected, "ARTIFACT_CHANGED")
         data = (folder/"firmware.bin").read_bytes()
@@ -155,7 +155,7 @@ def process(args, out):
         require(args.allow_flash and not blocks, "EXECUTION_BLOCKED")
         with port_lock() as port:
             fcntl.flock(port, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            require(build.source(run) == manifest["source"], "SOURCE_CHANGED")
+            build.verify_source(run, manifest)
             execution = folder/"delivery"
             execution.mkdir()
             out["next_actions"] = ["MANUAL_REVIEW"]

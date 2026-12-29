@@ -3,6 +3,7 @@
 import argparse
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -39,6 +40,33 @@ def linker_ram_length(ldscript_path: str) -> int:
     raise ValueError(f"RAM LENGTH not found in {ldscript_path}")
 
 
+def flash_usage(elf_path: str, flash_limit: int) -> int:
+    """Extent of file-backed PT_LOADs on the supported little-endian ELF32 ARM targets."""
+    with open(elf_path, "rb") as stream:
+        length = os.fstat(stream.fileno()).st_size
+        header = struct.unpack("<16sHHIIIIIHHHHHH", stream.read(52))
+        ident, kind, machine, version, _, offset = header[:6]
+        size, stride, count = header[8:11]
+        if (ident[:7] != b"\x7fELF\x01\x01\x01" or (kind, machine, version) != (2, 40, 1)
+                or size != 52 or stride != 32 or offset < size
+                or not 0 < count < 65535 or offset + count * stride > length):
+            raise ValueError("invalid ARM ELF program header table")
+        stream.seek(offset)
+        end = FLASH_BASE
+        for _ in range(count):
+            kind, start, _, address, filesz, memsz, _, _ = struct.unpack("<8I", stream.read(stride))
+            if kind != 1 or not filesz:
+                continue
+            if filesz > memsz or start + filesz > length:
+                raise ValueError("invalid PT_LOAD file range")
+            if address < FLASH_BASE or address + filesz > FLASH_BASE + flash_limit:
+                raise ValueError(f"PT_LOAD outside application Flash: {address:#x} + {filesz}")
+            end = max(end, address + filesz)
+        if end == FLASH_BASE:
+            raise ValueError("no file-backed Flash PT_LOAD")
+        return end - FLASH_BASE
+
+
 def load_sections(elf_path: str) -> dict[str, dict[str, int]]:
     output = subprocess.check_output(
         ["objdump", "-h", elf_path], text=True, encoding="utf-8"
@@ -57,6 +85,8 @@ def load_sections(elf_path: str) -> dict[str, dict[str, int]]:
             "vma": int(vma_hex, 16),
             "lma": int(lma_hex, 16),
         }
+    if not any(section["size"] and section["vma"] >= RAM_BASE for section in sections.values()):
+        raise ValueError("missing RAM section information")
     return sections
 
 
@@ -94,7 +124,12 @@ def main() -> int:
     ldscript_path = os.path.join("linker", driver.platformio.ldscript)
     ram_length = linker_ram_length(ldscript_path)
 
-    sections = load_sections(args.elf)
+    try:
+        used_flash = flash_usage(args.elf, flash_limit)
+        sections = load_sections(args.elf)
+    except (OSError, ValueError, struct.error, subprocess.SubprocessError) as exc:
+        print(f"[size] ERROR: {exc}", file=sys.stderr)
+        return 1
     heap_stack_reserved = sections.get("._user_heap_stack", {}).get("size", 0)
 
     used_ram = sum(
@@ -103,12 +138,6 @@ def main() -> int:
         if RAM_BASE <= section["vma"] < RAM_BASE + ram_length
         and name != "._user_heap_stack"
     )
-    used_flash = sum(
-        section["size"]
-        for name, section in sections.items()
-        if FLASH_BASE <= section["lma"] < FLASH_BASE + flash_limit
-    )
-
     data_ram_limit = ram_length - heap_stack_reserved
     ram_headroom = data_ram_limit - used_ram
     flash_headroom = flash_limit - used_flash

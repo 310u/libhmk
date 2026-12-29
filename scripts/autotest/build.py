@@ -66,12 +66,104 @@ def untracked_inputs(raw):
     return inputs
 
 
+_GENERATED = ("platformio.ini", "include/metadata.h", "include/rgb_coords.h",
+              f"keyboards/{KB}/board_def.h")
+_LINKER = "linker/at32f405xc.ld"
+_PROJECT = ("src", "include", "hardware", f"keyboards/{KB}", "lib", "linker", "scripts", "boards")
+
+
+def candidates():
+    """Catch additions even when Git ignores them or there is no previous object."""
+    result = {}
+    for directory in _PROJECT:
+        root = ROOT / directory
+        require(not root.is_symlink(), "SOURCE_CHANGED")
+        if not root.exists():
+            continue
+        require(root.is_dir() and root.resolve() == root, "SOURCE_CHANGED")
+        for parent, dirs, files in os.walk(root, onerror=walk_error):
+            for sub in dirs:
+                require(not (Path(parent)/sub).is_symlink(), "SOURCE_CHANGED")
+            for name in files:
+                file = Path(parent)/name
+                key = file.relative_to(ROOT).as_posix()
+                if key in _GENERATED or file.suffix.lower() not in _INPUT_TYPES:
+                    continue
+                if file.suffix.lower() == ".json" and not (
+                        name == "keyboard.json" or key.startswith(("scripts/schema/", "boards/", "lib/"))):
+                    continue
+                result[key] = input_digest(file)
+    return dict(sorted(result.items()))
+
+
+def walk_error(exc):
+    raise Stop("SOURCE_CHANGED") from exc
+
+
+def generated():
+    return {name: input_digest(ROOT/name) for name in _GENERATED}
+
+
+def dependencies(env):
+    """GCC -save-temps=obj emits line markers next to each project object."""
+    output = ROOT/".pio/build"/env
+    objects = sorted((output/"src").rglob("*.o"))
+    require(objects, "SOURCE_CHANGED")
+    names = set()
+    for obj in objects:
+        streams = [p for p in (obj.with_suffix(".i"), obj.with_suffix(".ii")) if p.is_file()]
+        require(len(streams) == 1 and streams[0].resolve() == streams[0], "SOURCE_CHANGED")
+        first = True
+        try:
+            with streams[0].open("rb") as stream:
+                for line in stream:
+                    if not line.startswith(b"# "):
+                        continue
+                    marker = re.fullmatch(rb'# [0-9]+ "([^"\\]+)"(?: [1-4])*\s*', line)
+                    require(marker, "SOURCE_CHANGED")
+                    name = os.fsdecode(marker[1])
+                    if first:
+                        require(Path(name).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}
+                                and (ROOT/name).with_suffix(".o") == ROOT/obj.relative_to(output),
+                                "SOURCE_CHANGED")
+                        first = False
+                    if name not in ("<built-in>", "<command-line>"):
+                        names.add(name)
+        except OSError as exc:
+            raise Stop("SOURCE_CHANGED") from exc
+        require(not first, "SOURCE_CHANGED")
+
+    project = {}
+    for name in sorted(names):
+        original = ROOT/name
+        file = Path(os.path.abspath(original))
+        require(original.resolve() == file, "SOURCE_CHANGED")
+        if file.is_relative_to(TOOLS.parents[1]) or file.is_relative_to(ROOT/".pio/libdeps"/env):
+            continue
+        require(any(file.is_relative_to(ROOT/d) for d in _PROJECT), "SOURCE_CHANGED")
+        project[file.relative_to(ROOT).as_posix()] = input_digest(file)
+    require(all(name in project for name in _GENERATED[1:]), "SOURCE_CHANGED")
+    return project
+
+
+def compiled(variant):
+    env = target(variant)
+    return dict(version=2, env=env, generated=generated(), linker={_LINKER: input_digest(ROOT/_LINKER)},
+                dependencies=dependencies(env))
+
+
+def verify_source(run, manifest):
+    require(source(run) == manifest["source"] and manifest.get("compiled")
+            and compiled(manifest["variant"]) == manifest["compiled"], "SOURCE_CHANGED")
+
+
 def source(run):
     state = {name: digest(run("git", *cmd, binary=True)[1]) for name, cmd in (
         ("head", ["rev-parse", "HEAD"]), ("status", ["status", "--porcelain"]),
         ("diff", ["diff", "--binary", "HEAD"]))}
     raw = run("git", "ls-files", "-z", "--others", "--exclude-standard", binary=True)[1]
     state["untracked"] = digest(raw)
+    state["candidates"] = candidates()
     state["inputs"] = untracked_inputs(raw)
     state["cli"] = {p.name: input_digest(p) for p in sorted(Path(__file__).parent.glob("*.py"))}
     return state
@@ -117,13 +209,19 @@ def build(folder, variant):
     env = target(variant)
     output = ROOT / ".pio/build" / env
     run(sys.executable, "setup.py", "-k", KB, env=dict(os.environ, LIBHMK_STACK_USAGE="1"))
+    setup_inputs = generated()
+    require(before == source(run), "SOURCE_CHANGED")
     run("pio", "--version")
     run(TOOLS / "arm-none-eabi-gcc", "--version")
     run("pio", "run", "-e", env, "-t", "clean", timeout=180)
     require(not (output / "firmware.bin").exists(), "STALE", 4)
     run("pio", "run", "-e", env, "-v", timeout=600)
+    actual = compiled(variant)
+    # The PlatformIO pre-scripts regenerate metadata (including its GUID) and RGB.
+    for name in ("platformio.ini", _GENERATED[-1]):
+        require(setup_inputs[name] == actual["generated"][name], "SOURCE_CHANGED")
     for path in (output/"firmware.bin", output/"firmware.elf", ROOT/"platformio.ini",
-                 ROOT/"include/metadata.h", ROOT/"linker/at32f405xc.ld"):
+                 *(ROOT/name for name in _GENERATED[1:]), ROOT/_LINKER):
         shutil.copyfile(path, folder/path.name)
     checks = {
         "python_tests": run(sys.executable, "-m", "unittest", "discover", "-s", "scripts",
@@ -135,8 +233,10 @@ def build(folder, variant):
         checks[script] = run(sys.executable, f"scripts/{script}.py", "--keyboard", KB,
                              flag, path, check=False)[0]
     info = inspect(folder, variant, run)
+    require(actual == compiled(variant), "SOURCE_CHANGED")
     require(before == source(run), "SOURCE_CHANGED")
     hashes = {p.name: digest(p.read_bytes()) for p in folder.iterdir()}
     save(folder/"manifest.json", dict(variant=variant, source=before, checks=checks,
+                                      compiled=actual, setup_generated=setup_inputs,
                                       files=hashes, **info))
     return info, checks

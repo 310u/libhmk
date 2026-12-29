@@ -31,7 +31,7 @@ class A1(unittest.TestCase):
         self.count = 0
         self.mode = device.NORMAL
         self.case = ""
-        self.enterContext(patch.object(device, "check", side_effect=lambda m: self.assertEqual(m,self.mode)))
+        self.enterContext(patch.object(device, "check", side_effect=lambda m: self.assertEqual(m,self.mode) or (1, 9)))
         self.enterContext(patch.object(device, "wait", side_effect=self.wait_mode))
         self.enterContext(patch.object(dfu.time, "sleep"))
 
@@ -101,7 +101,7 @@ class A1(unittest.TestCase):
     def test_warning(self):
         self.case = "74"
         self.assertEqual(self.deliver()["delivery"], "PASS_WITH_WARNING")
-        self.assertFalse(dfu.known_leave("Error\n"+WARNING))
+        self.assertFalse(dfu.known_leave("Error\n"+WARNING, 131172))
 
     def test_fail_closed(self):
         for case in ("alt","backup","short","unknown","swap","write","verify","other"):

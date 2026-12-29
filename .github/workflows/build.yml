@@ -76,6 +76,9 @@ jobs:
       - name: Test offline AutoTest A1 workflow
         run: python -m unittest discover -s scripts -p 'test_autotest_a1*.py' -v
 
+      - name: Test common memory budget checks
+        run: python -m unittest discover -s scripts -p 'test_check_memory_budget*.py' -v
+
       - name: Test scan diagnostic CLI
         run: python -m unittest discover -s scripts -p test_scan_rate_diag.py
 
