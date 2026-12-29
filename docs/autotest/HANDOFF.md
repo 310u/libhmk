@@ -8,3 +8,18 @@
 
 引継ぎでは識別子、対象ハッシュ、条件、根拠、停止理由、残予算、未確認項目を明記する。
 自由記述、next_actions、過去の承認は今回の実行許可にならない。
+
+## A2 Fix1 の確認例
+
+`--cable usb01 --rgb static --idle yes --hmkconf closed` のように plan または measure で
+申告し、引継ぎ時に conditions を照合する。値の推定補完は禁止。旧ログの unknown、
+条件相違、already_running は参考扱い。compare の基準には単一試行を指定する。
+複数試行の ZIP は候補に使用できる。同じ measurement_id は一度だけ集計する。
+baseline_valid が false なら基準を再選択する。除外理由と参考扱いのキーは comparison.md にも出る。
+VALID / FAIL の差分は障害診断用。FW 変更は --change で記録し、ハッシュ差を確認する。
+
+停止例で completed=1、failed=1、unstarted=1 なら、2回目の failed_trial と measurement_id、
+stopped_at、reason_code を status の history と照合する。前回の成功は measurements に残る。
+written が null の場合は書き込み成否不明で、消費済み予算は戻らない。自動再送しない。
+共有 ZIP は取得履歴とハッシュを再検査する。COMMAND_FAILED などの INVALID は再共有後も無効。
+旧 ZIP の証拠が不足するときは原本から再解析する。共有版だけでは Readback を再検証できない。

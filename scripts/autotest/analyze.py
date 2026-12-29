@@ -1,4 +1,6 @@
 """Diag1 v6. Missing evidence never contributes a measured zero."""
+from .acquisition import INVALID
+from .conditions import normalize
 from scripts.scan_rate_diag import (MUX_FAULT_REASON_NAMES, MUX_FAULT_DETAIL_NAMES,
                                     MUX_PHASE_REJECT_REASON_NAMES)
 
@@ -16,9 +18,73 @@ def group(data, prefix):
     return {k[len(prefix):]: v for k, v in data.items() if k.startswith(prefix)}
 
 
+def uint(value):
+    return type(value) is int and 0 <= value < 2**32
+
+
+def check_a3(name, path, route, period, issues, invalid, limit):
+    prefix = "diag1.record.diag1_post_a2.paths."+name+"."
+    keys = ("count", "invalid_count", "missing_count", "valid_count_mod_2_32", "over_period_count")
+    if not all(uint(route.get(k)) for k in keys):
+        issues.append("A3_MISSING")
+        if any(route.get(k) is not None and not uint(route[k]) for k in keys):
+            invalid.append("A3_COUNT")
+        return
+    count, bad, missing, valid, over = (route[k] for k in keys)
+    if (valid != (count-bad) % 2**32
+            or any(a > b and delta32(a, b) is None for a, b in ((bad, count), (over, valid)))
+            or (uint(path.get("count")) and (count+missing) % 2**32 != path["count"])):
+        invalid.append("A3_COUNT")
+    if missing or bad or not uint(path.get("count")):
+        issues.append("A3_MISSING")
+    if name in ROUTES:
+        limit(prefix+"over_period_count", over, 0, unit="count")
+    maxima = {"inclusive": path, "entry_to_a3": route, "post_a2": route}
+    # A wrapped valid count can be zero with retained maxima.
+    if not (valid or over or any(route.get(k) is not None for k in route if k.startswith("max_"))):
+        return
+    for metric, source in maxima.items():
+        pair = [source.get("max_"+metric+"_"+field) for field in ("cycles", "seq")]
+        if not all(map(uint, pair)):
+            issues.append("A3_MAX_MISSING")
+            if any(v is not None and not uint(v) for v in pair):
+                invalid.append("A3_MAX")
+    maximum = route.get("max_entry_to_a3_cycles")
+    if uint(maximum) and period is not None:
+        if (maximum >= period) != bool(over):
+            invalid.append("A3_OVER_CONFLICT")
+        if name in ROUTES:
+            limit(prefix+"max_entry_to_a3_cycles", maximum, period-1, route.get("max_entry_to_a3_seq"))
+    seen = {}
+    for kind in ("inclusive", "entry_to_a3"):
+        item = route.get("max_"+kind)
+        fields = ("reset_id", "start_serial", "adc_seq", "inclusive_cycles",
+                  "post_a2_cycles", "entry_to_a3_cycles")
+        if not isinstance(item, dict) or not all(uint(item.get(k)) for k in fields):
+            issues.append("A3_EVENT_MISSING")
+            continue
+        identity = tuple(item[k] for k in fields[:3])
+        timing = tuple(item[k] for k in fields[3:])
+        if (sum(timing[:2]) != timing[2] or seen.setdefault(identity, timing) != timing
+                or item.get("path", name) != name):
+            invalid.append("A3_CONFLICT")
+        if type(item.get("remaining_cycles")) is not int:
+            issues.append("A3_REMAINING_MISSING")
+        elif period is not None and item["remaining_cycles"] != period-timing[2]:
+            invalid.append("A3_REMAINING")
+        for metric, source in maxima.items():
+            value = item[metric+"_cycles"]
+            bound = source.get("max_"+metric+"_cycles")
+            seq = source.get("max_"+metric+"_seq")
+            if uint(bound) and (value > bound or (seq == item["adc_seq"] and value != bound)):
+                invalid.append("A3_MAX")
+            if metric == kind and uint(seq) and seq != item["adc_seq"] and not (bad or missing):
+                invalid.append("A3_SEQ")
+
+
 def analyze(record):
     record = dict(record, delivery_errors=list(record["delivery_errors"]))
-    out = {k: v for k, v in record.items() if k not in ("phase", "before", "after", "issues")}
+    out = {k: v for k, v in record.items() if k not in ("phase", "before", "after", "issues", "acquisition")}
     phase, snap = record["phase"], record["snapshot"]
     before, after = record["before"], record["after"]
     diag = phase.get("diag1", {})
@@ -43,7 +109,8 @@ def analyze(record):
         if out["delivery"].startswith("PASS"):
             out["delivery"] = "FAIL"
             out["delivery_errors"].append("VERSION")
-    for src in [d, config, snap, *(x.get("info", {}) for x in phase.values() if isinstance(x, dict))]:
+    current = d.get("current_config") or {}
+    for src in [d, config, current, snap, r, *(x.get("info", {}) for x in phase.values() if isinstance(x, dict))]:
         if src.get("reset_id", reset) != reset:
             invalid.append("GENERATION")
     if reset is None or config.get("valid") != 1 or diag.get("status") != "ok":
@@ -76,7 +143,9 @@ def analyze(record):
     period = None
     if all(type(x) is int and x > 0 for x in (n, hclk, timer, adc)):
         period, rem = divmod(n*8*hclk, timer)
-        if rem or hclk % adc or period != post.get("period_cycles"):
+        if enabled and post.get("period_cycles") is None:
+            issues.append("PERIOD_MISSING")
+        if rem or hclk % adc or period != 15552 or post.get("period_cycles") not in (None, period):
             invalid.append("PERIOD")
     else:
         issues.append("CLOCK_MISSING")
@@ -96,35 +165,58 @@ def analyze(record):
         violations.append("C0_FALLBACK")
     elif r.get("current_adc_start_path") != 3 or d.get("c1_active") != 1:
         issues.append("PATH_UNKNOWN")
-    if r.get("published_since_restart") != 1 and d.get("c1_active") == 1:
-        issues.append("PUBLICATION_NOT_CONFIRMED")
-    if not snap.get("published_generations") or not sum((paths.get(k) or {}).get("count") or 0
-                                                       for k in ROUTES[2:]):
+    published = r.get("published_since_restart")
+    if d.get("c1_active") == 0 and r.get("current_adc_start_path") == 3:
+        invalid.append("GENERATION")
+    if d.get("c1_active") == 1:
+        if not uint(published) or not published:
+            issues.append("PUBLICATION_NOT_CONFIRMED")
+        if published is not None and not uint(published):
+            invalid.append("PUBLICATION_TYPE")
+        serials = [r.get("current_start_serial"), d.get("start_serial"), config.get("start_serial")]
+        if current:
+            serials.append(current.get("start_serial"))
+        for source in (snap, r, phase.get("info", {})):
+            if "start_serial" in source:
+                serials.append(source["start_serial"])
+        if not all(map(uint, serials)) or not all(uint(src.get("reset_id")) for src in (config, d, info)):
+            issues.append("GENERATION_MISSING")
+        if (len({v for v in serials if uint(v)}) > 1 or r.get("current_adc_start_path") in (1, 2)
+                or snap.get("adc_start_path", 3) != 3):
+            invalid.append("GENERATION")
+    # Retained sequence/value pairs are evidence even when count wraps to zero.
+    def observed(path):
+        return uint(path.get("count")) and (path["count"] > 0 or
+                (uint(path.get("max_inclusive_cycles")) and uint(path.get("max_inclusive_seq"))))
+
+    if (not uint(snap.get("published_generations")) or not snap["published_generations"]
+            or not any(observed(paths.get(k) or {}) for k in ROUTES[2:])):
         issues.append("NO_PUBLICATION")
+    evidence.append(dict(file="phase.json", key="record.published_since_restart", value=published,
+                         threshold=1, unit="count", seq=None))
     if not deferred.get("complete") or any(deferred.get(k) != 0 for k in
                                            ("pending_count", "dropped_count", "unprocessed_count")):
         issues.append("DEFERRED_INCOMPLETE")
     unobserved = []
     for name in ROUTES:
         path = paths.get(name) or {}
-        if not path.get("count"):
+        if not observed(path):
             unobserved.append(name)
-            if name == "startup_ht" or path.get("count") is None:
+            if name == "startup_ht" or not uint(path.get("count")):
                 issues.append("PATH_MISSING")
             continue
         prefix = "diag1.record.diag1_paths."+name+"."
         for metric, maximum in (("inclusive", 13500), ("capture", 2000)):
             limit(prefix+"max_"+metric+"_cycles", path.get("max_"+metric+"_cycles"),
                   maximum, path.get("max_"+metric+"_seq"))
-            if path.get(metric+"_valid_count") != path["count"]:
+            if (not uint(path.get("max_"+metric+"_seq")) or not uint(path.get(metric+"_valid_count"))
+                    or path.get(metric+"_valid_count") != path["count"]):
                 issues.append("TIMING_INCOMPLETE")
         limit(prefix+"over_period_count", path.get("over_period_count"), 0, unit="count")
-        if enabled:
-            a3 = post.get("paths", {}).get(name) or {}
-            limit("diag1.record.diag1_post_a2.paths."+name+".over_period_count",
-                  a3.get("over_period_count"), 0, unit="count")
-            if a3.get("count") != path["count"] or a3.get("missing_count") or a3.get("invalid_count"):
-                issues.append("A3_MISSING")
+    if enabled:
+        for name in (*ROUTES, "primary_fault", "secondary_fault"):
+            check_a3(name, paths.get(name) or {}, post.get("paths", {}).get(name) or {},
+                     period, issues, invalid, limit)
     relation = d.get("diag1_primary_relation") or {}
     prev = dict(events.get("normal_before_primary") or {})
     primary = events.get("primary_fault") or {}
@@ -164,7 +256,8 @@ def analyze(record):
         route = post.get("paths", {}).get(prev["path"]) or {}
         for key in ("max_entry_to_a3", "max_inclusive"):
             item = route.get(key) or {}
-            if all(item.get(k) == prev[k] for k in ("reset_id", "start_serial", "adc_seq")):
+            if (isinstance(item, dict) and item.get("path", prev["path"]) == prev["path"]
+                    and all(item.get(k) == prev[k] for k in ("reset_id", "start_serial", "adc_seq"))):
                 if not all(type(item.get(k)) is int for k in ("inclusive_cycles", "entry_to_a3_cycles", "post_a2_cycles")):
                     issues.append("A3_MISSING")
                     break
@@ -178,12 +271,18 @@ def analyze(record):
                 break
         else:
             issues.append("A3_EVENT_UNOBSERVED")
-    if "COMMAND_FAILED" in issues or "COMMAND_ORDER" in issues or "SNAPSHOT_CONFLICT" in issues:
+    history = record.get("acquisition", {})
+    for op in history.get("operations", []):
+        evidence.append(dict(file="acquisition.json", key=op.get("operation"), value=op.get("rc"),
+                             threshold=0, unit="exit_code", seq=None))
+    if record["startup"] == "dfu_leave":
+        evidence.append(dict(file="acquisition.json", key="wait_seconds", value=record.get("wait_seconds"),
+                             threshold=30, unit="seconds", seq=None))
+    if INVALID.intersection(issues):
         invalid.append("ACQUISITION")
     if record["startup"] != "dfu_leave":
         issues.append("STARTUP_REFERENCE")
-    if not record.get("conditions"):
-        out["conditions"] = {"cable": "unknown", "rgb": "unknown", "idle": "unknown", "hmkconf": "unknown"}
+    out["conditions"] = normalize(record.get("conditions", {}))
     for key, value, source in (("diag1.info.version", info.get("version"), "phase.json"),
                                ("record.current_adc_start_path", r.get("current_adc_start_path"), "phase.json"),
                                ("diag1.record.c1_active", d.get("c1_active"), "phase.json"),
@@ -209,6 +308,6 @@ def analyze(record):
                inclusive_over_period=d.get("adc_inclusive_over_period_count"),
                measurement="INVALID" if invalid else "PARTIAL" if issues else "VALID",
                performance="INCONCLUSIVE" if invalid else "FAIL" if violations else "INCONCLUSIVE" if issues else "PASS",
-               reason_codes=dict(delivery=out["delivery_errors"], measurement=sorted(set(invalid+issues)),
-                                 performance=violations), evidence=evidence, return_margin="unmeasured")
+               reason_codes=dict(delivery=sorted(set(out["delivery_errors"])), measurement=sorted(set(invalid+issues)),
+                                 performance=sorted(set(violations))), evidence=evidence, return_margin="unmeasured")
     return out

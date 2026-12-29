@@ -14,15 +14,17 @@ def synthetic():
     rec = records.decode({})
     path = dict(count=1, inclusive_valid_count=1, capture_valid_count=1,
                 max_inclusive_cycles=13500, max_capture_cycles=2000, over_period_count=0)
-    d = dict(reset_id=0, version=6, c1_active=1,
+    d = dict(reset_id=0, version=6, start_serial=1, c1_active=1,
              c1_config=dict(period_n=1944, tmr2_hz=216000000, hclk_hz=216000000, adc_hz=27000000,
                             reset_id=0, valid=1, start_serial=1),
-             diag1_paths={name: dict(path) for name in ROUTES},
+             diag1_paths={name: dict(path, max_inclusive_seq=i, max_capture_seq=i)
+                          for i, name in enumerate(ROUTES, 1)},
              diag1_deferred=dict(complete=True, pending_count=0, dropped_count=0, unprocessed_count=0),
              diag1_post_a2=dict(enabled=False, period_cycles=15552))
-    rec.update(startup="dfu_leave", issues=[], variant="off", snapshot=dict(fallback_count=0, published_generations=5),
-               phase=dict(record=dict(current_adc_start_path=3, published_since_restart=1), diag1=dict(
-                   info=dict(version=6, reset_id=0), status="ok", record=d)))
+    rec.update(trial_id=1, delivery="PASS", build_fingerprint="b"*64, startup="dfu_leave",
+               issues=[], variant="off", snapshot=dict(fallback_count=0, published_generations=5),
+               phase=dict(record=dict(current_adc_start_path=3, current_start_serial=1, published_since_restart=2),
+                          diag1=dict(info=dict(version=6, reset_id=0), status="ok", record=d)))
     return rec
 
 
@@ -144,9 +146,12 @@ class Isolated(a1.CommandCase):
             self.assertEqual((self.repo/"include/metadata.h").read_text(), "on")
 
 
-class Repeat(a1.CommandCase):
+class RepeatHarness(a1.CommandCase):
     def setUp(self):
         super().setUp()
+        # Git subprocess polling also calls sleep. Quantize the mock clock
+        # to binary fractions so a 30 s step always subtracts exactly.
+        self.enterContext(patch.object(measure.time, "monotonic", lambda: round(self.hw.clock*1024)/1024))
         self.hw.old = self.hw.data
         self.hw.case = "same"
         self.calls = []
@@ -166,7 +171,8 @@ class Repeat(a1.CommandCase):
                     args[-1].write_text(json.dumps(synthetic()["phase"]))
                 if "--mux-dma" in args:
                     log = f"published_generations : 4\nfallback_count : {int(self.fallback)}\n"
-                prefix = str(len(self.calls))
+                # Runner file names represent nanoseconds, including the simulated wait.
+                prefix = str(len(self.calls)*1_000_000_000 + round(self.hw.clock*1e9))
                 a1.common.save(folder/(prefix+".argv"), list(map(str, args)))
                 a1.common.save(folder/(prefix+".json"), {"rc":rc, "end":int(prefix)})
                 (folder/(prefix+".log")).write_text(log or "ok")
@@ -182,6 +188,8 @@ class Repeat(a1.CommandCase):
     def execute(self, code, pid):
         return self.command(code, "run", "--plan-id", pid, "--no-write", "--execute")
 
+
+class Repeat(RepeatHarness):
     def test_three(self):
         pid = self.repeat()
         result = self.execute(0, pid)

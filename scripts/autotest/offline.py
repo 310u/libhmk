@@ -33,13 +33,21 @@ def process(args, out):
         require(budget, "SESSION", 2)
         history = root/"history.jsonl"
         out["history"] = [json.loads(line) for line in history.read_text().splitlines()] if history.exists() else []
+        for entry in out["history"]:
+            if type(entry.get("trial_id")) is int and entry["stage"] in ("STOPPED", "COMPLETED", "MEASURED"):
+                for trial in trials:
+                    if trial["trial"] == f"trial-{entry['trial_id']:04}":
+                        trial["previous_execution"].update(entry)
         out["blocked"] = ["WRITE_LIMIT"] if budget["writes"] <= 0 else []
         out.update(session_id=json.loads((root/"session.json").read_text())["session_id"],
                    remaining=budget, trials=trials)
         return
     paths = [args.baseline, *args.trial] if args.command == "compare" else [
         root if root.is_file() else root/f"trial-{args.trial:04}"]
-    records = [r for path in paths for r in read_trials(path)]
+    records = list(read_trials(paths[0]))
+    if args.command == "compare":
+        require(len(records) == 1, "SELECT_ONE_BASELINE", 2)
+        records.extend(r for path in paths[1:] for r in read_trials(path))
     summaries = [analyze(r) for r in records]
     dest = Path(tempfile.mkdtemp(prefix="hmk-analysis-"))
     out.update(artifacts=[str(dest)], stage="ANALYZED", next_actions=["REVIEW"])
@@ -60,6 +68,8 @@ def process(args, out):
         share(args.output, records[0], summaries[0], budget)
         out["artifacts"].append(str(args.output))
     if getattr(args, "gate", False):
+        if args.command == "compare" and not result["baseline_valid"]:
+            return 6
         if any(s["measurement"] != "VALID" or s["performance"] == "INCONCLUSIVE" for s in summaries):
             return 6
         if any(s["performance"] == "FAIL" for s in summaries):

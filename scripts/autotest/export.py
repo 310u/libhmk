@@ -2,6 +2,7 @@ import json
 import re
 import zipfile
 
+from .acquisition import portable
 from .common import digest
 from .compare import compare
 
@@ -26,10 +27,12 @@ def clean(data):
 
 
 def share(path, record, summary, remaining):
+    if summary["verification"] == "verified":
+        summary = dict(summary, verification="recorded_only")
     meta = {k:summary.get(k) for k in ("session_id", "execution_id", "measurement_id", "trial_id",
             "sha256", "body_sha256", "port", "written", "delivery", "startup", "variant", "conditions",
             "build_kind", "build_fingerprint", "wait_seconds")}
-    meta["exported"] = True
+    meta.update(exported=True, acquisition_version=1)
     data = {"phase.json": {k:v for k,v in record["phase"].items()
                            if k in ("info", "record", "diag1", "b13", "ext", "retry")}}
     for name in ("before", "after"):
@@ -37,7 +40,7 @@ def share(path, record, summary, remaining):
                               if k in ("schema", "state", "state_code", "fault_detected", "record_id",
                                        "record_version", "secondary_fault_count", "current_reset_id",
                                        "current_adc_start_path", "record", "extension")}
-    data.update({"measurement.json":meta, "summary.json":summary,
+    data.update({"acquisition.json":portable(record, summary), "measurement.json":meta, "summary.json":summary,
                  "comparison.json":compare([summary]), "handoff.json":handoff(summary, remaining)})
     files = {name:json.dumps(clean(value), sort_keys=True, allow_nan=False).encode()
              for name,value in data.items()}

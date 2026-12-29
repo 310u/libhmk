@@ -5,7 +5,8 @@ import re
 import stat
 import zipfile
 
-from . import build, dfu
+from . import acquisition, build, dfu
+from .conditions import normalize
 from .common import Stop, digest, require
 
 
@@ -77,6 +78,15 @@ def decode(files):
     intent, result = get("intent.json"), get("result.json")
     manifest = get("manifest.json")
     meta = get("measurement.json")
+    shared = meta.get("exported") or "acquisition.json" in files or "hashes.json" in files
+    if shared:
+        hashes = get("hashes.json")
+        required = {"measurement.json", "phase.json", "before.json", "after.json", "snapshot.txt",
+                    "summary.json", "comparison.json", "handoff.json"}
+        if meta.get("acquisition_version") or "acquisition.json" in files:
+            required.add("acquisition.json")
+        require(required <= hashes.keys() and all(k in files and digest(files[k]) == v
+                                                 for k, v in hashes.items()), "ZIP_HASH")
     operations, transfers, enumerated = [], [], []
     for key in files:
         if not key.endswith(".argv"):
@@ -102,24 +112,13 @@ def decode(files):
             operations.append((int(prefix), label, status, log))
         if args and args[0] == "dfu-util" and "-s" in args:
             transfers.append((prefix, args, status.get("rc"), log))
-    operations.sort()
+    operations.sort(key=lambda op: op[0])
     snapshot = files.get("snapshot.txt", b"").decode(errors="replace")
-    if operations:
-        if any(not isinstance(a[2].get("end"), int) or a[2]["end"] < a[0] or
-               (i+1 < len(operations) and a[2]["end"] > operations[i+1][0])
-               for i,a in enumerate(operations)):
-            issues.append("COMMAND_TIMING")
-        if [op[1] for op in operations] != ["before.json", "snapshot.txt", "after.json", "phase.json"]:
-            issues.append("COMMAND_ORDER")
-        for start, label, status, log in operations:
-            if status.get("rc") != 0 or not log.strip():
-                issues.append("COMMAND_FAILED")
-            if label == "snapshot.txt":
-                if snapshot and snapshot != log:
-                    issues.append("SNAPSHOT_CONFLICT")
-                snapshot = log
-    elif not meta.get("exported"):
-        issues.append("NO_COMMAND_HISTORY")
+    match = None
+    for _, label, _, log in operations:
+        if label == "snapshot.txt":
+            match = snapshot == log if "snapshot.txt" in files else bool(log.strip())
+            snapshot = log
     diagnostics = {k: get(k+".json") for k in ("before", "after", "phase")}
     diagnostics["snapshot"] = {key: int(value) for key, value in re.findall(
         r"^\s*([a-z0-9_]+)\s*:\s*([0-9]+)\s*$", snapshot, re.M)}
@@ -127,10 +126,39 @@ def decode(files):
         issues.append("MISSING_DIAGNOSTIC")
     settings = intent.get("settings", {})
     wait = meta.get("wait_seconds")
-    if wait is None and enumerated and all(isinstance(x,int) for x in enumerated) and operations:
-        wait = (operations[0][0]-max(enumerated))/1e9
-    if wait is not None and wait < 30 and transfers:
-        issues.append("WAIT_SHORT")
+    if enumerated and all(type(x) is int for x in enumerated) and operations:
+        observed = (operations[0][0]-max(enumerated))/1e9
+        if wait is None:
+            wait = observed
+        elif observed < 30 and transfers:
+            issues.append("WAIT_SHORT")
+    startup = meta.get("startup", "dfu_leave" if transfers else "unknown")
+    if transfers and startup != "dfu_leave":
+        issues.append("ACQUISITION_CONFLICT")
+    conditions = normalize(meta.get("conditions", {}))
+    if "conditions" in intent and normalize(intent["conditions"]) != conditions:
+        issues.append("CONDITIONS_CONFLICT")
+    history = acquisition.capture(operations, wait, match)
+    if shared:
+        if "acquisition.json" in files:
+            history = get("acquisition.json")
+            require(history.get("schema_version") == 1, "ACQUISITION_VERSION", 2)
+            if (not meta.get("measurement_id") or history.get("measurement_id") != meta["measurement_id"]
+                    or operations or transfers):
+                issues.append("ACQUISITION_CONFLICT")
+        else:
+            issues.append("LEGACY_ARCHIVE")
+        original = get("summary.json")
+        if original.get("measurement_id") != meta.get("measurement_id"):
+            issues.append("ACQUISITION_CONFLICT")
+        for source in (history, original):
+            if source.get("measurement") == "INVALID":
+                issues.append("ORIGINAL_INVALID")
+            elif source.get("measurement") != "VALID":
+                issues.append("ORIGINAL_PARTIAL")
+            if "conditions" in source and normalize(source["conditions"]) != conditions:
+                issues.append("CONDITIONS_CONFLICT")
+    acquisition.validate(history, wait, startup, issues)
     provenance = meta.get("measurement_id") or identifier([settings.get("session_id"),
                  intent.get("trial_id"), [a[0] for a in operations], diagnostics])
     delivery = result.get("delivery", meta.get("delivery", "UNKNOWN"))
@@ -173,7 +201,7 @@ def decode(files):
                         or len(backup) != build.LIMIT or not backup.startswith(build.body(files["recovery.bin"]))
                         or result.get("written") != (not backup.startswith(app))):
                     errors.append("READBACK")
-                elif delivery.startswith("PASS"):
+                elif not shared and delivery.startswith("PASS"):
                     evidence = "verified"
             if digest(files.get("recovery.bin", b"")) != intent.get("recovery_sha256"):
                 errors.append("RECOVERY_HASH")
@@ -196,6 +224,12 @@ def decode(files):
     if delivery == "PASS_WITH_WARNING" and "full.bin" in files and (
             issues or wait is None or wait < 30):
         errors.append("LEAVE_CONFIRMATION")
+    if shared:
+        errors.extend(k for k in original.get("reason_codes", {}).get("delivery", [])
+                      if k in {"DELIVERY_FAILURE", "MANIFEST", "PLAN", "MANIFEST_IDENTITY", "WRITE_RECORD",
+                               "RAW_BACKUP", "RAW_VERIFY", "RAW_LEAVE", "RAW_WRITE", "TARGET", "BINARY",
+                               "READBACK", "RECOVERY_HASH", "TRANSFER_ORDER", "LEAVE_74", "LEAVE_CONFIRMATION",
+                               "VERSION"})
     if errors:
         delivery, evidence = "FAIL", "unknown"
     compiled = manifest.get("compiled", {})
@@ -208,6 +242,6 @@ def decode(files):
                 trial_id=meta.get("trial_id", intent.get("trial_id")),
                 body_sha256=expected, sha256=intent.get("sha256", meta.get("sha256")),
                 variant=intent.get("variant", meta.get("variant")), port=settings.get("port", meta.get("port")),
-                startup=meta.get("startup", "dfu_leave" if transfers else "unknown"),
+                startup=startup, acquisition=history,
                 build_kind=meta.get("build_kind", "local" if manifest.get("compiled") else "unknown"),
-                conditions=meta.get("conditions", {}), wait_seconds=wait)
+                conditions=conditions, wait_seconds=wait)

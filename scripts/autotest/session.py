@@ -6,7 +6,7 @@ import uuid
 from . import dfu, reuse
 from .common import Stop, require, save
 from .analyze import analyze
-from .records import read_trials
+from .records import identifier, read_trials
 
 
 def event(root, execution_id, stage, **details):
@@ -37,6 +37,8 @@ def start(root, out, plan):
 
 def finish(root, request, out, stage, **details):
     out.update(stage=stage, **details)
+    details.update({key: out[key] for key in ("trial_id", "measurement_id", "delivery", "written",
+                    "artifacts", "status", "reason_code", "conditions") if key in out})
     save(request/"result.json", details | dict(stage=stage, execution_id=out["execution_id"]))
     event(root, out["execution_id"], stage, **details)
 
@@ -47,20 +49,27 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
     total = plan["repeat"]
     count = len(list(root.glob("trial-????")))
     out.update(next_actions=["MANUAL_REVIEW"], measurements=results)
+    started = 0
     try:
         for index in range(total):
+            trial = folder if not index else root/f"trial-{count+index:04}"
+            number = int(trial.name[-4:])
+            context = dict(execution_id=out["execution_id"], measurement_id=uuid.uuid4().hex,
+                           conditions=plan["conditions"], session_id=out["session_id"],
+                           trial_id=number, port=plan["settings"]["port"])
+            out.update(context, stage="PREPARE", delivery="UNKNOWN", written=False, artifacts=[])
             require(not (root/"STOP").exists(), "STOP_REQUESTED", 8)
-            trial = folder
+            started += 1
             if index:
-                trial = root/f"trial-{count+index:04}"
                 trial.mkdir()
+            out["artifacts"] = [str(trial)]
+            if index:
                 save(trial/"variant.json", plan["variant"])
                 reuse.copy_artifacts(folder, trial, manifest)
             reuse.verify(trial, manifest, audit)
-            number = int(trial.name[-4:])
-            context = dict(execution_id=out["execution_id"], measurement_id=uuid.uuid4().hex,
-                           session_id=out["session_id"], trial_id=number, port=plan["settings"]["port"])
-            out.update(context, stage="DELIVERY")
+            require(identifier(json.loads((root/(pid+".json")).read_text())) == pid
+                    and identifier(plan) == pid, "INVALID_PLAN")
+            out.update(stage="DELIVERY")
             execution = trial/"delivery"
             execution.mkdir()
             save(execution/"intent.json", plan)
@@ -70,6 +79,7 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
             def count_write():
                 require(not plan["no_write"] and plan["remaining_writes"] > 0, "WRITE_LIMIT", 8)
                 save(trial/"write.json", pid)
+                out["written"] = None
 
             try:
                 child = runner(execution)
@@ -80,15 +90,19 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
 
                 result = dfu.deliver(execution, checked, data, known, plan["variant"],
                                      count_write, no_write=plan["no_write"], context=context)
+                out.update(result)
                 save(execution/"result.json", result)
             except Exception as exc:
+                if out["delivery"] == "UNKNOWN" and str(exc) != "STOP_REQUESTED":
+                    out["delivery"] = "FAIL"
                 out["recovery"] = "DFU possible; inspect USB and saved logs. See docs/autotest/README.md"
                 save(execution/"failure.json", dict(error=str(exc), recovery=out["recovery"]))
                 raise
+            out["stage"] = "ANALYZE"
             summary = analyze(next(read_trials(trial)))
             results.append(dict(**context, **result, measurement=summary["measurement"],
                                 performance=summary["performance"]))
-            out.update(result)
+            out["stage"] = "OBSERVED"
             event(root, out["execution_id"], "OBSERVED", **{k:v for k,v in results[-1].items()
                                                            if k != "execution_id"})
             if total > 1:
@@ -99,10 +113,14 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
                         (summary["performance"] == "FAIL" and plan["continue_on_performance_fail"]),
                         "PERFORMANCE_STOP", 8)
         finish(root, request, out, "COMPLETED", measurements=results, unperformed=0,
+               completed=total, failed=0, failed_trial=None, unstarted=0,
                remaining_writes=plan["remaining_writes"]-sum(x["written"] for x in results))
         out["next_actions"] = ["REVIEW"]
     except Exception as exc:
+        out.update(status="FAILED", reason_code="BUSY" if isinstance(exc, BlockingIOError) else str(exc))
         finish(root, request, out, "STOPPED", measurements=results, stop_reason=str(exc),
+               stopped_at=out["stage"], completed=len(results), failed=started-len(results),
+               failed_trial=out["trial_id"] if started > len(results) else None, unstarted=total-started,
                unperformed=total-len(results), remaining_writes=plan["settings"]["max_writes"]-
                len(list(root.glob("trial-????/write.json"))))
         raise

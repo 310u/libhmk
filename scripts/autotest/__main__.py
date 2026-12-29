@@ -9,6 +9,7 @@ import sys
 import tempfile
 import uuid
 
+from .conditions import FIELDS, normalize
 from . import build, device, reuse, session
 from .common import ROOT, Runner, Stop, digest, require, save
 
@@ -45,6 +46,9 @@ def parse():
                 sub.add_argument("--max-"+limit, type=int, choices=range(int(limit == "trials"), 11), default=10)
         if name in ("build", "plan", "measure"):
             sub.add_argument("--variant", choices=["off", "on"], required=True)
+        if name in ("plan", "measure"):
+            for field in FIELDS:
+                sub.add_argument("--"+field, action="append")
         if name == "build":
             sub.add_argument("--reuse-build", type=Path)
         if name == "measure":
@@ -62,6 +66,10 @@ def parse():
             sub.add_argument("--execute", action="store_true")
             sub.add_argument("--allow-flash", action="store_true")
     args = parser.parse_args()
+    if args.command in ("plan", "measure"):
+        values = {k: getattr(args, k) for k in FIELDS if getattr(args, k)}
+        require(all(len(v) == 1 for v in values.values()), "DUPLICATE_CONDITION", 2)
+        args.conditions = normalize({k: v[0] for k, v in values.items()})
     if args.command == "run" and args.allow_flash and args.no_write:
         parser.error("CONFLICTING_PERMISSIONS")
     return args
@@ -117,7 +125,7 @@ def process(args, out):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         trials = sorted(root.glob("trial-[0-9][0-9][0-9][0-9]"))
         if args.command == "measure":
-            out.update(operations=["FAULT", "DMA", "FAULT", "PHASE"], startup=args.startup)
+            out.update(conditions=args.conditions, operations=["FAULT", "DMA", "FAULT", "PHASE"], startup=args.startup)
             if not args.execute:
                 out["status"] = "DRY_RUN"
                 return
@@ -126,21 +134,27 @@ def process(args, out):
             require(len(trials) < settings["max_trials"], "TRIAL_LIMIT", 8)
             with port_lock() as port:
                 fcntl.flock(port, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                request = session.start(root, out, dict(variant=args.variant, startup=args.startup))
+                out.update(trial_id=len(trials)+1, measurement_id=uuid.uuid4().hex,
+                           written=False, delivery="NOT_APPLICABLE")
+                request = session.start(root, out, dict(variant=args.variant, startup=args.startup,
+                                                        conditions=args.conditions))
                 folder = root/f"trial-{len(trials)+1:04}"
                 folder.mkdir()
                 save(folder/"variant.json", args.variant)
                 delivery = folder/"delivery"
                 delivery.mkdir()
-                context = dict(session_id=settings["session_id"], trial_id=len(trials)+1,
+                out["artifacts"] = [str(folder)]
+                context = dict(conditions=args.conditions, measurement_id=out["measurement_id"],
+                               session_id=settings["session_id"], trial_id=out["trial_id"],
                                execution_id=out["execution_id"], port=settings["port"])
-                save(delivery/"intent.json", dict(settings=settings, variant=args.variant, trial_id=len(trials)+1))
+                save(delivery/"intent.json", dict(settings=settings, conditions=args.conditions, variant=args.variant, trial_id=len(trials)+1))
                 try:
                     out.update(acquire(delivery, Runner(delivery, 6), args.variant, args.startup, context))
                     save(delivery/"result.json", dict(delivery="NOT_APPLICABLE", written=False))
                     session.finish(root, request, out, "MEASURED", measurement_id=out["measurement_id"])
                 except Exception as exc:
                     save(delivery/"failure.json", dict(error=str(exc)))
+                    out.update(status="FAILED", reason_code=str(exc))
                     session.finish(root, request, out, "STOPPED", stop_reason=str(exc))
                     raise
                 return
@@ -175,6 +189,8 @@ def process(args, out):
                     "PLAN_ID", 2)
             saved = load(root/(args.plan_id+".json"))
             require(identifier(saved) == args.plan_id, "INVALID_PLAN")
+            require("conditions" in saved, "RECREATE_PLAN", 2)
+            args.conditions = normalize(saved["conditions"])
             require(1 <= saved["trial_id"] <= len(trials), "STALE_PLAN")
             folder = trials[saved["trial_id"]-1]
             require(saved.get("no_write", False) == args.no_write, "PERMISSION_MISMATCH")
@@ -227,7 +243,7 @@ def process(args, out):
                                 "LEAVE_READ", "RETURN", "HID_VERSION"],
                     stop_on=["TARGET_CHANGE", "UNKNOWN_FIRMWARE", "TRANSFER_ERROR",
                              "MISMATCH", "TIMEOUT", "VERSION"])
-        plan.update(no_write=args.no_write, reboot=True, repeat=repeat, startup="dfu_leave",
+        plan.update(conditions=args.conditions, no_write=args.no_write, reboot=True, repeat=repeat, startup="dfu_leave",
                     continue_on_performance_fail=allow_failure, reserved=len(trials),
                     generated_policy="isolated" if manifest.get("isolation") else "legacy")
         if args.no_write:
@@ -264,7 +280,7 @@ def main():
     except BlockingIOError:
         code = 3
         out.update(status="FAILED", reason_code="BUSY")
-    except (Stop, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+    except (Stop, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError) as exc:
         code = exc.code if isinstance(exc, Stop) else (5 if "MANUAL_REVIEW" in out["next_actions"] else 2)
         out.update(status="FAILED", reason_code=str(exc))
     print(json.dumps(out, indent=None if "--json" in sys.argv else 2))

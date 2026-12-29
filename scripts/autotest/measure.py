@@ -4,7 +4,7 @@ import sys
 import time
 import uuid
 
-from . import device
+from .conditions import normalize
 from .common import require, save
 
 
@@ -22,7 +22,7 @@ def acquire(folder, run, variant, startup, context=None):
     meta = dict(context or {})
     meta.setdefault("measurement_id", uuid.uuid4().hex)
     meta.update(startup=startup, variant=variant, start_monotonic=start, wait_seconds=elapsed,
-                conditions=dict(cable="unknown", rgb="unknown", idle="unknown", hmkconf="unknown"))
+                conditions=normalize(meta.get("conditions", {})))
     if startup == "already_running":
         meta["delivery"] = "NOT_APPLICABLE"
     save(folder/"measurement.json", meta)

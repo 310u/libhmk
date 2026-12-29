@@ -1,4 +1,5 @@
 import statistics
+from .conditions import normalize
 from .records import identifier
 
 
@@ -16,6 +17,7 @@ def row(s):
     paths = s["paths"]
     conditions = {k: s.get(k) for k in ("body_sha256", "variant", "build_kind", "build_fingerprint", "startup",
                                         "version", "port", "conditions")}
+    conditions["conditions"] = normalize(s.get("conditions", {}))
     conditions.update({k: config.get(k) for k in ("hclk_hz", "adc_hz", "tmr2_hz", "period_n",
                                                   "compare_k", "requested_delay_us")})
     conditions.update(path=prev.get("path"), retry=s["retry"].get("requested"),
@@ -45,41 +47,77 @@ def aggregate(rows):
                        for k in sorted({key for r in rows for key in r["values"]})})
 
 
+def exclusion(r):
+    if r["measurement"] != "VALID":
+        return r["measurement"]
+    if not all((r["id"], r["session_id"], r["trial_id"], r["conditions"]["body_sha256"],
+                r["conditions"]["build_fingerprint"])):
+        return "PROVENANCE"
+    if r["delivery"] not in ("PASS", "PASS_WITH_WARNING"):
+        return "DELIVERY"
+
+
+def parameters(r):
+    values = dict(r["conditions"])
+    values.update(values.pop("conditions"))
+    return values
+
+
 def compare(summaries, change=None):
     groups, rows, duplicates = {}, {}, []
+    base = row(summaries[0])
+    blocked = exclusion(base)
+    reference = parameters(base)
     for summary in summaries:
         r = row(summary)
         if r["id"] in rows:
             duplicates.append(r["id"])
             continue
         rows[r["id"]] = r
-        base = next(iter(rows.values()))
-        r["differences"] = [k for k, v in r["conditions"].items() if base["conditions"].get(k) != v]
-        r["delta"] = {}
+        values = parameters(r)
+        r["differences"] = [k for k, v in values.items() if reference[k] != v]
+        reasons = ["BASELINE_"+blocked] if blocked else []
+        excluded = exclusion(r)
+        if excluded:
+            r["excluded"] = excluded
+            reasons.append("EXCLUDED_"+excluded)
+        reasons.extend("DIFFERENT_"+k for k in r["differences"])
+        for k, v in values.items():
+            if k == "path" and v is None and reference[k] is None:
+                continue  # no preceding fault event in either normal boot
+            if v in (None, "unknown") or reference[k] in (None, "unknown"):
+                reasons.append("UNKNOWN_"+k)
+        if base["performance"] != "PASS" or r["performance"] != "PASS":
+            reasons.append("PERFORMANCE_REFERENCE")
+        r.update(reference_only=bool(reasons), reasons=reasons, delta={})
         for k, value in r["values"].items():
             ref = base["values"].get(k)
-            diff = value-ref if value is not None and ref is not None else None
+            diff = None if blocked or excluded or value is None or ref is None else value-ref
             r["delta"][k] = dict(absolute=diff, relative=diff/ref if ref and diff is not None else None)
-        if r["measurement"] != "VALID" or not r["session_id"] or not r["conditions"]["body_sha256"]:
-            r["excluded"] = "CHECK_PROVENANCE_OR_MEASUREMENT"
-            continue
-        groups.setdefault(identifier(r["conditions"]), []).append(r)
-    return dict(baseline=base["id"], rows=list(rows.values()), duplicates=duplicates, change=change,
-                scope="trial_values_and_trial_maxima", groups=[
-                    dict(conditions=g[0]["conditions"], all=aggregate(g),
-                         candidates=aggregate([r for r in g if r["id"] != base["id"]]),
-                         reference_only=bool(g[0]["differences"] or
-                                             "unknown" in str(g[0]["conditions"]) or
-                                             any(r["performance"] != "PASS" for r in g)))
-                    for g in groups.values()])
+        if not excluded:
+            groups.setdefault(identifier(r["conditions"]), []).append(r)
+    output = []
+    for group in groups.values():
+        reasons = sorted({code for r in group for code in r["reasons"]})
+        output.append(dict(conditions=group[0]["conditions"], all=aggregate(group),
+                           candidates=aggregate([r for r in group if r["id"] != base["id"]]),
+                           reference_only=bool(reasons), reasons=reasons))
+    return dict(baseline=base["id"], baseline_valid=not blocked, baseline_reason=blocked,
+                rows=list(rows.values()), duplicates=duplicates, change=change,
+                scope="trial_values_and_trial_maxima", groups=output)
 
 
 def markdown(comparison):
-    lines = ["| Measurement | Variant | Written | Core | Capture | Inclusive | Interval | Primary | Performance |",
-             "|---|---|---|---:|---:|---:|---:|---:|---|"]
+    lines = [f"Baseline {comparison['baseline']} ({comparison['baseline_reason'] or 'VALID'})",
+             f"Change {comparison['change'] or '—'}", f"Duplicates {comparison['duplicates']}", "",
+             "| Measurement | Variant | Written | Core | Capture | Inclusive | Interval | Primary | Performance | Comparison |",
+             "|---|---|---|---:|---:|---:|---:|---:|---|---|"]
     for r in comparison["rows"]:
-        vals = [r["id"][:12], r["conditions"]["variant"], r["written"]]
+        vals = [r["id"], r["conditions"]["variant"], r["written"]]
         vals += [r["values"][k] for k in ("core_cycles", "capture_cycles", "inclusive_cycles",
                                            "next_entry_interval", "primary")]
-        lines.append("| "+" | ".join(str(x) if x is not None else "—" for x in vals+[r["performance"]])+" |")
+        vals += [r["performance"], ", ".join(r["reasons"]) or "COMPARABLE"]
+        lines.append("| "+" | ".join(str(x) if x is not None else "—" for x in vals)+" |")
+    for r in comparison["rows"]:
+        lines.append("\n- "+r["id"]+" "+" ".join(f"{k}={v}" for k,v in parameters(r).items()))
     return "\n".join(lines)+"\n"

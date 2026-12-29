@@ -125,3 +125,26 @@ max-writes=0 では plan と run の双方に --no-write が必要。実行許�
 既定は初回の性能不合格で停止する。既知障害の再現でのみ plan に
 --continue-on-performance-fail を指定する。無効な測定や転送失敗は続行不可。
 STOP ファイルで次操作を止める。中断した実行は再送せず、人が状態を確認する。
+
+## A2 Fix1 の測定条件
+
+OFF をビルド済みで3試行分の枠があるセッションでの表示例。いずれも送信しない。
+
+```fish
+set conditions --cable usb01 --rgb static --idle yes --hmkconf closed
+python -m scripts.autotest plan --session "$root" --variant off --no-write --repeat 3 --startup dfu_leave $conditions --json
+python -m scripts.autotest measure --session "$root" --variant off --startup already_running $conditions --json
+```
+
+条件は測定者の申告で、機器設定は変更しない。ケーブルには同一品ごとに同じ匿名IDを使う。
+先頭は半角英数字、全体は半角英数字と `-`、`_` の1〜32文字。パスや個人情報は使わない。
+rgb は off / static / dynamic で明るさやパターンの一致までは保証しない。
+idle は yes（待機・取得中に操作しない）/ no、hmkconf は closed / open。
+各項目とも省略時は unknown。引数の重複・省略形・不正値は終了2。
+run は保存した plan の条件を全試行に引き継ぐ。変更する場合は停止し、再計画する。
+条件のない旧 plan は RECREATE_PLAN となる。旧ログはそのまま解析できる。
+
+C1 の公開数は現世代で正の32ビット符号なし整数を必要とする。
+ON では経路ごとに同じイベントの inclusive と post_a2 の和を検算し、周期以上を違反とする。
+故障経路も整合性を確認する。A3 後の復帰余裕は未測定。既存の inclusive 13500、
+capture 2000 cycles の上限も適用する。比較・停止時の扱いは [HANDOFF](HANDOFF.md) を参照。
