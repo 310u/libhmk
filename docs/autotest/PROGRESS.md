@@ -4,7 +4,7 @@
 
 - 実装先は feature/mochiko40he-autotest。[A3本体](https://github.com/310u/libhmk/commit/ceeb0b0b3206a365581ee053c90ac2caad6322cf) に続き [A3 Fix1](https://github.com/310u/libhmk/commit/23cb66e59ffa1e24c06c9c1e8b3e23df13e6883e) のpushを確認した。ここではFix1の合格を認定していない。
 - 初回は [Fix1指示書](../Mochiko40HE_Phase3-C1.2_AutoTest_A3_Fix1.md) と git diff ceeb0b0 23cb66e を突き合わせ、[レビュー](REVIEW.md) を実施する。以降の変更も別途照合し、解決済みの項目を再実装しない。4件の範囲内で問題を再現したときだけ修正し、再検証する。
-- 今回はオフライン作業。実機、broker配備、Fix9、B1.4、commit、pushは含まない。完了時は次の候補と必要な判断を提示する。実機の現在画像やキャンペーン残量は過去の記録から推定しない。
+- broker開発を依頼された場合は、Fix1の記録を確認して [BROKER.md](BROKER.md) のB0〜B4へ進む。レビュー済みなら未完了の工程から再開し、B4完了後は配備前で停止する。実機、broker配備、Fix9、B1.4、commit、pushは含まない。完了時は次の候補と必要な判断を提示する。実機の現在画像やキャンペーン残量は過去の記録から推定しない。
 
 ## 再開方法
 
