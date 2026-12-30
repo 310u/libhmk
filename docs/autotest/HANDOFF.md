@@ -58,3 +58,29 @@ GUID をマスクしない。過去の一致だけでは現在の実機内容は
 max-writes 0、3枠で plan --no-write --repeat 3 を作り、blocked が空であることを確認する。
 run --session "$root" --plan-id "$pid" --no-write で DRY_RUN まで確認する。
 旧 manifest や plan を編集しない。実機実行は別途判断する。
+
+## A3 引継ぎ
+
+1. 別プロセスで loop status --campaign PATH --json を読み、loop handoff で再生成する。
+   基準、採用版、device_image（最後の照合成功画像）、recovery_image を混同しない。
+   却下後も実機には候補が残り得る。USB状態は未確認。device_uncertain、転送中断、
+   既存 delivery、ID 衝突時は再送せず、保存したバックアップ、write.json、
+   verify.raw、leave.raw、execution の結果と既知画像のハッシュを人が確認する。
+   自動復旧、Git 反映は行わない。共有は reports/shared.json または A2 export のみ。
+2. 未着手で停止した場合だけ、確認後 loop resume --campaign PATH --reviewed を使う。
+   権限は復活しない。測定不成立は原因確認後に別の仮説へ進む。連続2回なら終了。
+   manual review は resume で解除できない。実機権限がない担当者は人の確認に渡す。
+3. 実行器は固定の信頼側から execution.run へ broker を渡す。isolated() はUSB、
+   ツール探索経路、実行器、承認台帳と候補・ビルド側の権限分離を確認する。
+   verify(receipt) は対象、候補、計画、固定ポリシー、回数が一致する scope と
+   expires（Unix秒）を返す。consume(scope) は外部保護領域で単発権限を原子的に消費する。
+   実配備の broker は未提供。ユーザー入力からロードしない。同一ユーザーの任意の
+   シェル実行をCLIだけで制限できない。初回実機は別承認後に読み取り専用から開始する。
+4. 模擬引継ぎは以下のテストで再現できる。合成の提案・差分を登録し、フェイクの単発書き込みと
+   追加2起動、却下、別プロセスによる残量復元、次の提案、予算超過拒否まで確認する。
+   実機ログの数値はこの合成テストには使用しない。
+
+```fish
+python -m unittest scripts.test_autotest_a3.RoundTrip.test_complete -v
+python -m unittest discover -s scripts -p 'test_autotest_a3*.py' -v
+```

@@ -1,4 +1,5 @@
 """Isolated build inputs. Never install generated files into the checkout."""
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,8 @@ import tempfile
 from . import build, guid
 from .common import ROOT, Runner, digest, require, save
 from .records import identifier
+
+overlay = ContextVar("candidate_overlay", default=None)
 
 CHECKS = {"python_tests", "native_tests", "check_memory_budget", "summarize_stack_usage"}
 
@@ -33,6 +36,8 @@ def isolate(work, before):
         shutil.copyfile(file, target)
         if name in before["candidates"]:
             require(build.input_digest(target) == before["candidates"][name], "SOURCE_CHANGED")
+    for name, content in (overlay.get() or {}).items():
+        safe(work,name).write_bytes(content)
     cache = ROOT/".pio/libdeps"
     if cache.is_dir():
         require(not any(p.is_symlink() for p in cache.rglob("*")), "UNSAFE_DEPENDENCY")
@@ -45,6 +50,9 @@ def shared():
 
 
 def verify(folder, manifest, run):
+    if "candidate_overlay" in manifest:
+        require(overlay.get() is not None and manifest["candidate_overlay"] ==
+                {name:digest(data) for name,data in overlay.get().items()}, "CAMPAIGN_ONLY", 8)
     require({"guid_mode", "ms_os_20_guid", "guid_offset"} <= manifest.keys()
             and {"guid.json", "firmware.bin", "metadata.h"} <= manifest["files"].keys(), "REBUILD_REQUIRED")
     require(build.source(run) == manifest["source"] and manifest.get("compiled"), "SOURCE_CHANGED")
@@ -57,7 +65,9 @@ def verify(folder, manifest, run):
                 "SOURCE_CHANGED")
         for name, expected in manifest["compiled"]["dependencies"].items():
             if name not in build._GENERATED:
-                require(build.input_digest(ROOT/name) == expected, "SOURCE_CHANGED")
+                inputs = overlay.get() or {}
+                original = digest(inputs[name]) if name in inputs else build.input_digest(ROOT/name)
+                require(original == expected, "SOURCE_CHANGED")
     else:
         require(build.compiled(manifest["variant"]) == manifest["compiled"], "SOURCE_CHANGED")
 

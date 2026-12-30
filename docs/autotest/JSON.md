@@ -110,3 +110,39 @@ run、反復コピー、再利用でも本体、ヘッダ、来歴を再照合�
 --reuse-build は元の検証済み plan、同一ソース・variant、全検査成功を要求し方式と実効値を引き継ぐ。
 旧ログは解析できる。来歴のない旧成果物は REBUILD_REQUIRED のため新規 build を行う。
 共有 ZIP の許可リストにはローカル設定や guid.json を追加しない。
+
+## A3 loop v1
+
+既存の共通キーに campaign_id、candidate_id、plan_id、decision、remaining、
+stop_reason、next_actions を追加。対象外は null。終了0は操作成功、2は引数・入力、
+3は検証・排他、4はビルド、5は転送等の実行失敗。--gate では証拠不足・保留6、
+明確な性能FAIL 7、強制停止8。実行失敗はそのまま返す。
+
+campaign.json が target を含む policy.json の識別子、HEAD、保存先を固定する。
+limits.trials と writes は最大10、boots は独立の有限上限（最大100）。
+候補数は prepare 着手、boot は起動操作前、書き込みはバックアップと対象照合後、
+実転送直前に消費。失敗・中断で返金しない。権限は別管理。
+campaign → A2 session → port → build の順に必要な排他を取得。
+events.jsonl の各行は seq、previous、data。同期後 checkpoint と state.json を発行する。
+状態消失や片側巻戻りは MANUAL_REVIEW。ファイル群を丸ごと過去へ戻せる主体には
+外部の保護台帳が必要。handoff.json は上書き可能な派生ビューで権限を持たない。
+
+CREATED → PROPOSED → BUILT → PLANNED → INTENT → BOOT → BACKED_UP →
+WRITING → VERIFIED → LEFT → RETURNED → MEASURED → ANALYZED → DECIDED。
+同一画像は skip_reason=IDENTICAL で WRITING を飛ばす。BOOT からは各起動で反復する。
+STOPPED は独立 STOP マーカーを重ねた状態。FAILED は原因確認待ち、MANUAL_REVIEW は再送禁止。
+権限・完全性・結果不明が最優先、次に停止要求、測定不成立、性能FAIL、目標・予算を確認する。
+
+paths は startup_ht、restart_ht、normal_fast_no、normal_detailed、primary_fault、
+secondary_fault の部分集合。metric は core_cycles、capture_cycles、other_post_cycles、
+inclusive_cycles、post_a2_cycles、entry_to_a3_cycles、next_entry_interval。
+unit は cycles、direction は lower / higher、minimum は正の整数、tolerance と
+non_regression の各許容増分は非負整数。boots は1〜10、通常3。各比較層に3起動未満なら保留。
+inclusive と capture は個別の試行別最大値、詳細は同一イベントが確認できる場合だけ扱う。
+未観測は null。interval_minus_a3 は次回 entry までの差で、ISR 削減可能量は不明。
+
+report.json の boots は全試行、counts は分母、groups は経路・seq・Retry別の試行統計、
+comparison は元の A2 比較。recorded_only、unknown、起動条件差は参考扱い。
+decision.json は固定基準と採用版への差、試行ID、単位、許容値と根拠を保存。
+STOP、HOLD、REJECT を優先。中央値目標と非退行を満たしても性能FAIL残存時は
+IMPROVED にとどめ、全件PASSかつ根拠十分な ACCEPT だけ参照を更新する。

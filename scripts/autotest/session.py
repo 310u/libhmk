@@ -4,6 +4,7 @@ import os
 import uuid
 
 from . import dfu, reuse
+from .execution import notify
 from .common import Stop, require, save
 from .analyze import analyze
 from .records import identifier, read_trials
@@ -78,14 +79,17 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
 
             def count_write():
                 require(not plan["no_write"] and plan["remaining_writes"] > 0, "WRITE_LIMIT", 8)
+                notify("WRITING")
                 save(trial/"write.json", pid)
                 out["written"] = None
 
             try:
+                notify("BOOT", **context)
                 child = runner(execution)
 
                 def checked(*args, **kwargs):
                     require(not (root/"STOP").exists(), "STOP_REQUESTED", 8)
+                    notify("CHECK")
                     return child(*args, **kwargs)
 
                 result = dfu.deliver(execution, checked, data, known, plan["variant"],
@@ -102,6 +106,7 @@ def execute(root, folder, plan, pid, manifest, data, known, audit, runner, out):
             summary = analyze(next(read_trials(trial)))
             results.append(dict(**context, **result, measurement=summary["measurement"],
                                 performance=summary["performance"]))
+            notify("OBSERVED", item=results[-1])
             out["stage"] = "OBSERVED"
             event(root, out["execution_id"], "OBSERVED", **{k:v for k,v in results[-1].items()
                                                            if k != "execution_id"})

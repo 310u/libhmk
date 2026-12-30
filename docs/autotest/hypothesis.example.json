@@ -1,0 +1,18 @@
+{
+  "parent": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hypothesis": "Reduce cost",
+  "reason": "Synthetic",
+  "paths": [
+    "normal_detailed"
+  ],
+  "metric": "inclusive_cycles",
+  "unit": "cycles",
+  "direction": "lower",
+  "minimum": 10,
+  "tolerance": 0,
+  "non_regression": {
+    "capture_cycles": 0
+  },
+  "boots": 3,
+  "diff_sha256": "346d03d8a337dc264ba607cdbd2c42bd81504325bfbc293514a9de04b7504fcd"
+}

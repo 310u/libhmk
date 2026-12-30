@@ -1,0 +1,21 @@
+{
+  "target": {
+    "port": "1-4",
+    "normal": "0108:0111",
+    "dfu": "2e3c:df11"
+  },
+  "limits": {
+    "trials": 3,
+    "writes": 1,
+    "boots": 9
+  },
+  "allow": {},
+  "guid": "{12345678-ABCD-0000-0000-ABCDEF012345}",
+  "variant": "off",
+  "conditions": {
+    "idle": "yes",
+    "hmkconf": "closed",
+    "rgb": "static",
+    "cable": "usb01"
+  }
+}

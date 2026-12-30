@@ -202,3 +202,39 @@ setup.py と PlatformIO pre-script が共通の write_metadata で作業場所�
 キーボードを照合する。環境変数は使わず、例外終了時も finally で設定を取り除く。
 指定値の消失・改変や生成結果の不一致では終了 4 となり成功 manifest を作らない。
 再利用条件と照合方法は [JSON](JSON.md) と [HANDOFF](HANDOFF.md) を参照。
+
+## A3 共通評価ループ
+
+campaign は外部の新規ディレクトリ、candidate は仮説1件、boot は独立起動1回。
+A2 の session / trial は子操作として保持する。全操作で --json を指定できる。
+端末向けも JSON で、進捗ログと証跡はローカルに保管する。以下は fish の例。
+
+```fish
+set work (mktemp -d)
+set c "$work/campaign"
+python -m scripts.autotest loop init --campaign "$c" --policy docs/autotest/policy.example.json --json
+python -m scripts.autotest loop status --campaign "$c" --json
+python -m scripts.autotest loop handoff --campaign "$c" --json
+python -m scripts.autotest loop stop --campaign "$c" --json
+python -m scripts.autotest loop resume --campaign "$c" --reviewed --json
+```
+
+- init では --baseline TRIAL_OR_ZIP を反復指定可能。固定基準用に同一画像のローカル原本を3起動以上用意する。省略時や ZIP のみでは正式採用不可。--recovery BIN は既知画像。初回の書き込み計画では現在画像の照合にも使う。
+- propose --campaign "$c" --hypothesis H.json --diff D.json で親と1変更を登録する。
+  [policy](policy.example.json) の allow は既定で空。人が事前審査した相対ファイル名をキー、1始まりの許可行番号の配列を値とする。範囲は src/mux_diag1.c、src/mux_dma.c、src/hardware/at32f405xx/analog.c の単一文の置換だけ。任意パッチ、削除、移動、モード変更、リンクは不可。機械検査だけで意味上の安全性を認定しない。
+- [仮説](hypothesis.example.json) と [差分](diff.example.json) は合成データ。実ソースに適用する例ではない。parent は status の accepted_hash、diff_sha256 は JSON オブジェクトの records.identifier。before / after は改行を除く行全体。仮説と差分の再投入は不可。
+- prepare --campaign "$c" --no-write で隔離ビルド、Python、Native、Sanitizer、メモリ、スタック、子計画と dry-run を行う。--allow-flash に切り替える場合は最初の1回だけ書き込み可能な計画を作り、残りは別 session で検証済み成果物を再利用する。--continue-on-performance-fail は同一候補で VALID / FAIL の残りだけ続ける。
+- run --campaign "$c" --plan-id ID は dry-run。実行要求にはさらに --execute と計画に一致する --no-write または --allow-flash の一方が必要。CLI 単独では外部の承認・権限分離を確認できず ISOLATION_REQUIRED で停止する。
+- evaluate --campaign "$c" [--gate] で固定基準および直前採用版と比較。再読込は同じ結果を返す。採用後や上限到達時は終了する。
+- replay --input TRIAL_OR_ZIP ... --output NEW_DIR [--gate] は独立操作。原本群と匿名 ZIP 群は別々に解析する。集計で campaign や実機に触れない。
+
+```fish
+set r "$HOME/hmk-results"
+set inputs
+for f in "$r"/A2-H04-20261230-105944/*.zip "$r"/A2-H05-R1-analysis-20261230-112849/*.zip "$r"/A2-H06-20261230-114110/*.zip
+    set -a inputs --input "$f"
+end
+python -m scripts.autotest loop replay $inputs --output "$work/report" --json
+```
+
+[JSON契約](JSON.md) と [引継ぎ](HANDOFF.md) も参照。

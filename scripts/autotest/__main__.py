@@ -23,7 +23,7 @@ class Parser(argparse.ArgumentParser):
         raise Stop(message, 2)
 
 
-def parse():
+def parse(argv=None):
     parser = Parser()
     subs = parser.add_subparsers(dest="command", required=True)
     for name in ("doctor", "init", "build", "plan", "run", "status", "analyze", "compare", "export", "measure"):
@@ -68,7 +68,7 @@ def parse():
             sub.add_argument("--plan-id", required=True)
             sub.add_argument("--execute", action="store_true")
             sub.add_argument("--allow-flash", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.command == "build" and args.ms_os_20_guid:
         require(len(args.ms_os_20_guid) == 1, "DUPLICATE_GUID", 2)
         args.ms_os_20_guid = args.ms_os_20_guid[0]
@@ -116,9 +116,12 @@ def process(args, out):
     if args.command == "init":
         root.mkdir(parents=True, mode=0o700)
         save(config, dict(session_id=uuid.uuid4().hex, port=args.port,
-                          max_trials=args.max_trials, max_writes=args.max_writes))
+                          max_trials=args.max_trials, max_writes=args.max_writes,
+                          **getattr(args, "binding", {})))
         save(root/"limits.json", load(config))
     settings = load(config)
+    if settings.get("campaign_id"):
+        require(reuse.overlay.get() is not None, "CAMPAIGN_ONLY", 8)
     if (root/"limits.json").exists():
         require(load(root/"limits.json") == settings, "LIMITS_CHANGED")
     out["session_id"] = settings["session_id"]
@@ -283,13 +286,23 @@ def main():
                execution_id=None, measurement_id=None, stage=None, trial_id=None, status="OK", reason_code=None, artifacts=[], next_actions=[])
     code = 0
     try:
-        code = process(parse(), out) or 0
+        if out["command"] == "loop":
+            from . import loop
+            out.update(campaign_id=None,candidate_id=None,plan_id=None,decision=None,
+                       remaining=None,stop_reason=None)
+            code = loop.process(loop.arguments(Parser(),sys.argv[2:]),out)
+        else:
+            code = process(parse(), out) or 0
     except BlockingIOError:
         code = 3
         out.update(status="FAILED", reason_code="BUSY")
     except (Stop, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError) as exc:
         code = exc.code if isinstance(exc, Stop) else (5 if "MANUAL_REVIEW" in out["next_actions"] else 2)
         out.update(status="FAILED", reason_code=str(exc))
+    if out["command"] == "loop" and code == 8:
+        out.update(stop_reason=out["stop_reason"] or out["reason_code"], next_actions=["HUMAN_REVIEW"])
+        if out["reason_code"]=="MANUAL_REVIEW":
+            out["state"]="MANUAL_REVIEW"
     print(json.dumps(out, indent=None if "--json" in sys.argv else 2))
     return code
 

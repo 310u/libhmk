@@ -130,6 +130,8 @@ class Session:
             audit["initial"] = current
         except (Stop, OSError, ValueError) as exc:
             audit["failure"] = str(exc)
+            if isinstance(exc, Stop) and exc.code == 8:
+                raise
             if self.initial is not None or not isinstance(exc, Stop):
                 raise Stop("DFU_SESSION_CHANGED") from exc
             raise
@@ -154,6 +156,8 @@ def transfer(run, address, flag, file, leave=False, pinned=None, *, session, cou
         require(file.read_bytes() == pinned, "INPUT_CHANGED")
         count_write()
     rc, log = run(*base, "-s", address, flag, file, timeout=120, check=False)
+    from .execution import notify
+    notify("CHECK")
     if rc == 74 and leave and flag == "-U" and address == f"{ADDRESS}:{session.size}:leave":
         observed = dict(rc=rc, requested=session.size, progress=None)
         valid = known_leave(log, session.size, observed)
@@ -165,6 +169,7 @@ def transfer(run, address, flag, file, leave=False, pinned=None, *, session, cou
 
 
 def deliver(folder, run, data, recovery, variant, count_write, *, no_write=False, context=None):
+    from .execution import notify
     app, current = body(data), body(recovery)
     for name, blob in (("full.bin", data), ("recovery.bin", recovery)):
         with (folder/name).open("xb") as f:
@@ -193,6 +198,7 @@ def deliver(folder, run, data, recovery, variant, count_write, *, no_write=False
         require(backup.startswith(app), "READ_ONLY_MISMATCH")
     require(backup.startswith(current), "UNKNOWN_FIRMWARE")
     write = not backup.startswith(app)
+    notify("BACKED_UP", skip_reason=None if write else "IDENTICAL")
     if write:
         path = folder/"full.bin"
         require(path.read_bytes() == data and (folder/"recovery.bin").read_bytes() == recovery,
@@ -210,6 +216,8 @@ def deliver(folder, run, data, recovery, variant, count_write, *, no_write=False
     for leave in (False, True):
         blob, rc = upload("leave.raw" if leave else "verify.raw", len(app), leave)
         require(blob == app and digest(blob) == digest(app), "READBACK", 5)
+        notify("LEFT" if leave else "VERIFIED")
     device.wait(device.NORMAL, run)
+    notify("RETURNED")
     measure.acquire(folder, run, variant, "dfu_leave", context)
     return dict(written=write, delivery="PASS_WITH_WARNING" if rc else "PASS")

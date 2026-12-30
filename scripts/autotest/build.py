@@ -201,7 +201,7 @@ def target(variant):
 
 
 def build(folder, variant, requested=None):
-    from .reuse import isolate, shared
+    from .reuse import isolate, shared, overlay
     audit = Runner(folder, 4)
     before = source(audit)
     original = shared()
@@ -226,6 +226,8 @@ def build(folder, variant, requested=None):
     files += [work/name for name in set(actual["dependencies"]) | set(_GENERATED) | {_LINKER}]
     files += [p for p in (output/"src").rglob("*") if p.suffix in (".i", ".ii", ".o")]
     hashes = {p.relative_to(folder).as_posix(): input_digest(p) for p in files}
+    if overlay.get() is not None:
+        info["candidate_overlay"] = {name:digest(data) for name,data in overlay.get().items()}
     save(folder/"manifest.json", dict(variant=variant, isolation=1, shared=original, source=before, checks=checks,
                                       compiled=actual, setup_generated=setup_inputs,
                                       files=hashes, **info))
@@ -260,7 +262,7 @@ def collect(folder, variant, work, output, request, run):
         shutil.copyfile(path, folder/path.name)
     checks = {
         "python_tests": run(sys.executable, "-m", "unittest", "discover", "-s", "scripts",
-                            "-p", "test*.py", timeout=300, check=False)[0],
+                            "-p", "test*.py", "-v", timeout=300, check=False)[0],
         "native_tests": run("pio", "test", timeout=600, check=False)[0],
     }
     for script, flag, path in (("check_memory_budget", "--elf", folder/"firmware.elf"),
