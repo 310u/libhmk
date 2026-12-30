@@ -10,6 +10,7 @@ from scripts.autotest import records
 from scripts.autotest.analyze import analyze
 from scripts.autotest.compare import compare, markdown
 from scripts.autotest.export import share
+from scripts.autotest.v6 import PATH_FIELDS
 from scripts.scan_rate_diag import MUX_DIAG1_PATH_NAMES
 
 FAST = "normal_fast_no"
@@ -36,8 +37,8 @@ def dual(rec):
     d["post_a2_enabled"] = 1
     for name in MUX_DIAG1_PATH_NAMES:
         p = d["diag1_paths"][name]
-        for key in ("max_inclusive_seq", "max_inclusive_cycles"):
-            d[f"path_{name}_{key}"] = p.setdefault(key, None)
+        for key in PATH_FIELDS:
+            d[f"path_{name}_{key}"] = p.setdefault(key, 0 if key.endswith("count") else None)
         a = route(rec, name)
         prefix = "post_a2_"+name+"_"
         for k in ("count", "invalid_count", "missing_count", "over_period_count",

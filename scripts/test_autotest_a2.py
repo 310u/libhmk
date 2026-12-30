@@ -149,9 +149,6 @@ class Isolated(a1.CommandCase):
 class RepeatHarness(a1.CommandCase):
     def setUp(self):
         super().setUp()
-        # Git subprocess polling also calls sleep. Quantize the mock clock
-        # to binary fractions so a 30 s step always subtracts exactly.
-        self.enterContext(patch.object(measure.time, "monotonic", lambda: round(self.hw.clock*1024)/1024))
         self.hw.old = self.hw.data
         self.hw.case = "same"
         self.calls = []

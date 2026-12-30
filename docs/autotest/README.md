@@ -164,3 +164,21 @@ capture 2000 cycles の上限も適用する。比較・停止時の扱いは [H
 
 実機不要の回帰テストは
 `python -m unittest discover -s scripts -p 'test_autotest_a2_fix2*.py' -v`。
+
+## A2 Fix3 のオフライン再解析
+
+Fix2で作成した共有ZIPもそのまま読み込める。既存のZIPや保存ログを上書きせず、
+新しい一時ディレクトリの summary.json を確認する。
+
+```fish
+set archive "$HOME/H03-review.zip"
+python -m scripts.autotest analyze --session "$archive" --trial 1 --json
+```
+
+ON・OFFともに通常4経路と障害2経路で、件数、周期超過件数、Inclusive・Captureの
+最大値とseq、有効・無効件数を照合する。矛盾は INVALID、キー不足は少なくとも PARTIAL。
+どちらも --gate は6。旧簡略形式の扱いは [JSON仕様](JSON.md) を参照。
+
+Retryは保存された元カウンタから、実行数 / 要求数、回復数 / 実行数を比率で、
+比較前後それぞれの old_only 件数 / 総比較数を ppm で再計算する。
+分母0や欠測では null、分母が正で分子0なら 0.0。旧ZIPの再取得は不要。

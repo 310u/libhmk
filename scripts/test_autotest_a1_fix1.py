@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import test_autotest_a1 as base
-from scripts.autotest import __main__ as cli, build, common, device, dfu
+from scripts.autotest import __main__ as cli, build, common, device, dfu, measure
 
 FIX = Path(__file__).parent / "fixtures/autotest_a1"
 LIST = (FIX / "dfu-list-direct.txt").read_text()
@@ -159,8 +159,13 @@ class Offline:
         self.waits = []
         test.enterContext(patch.object(device, "inventory", self.inventory))
         test.enterContext(patch.object(device, "check", self.check))
-        test.enterContext(patch.object(device.time, "sleep", self.sleep))
-        test.enterContext(patch.object(device.time, "monotonic", lambda: self.clock))
+        # Only simulated device operations may advance this clock. In particular,
+        # subprocess polling must use the real time module.
+        test.enterContext(patch.object(device, "time", self))
+        test.enterContext(patch.object(measure, "time", self))
+
+    def monotonic(self):
+        return self.clock
 
     def inventory(self):
         return {m: [device.PORT] if m == self.mode else [] for m in (device.NORMAL, device.DFU)}

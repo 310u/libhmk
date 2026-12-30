@@ -1,6 +1,6 @@
 """Typed projection of the diagnostic fields needed for offline review."""
 from scripts import scan_rate_diag as diag
-from .v6 import AGG, DETAIL, uint
+from .v6 import AGG, DETAIL, PATH_FIELDS, uint
 
 
 def numbers(keys):
@@ -43,9 +43,7 @@ FAULT = {
     "extension": {"status": STATUS, "record": {"fields": numbers(diag.MUX_FAULT_EXT_FIELDS)}},
 }
 PATH = {
-    **numbers(("count", "inclusive_valid_count", "inclusive_invalid_count", "capture_valid_count",
-               "capture_invalid_count", "max_inclusive_cycles", "max_inclusive_seq",
-               "max_capture_cycles", "max_capture_seq", "over_period_count")),
+    **numbers(PATH_FIELDS),
     "max_validity_status": enum("explicit"), "overrun_evidence": enum("measured", "unmeasured"),
 }
 EVENT = {

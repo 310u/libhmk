@@ -1,6 +1,9 @@
 """Cross-check retained Diag1 v6 maxima without reconstructing an ISR."""
 from scripts.scan_rate_diag import MUX_DIAG1_PATH_NAMES, MUX_DIAG1_POST_RECORD_NAMES
 
+PATH_FIELDS = ("count", "over_period_count", "max_inclusive_cycles", "max_inclusive_seq",
+               "inclusive_valid_count", "inclusive_invalid_count", "max_capture_cycles",
+               "max_capture_seq", "capture_valid_count", "capture_invalid_count")
 AGG = ("count", "invalid_count", "missing_count", "over_period_count",
        "max_post_a2_cycles", "max_post_a2_seq", "max_entry_to_a3_cycles", "max_entry_to_a3_seq")
 DETAIL = ("reset_id", "start_serial", "adc_seq", "inclusive_cycles", "post_a2_cycles",
@@ -14,9 +17,54 @@ def uint(value):
 
 def evidence_row(code, key, value, expected, seq=None):
     unit = "cycles" if key.endswith(("cycles", "interval")) else "count" if key.endswith("count") else None
+    if key.endswith("_seq"):
+        unit = "seq"
     return dict(file="phase.json", key="diag1.record."+key, reason=code, unit=unit,
                 value=value if type(value) is int else None,
                 threshold=expected if type(expected) is int else None, seq=seq if uint(seq) else None)
+
+
+def count_le(part, total):
+    """Use the v6 decoder's comparable-distance rule across rollover."""
+    return part <= total or (total - part) % MOD < MOD // 2
+
+
+def check_path(name, path, invalid, evidence):
+    # Pair comparison already diagnoses missing keys and non-uint32 values.
+    def conflict(field, expected=None):
+        invalid.append("A3_RAW_CONFLICT")
+        evidence.append(evidence_row("A3_RAW_CONFLICT", "diag1_paths."+name+"."+field,
+                                     path.get(field), expected, path_seq(path, field)))
+
+    count = path.get("count")
+    over = path.get("over_period_count")
+    for total in (count, path.get("inclusive_valid_count")):
+        if uint(over) and uint(total) and not count_le(over, total):
+            conflict("over_period_count", total)
+            break
+    for metric in ("inclusive", "capture"):
+        valid = path.get(metric+"_valid_count")
+        bad = path.get(metric+"_invalid_count")
+        if all(map(uint, (count, valid, bad))) and (valid + bad) % MOD != count:
+            conflict(metric+"_valid_count", (count - bad) % MOD)
+        value_key, seq_key = "max_"+metric+"_cycles", "max_"+metric+"_seq"
+        if value_key not in path or seq_key not in path:
+            continue
+        value, seq = path[value_key], path[seq_key]
+        if (value is None) != (seq is None):
+            conflict(value_key if value is None else seq_key)
+        elif value is None and uint(valid) and valid:
+            conflict(value_key)
+        # A zero valid count can still have a retained pair after rollover.
+        if metric == "inclusive" and uint(value) and uint(over) and (value >= 15552) != bool(over):
+            conflict(value_key, 15552)
+
+
+def path_seq(path, field):
+    if "capture" in field:
+        return path.get("max_capture_seq")
+    if "inclusive" in field or field == "over_period_count":
+        return path.get("max_inclusive_seq")
 
 
 def check_raw(d, issues, invalid, evidence):
@@ -27,7 +75,7 @@ def check_raw(d, issues, invalid, evidence):
     post = d.get("diag1_post_a2") or {}
     enabled = post.get("enabled")
 
-    def pair(key, obj, field, seq=None, *, masked=False, flag=False, signed=False):
+    def pair(key, obj, field, seq=None, *, masked=False, flag=False, signed=False, nullable=True):
         raw = d.get(key)
         other = obj.get(field)
         missing = key not in d or (not masked and field not in obj)
@@ -39,7 +87,7 @@ def check_raw(d, issues, invalid, evidence):
                 other = int(other)
             if signed and uint(raw) and raw >= MOD//2:
                 raw -= MOD
-            if raw is None and other is None:
+            if nullable and raw is None and other is None:
                 return
             if (type(raw) is int and type(other) is int and uint(d[key]) and raw == other
                     and (not flag or type(obj.get(field)) is bool)):
@@ -51,8 +99,10 @@ def check_raw(d, issues, invalid, evidence):
     pair("post_a2_enabled", post, "enabled", flag=True)
     for name in MUX_DIAG1_PATH_NAMES:
         path = (d.get("diag1_paths") or {}).get(name) or {}
-        for key in ("max_inclusive_cycles", "max_inclusive_seq"):
-            pair("path_"+name+"_"+key, path, key, path.get("max_inclusive_seq"))
+        for key in PATH_FIELDS:
+            pair("path_"+name+"_"+key, path, key, path_seq(path, key),
+                 nullable=key.startswith("max_"))
+        check_path(name, path, invalid, evidence)
         prefix = "post_a2_"+name+"_"
         routes = post.get("paths") or {}
         route = routes.get(name) or {}

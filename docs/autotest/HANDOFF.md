@@ -34,3 +34,15 @@ written が null の場合は書き込み成否不明で、消費済み予算は
    WAIT_MISSING と短時間の WAIT_SHORT を区別する。共有・再共有でも無効な取得は無効のまま。
 3. 比較前に2種類のハッシュと除外理由を確認する。不正な基準はゲート6で全群参考扱い。
    候補だけの形式不正は基準を無効にせず、該当行を分母から除く。旧記録に推定値を補わない。
+
+## A2 Fix3 の引継ぎ
+
+旧Fix2の単一試行ZIPは `python -m scripts.autotest analyze --session "$archive" --trial 1 --json`
+で再解析する。新しい summary.retry と元カウンタを照合する。
+実行数 / 要求数と回復数 / 実行数は比率、比較前後の old_only 件数 / 総比較数は ppm。
+要求・実行が0で総比較数が正なら、両比率の null と old_only が0件の 0.0 ppm を区別する。
+再共有時は別名のZIPを作り、測定ID・条件・判定・理由と4指標を再確認する。
+
+6経路の各10項目（件数・超過件数、InclusiveとCaptureの各最大値・seq・有効数・無効数）は
+ON/OFF共通。A3_RAW_CONFLICT は INVALID、A3_RAW_MISSING は少なくとも PARTIAL。
+ゲート6なら該当する phase.json の平坦値と構造化値を照合し、性能改善の根拠に使わない。

@@ -65,3 +65,35 @@ trial_id は整数または null。artifacts と next_actions は配列。非該
   遅延処理・A3の構造化値、snapshot.txt は定義済みの符号なし整数を保持する。
   未定義のキーや配列は除外し、不正なスカラーは null または省略とする。
   共有用 summary、comparison、handoff はこのデータから再計算する。
+
+## A2 Fix3 の経路検査と Retry
+
+phase.json の diag1.record 直下で `path_<経路>_<項目>` と `diag1_paths.<経路>.<項目>` を照合する。
+startup_ht、restart_ht、normal_fast_no、normal_detailed、primary_fault、secondary_fault が対象。
+各経路で次の10項目を検査する。
+
+- count、over_period_count
+- max_inclusive_cycles、max_inclusive_seq、inclusive_valid_count、inclusive_invalid_count
+- max_capture_cycles、max_capture_seq、capture_valid_count、capture_invalid_count
+
+uint32 のみ有効。最大値とseqは対で保持し、未測定時のみ対の null を許す。
+有効数と無効数の和は32ビット周回を含めて count と一致する必要がある。
+周回して有効数が0でも保持済みの最大値を検査する。超過件数は総数とInclusive有効数に対し
+v6の周回規則で比較し、最大Inclusiveが15552 cycles以上なら超過が必要。
+障害2経路は性能閾値の対象外。キー欠落は A3_RAW_MISSING、値・型・件数・対の矛盾は
+A3_RAW_CONFLICT。evidence の Capture 項目には Capture のseqを使う。
+Fix2で定義した簡略形式の扱いは継続する。
+
+summary.retry の以下4キーは常に浮動小数または null。Fix2の旧ZIPも analyze で再計算する。
+r は phase.retry.record、total は phase.record.total_comparisons。
+
+| キー | 計算式 | 単位 |
+|---|---|---|
+| execution_rate | r.executed / r.requested | 比率 |
+| recovery_rate | r.recovered / r.executed | 比率 |
+| pre_old_only_ppm | 1000000 × r.pre_old_only / total | ppm |
+| post_old_only_ppm | 1000000 × r.post_old_only / total | ppm |
+
+Retryの取得状態が ok でなければ全項目 null。必要なカウンタが欠測・uint32外・型不正、
+または分母0なら該当項目だけ null。分子0かつ分母正なら 0.0。
+保存された派生値は使用せず、共有用 phase.json にも転記しない。

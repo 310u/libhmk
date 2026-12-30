@@ -79,6 +79,26 @@ def check_a3(name, path, route, period, issues, invalid, limit):
                 invalid.append("A3_SEQ")
 
 
+def retry_summary(phase):
+    """Recompute ratios from the same counters for local and shared records."""
+    block = phase.get("retry")
+    block = block if isinstance(block, dict) else {}
+    record = block.get("record")
+    counters = record if isinstance(record, dict) else {}
+    total = phase.get("record", {}).get("total_comparisons")
+
+    def ratio(key, denominator, scale=1):
+        numerator = counters.get(key)
+        if (block.get("status") == "ok" and uint(numerator)
+                and uint(denominator) and denominator > 0):
+            return scale * numerator / denominator
+
+    return dict(counters, execution_rate=ratio("executed", counters.get("requested")),
+                recovery_rate=ratio("recovered", counters.get("executed")),
+                pre_old_only_ppm=ratio("pre_old_only", total, 1_000_000),
+                post_old_only_ppm=ratio("post_old_only", total, 1_000_000))
+
+
 def analyze(record):
     record = dict(record, delivery_errors=list(record["delivery_errors"]))
     out = {k: v for k, v in record.items() if k not in ("phase", "before", "after", "issues", "acquisition")}
@@ -89,7 +109,7 @@ def analyze(record):
     r = phase.get("record", {})
     config = d.get("c1_config") or {}
     post = d.get("diag1_post_a2") or {}
-    retry = phase.get("retry", {}).get("record", {})
+    retry = retry_summary(phase)
     events = d.get("diag1_events") or {}
     paths = d.get("diag1_paths") or {}
     deferred = d.get("diag1_deferred") or {}
@@ -108,13 +128,23 @@ def analyze(record):
             out["delivery_errors"].append("VERSION")
     current = d.get("current_config") or {}
     for src in [d, config, current, snap, r, *(x.get("info", {}) for x in phase.values() if isinstance(x, dict))]:
+        if not isinstance(src, dict):
+            issues.append("INCOMPLETE_PHASE")
+            continue
         if src.get("reset_id", reset) != reset:
             invalid.append("GENERATION")
     if reset is None or config.get("valid") != 1 or diag.get("status") != "ok":
         issues.append("INCOMPLETE_PHASE")
     for name in ("retry", "ext", "b13", "diag1"):
+        block = phase.get(name, {})
+        if not isinstance(block, dict):
+            issues.append("INCOMPLETE_PHASE")
+            continue
         for section in ("info", "record"):
-            part = phase.get(name, {}).get(section, {})
+            part = block.get(section, {})
+            if not isinstance(part, dict):
+                issues.append("INCOMPLETE_PHASE")
+                continue
             if part.get("snapshot_id", info.get("snapshot_id")) != info.get("snapshot_id"):
                 invalid.append("SNAPSHOT_ID")
     for fault in (before, after):
