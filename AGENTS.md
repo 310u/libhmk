@@ -83,3 +83,14 @@ Fork building Hall-effect keyboard firmware for AT32F405xx / STM32F446xx MCUs us
 - ユーザーの既存変更を上書きしない
 - git reset --hardやgit clean -fdを無断で実行しない
 - コミットは明示的に依頼された場合だけ行う
+
+## Mochiko40HE AutoTest の自律開発
+
+対象は AutoTest と、明示された範囲の C1 改善作業。開始時に次の4文書と該当する実装指示書を読み、実装先の AGENTS.md も守る。
+
+1. [DEVELOPMENT.md](docs/autotest/DEVELOPMENT.md) で実行範囲と停止条件を確認する。
+2. [PROGRESS.md](docs/autotest/PROGRESS.md) とローカルの履歴から未完了の作業を特定する。
+3. [GOALS.md](docs/autotest/GOALS.md) で検証前に合格条件を固定する。
+4. [REVIEW.md](docs/autotest/REVIEW.md) に沿って差分を再審査する。
+
+調査、再現、修正、ビルド、オフライン検証、再レビュー、引継ぎを同じ依頼内で進める。通常の失敗は原因を調べて修正する。「続き」は確認済み範囲の再開を意味する。実機操作、Gitへの記録・公開、別フェーズへの移行を自動許可しない。
