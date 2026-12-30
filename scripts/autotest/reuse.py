@@ -6,7 +6,7 @@ import re
 import shutil
 import tempfile
 
-from . import build
+from . import build, guid
 from .common import ROOT, Runner, digest, require, save
 from .records import identifier
 
@@ -45,7 +45,10 @@ def shared():
 
 
 def verify(folder, manifest, run):
+    require({"guid_mode", "ms_os_20_guid", "guid_offset"} <= manifest.keys()
+            and {"guid.json", "firmware.bin", "metadata.h"} <= manifest["files"].keys(), "REBUILD_REQUIRED")
     require(build.source(run) == manifest["source"] and manifest.get("compiled"), "SOURCE_CHANGED")
+    require(json.loads(safe(folder, "manifest.json").read_text()) == manifest, "MANIFEST_CHANGED")
     for name, expected in manifest["files"].items():
         require(digest(safe(folder, name).read_bytes()) == expected, "ARTIFACT_CHANGED")
     if manifest.get("isolation") == 1:
@@ -58,6 +61,17 @@ def verify(folder, manifest, run):
     else:
         require(build.compiled(manifest["variant"]) == manifest["compiled"], "SOURCE_CHANGED")
 
+    request = json.loads(safe(folder, "guid.json").read_text())
+    data = safe(folder, "firmware.bin").read_bytes()
+    app = build.body(data)
+    require(digest(data) == manifest["sha256"] and digest(app) == manifest["body_sha256"], "INPUT_CHANGED")
+    require(request["generated"] == manifest["setup_generated"]
+            and build.input_digest(folder/"metadata.h") == manifest["compiled"]["generated"]["include/metadata.h"],
+            "GUID_ARTIFACT_CHANGED")
+    actual = guid.provenance(app, safe(folder, "metadata.h"), request)
+    require(all(manifest[k] == v for k, v in actual.items()), "GUID_PROVENANCE")
+    return actual
+
 
 def copy_artifacts(source, folder, manifest):
     for name, expected in manifest["files"].items():
@@ -67,7 +81,7 @@ def copy_artifacts(source, folder, manifest):
                     and json.loads(path.read_text()) == manifest["variant"], "VARIANT")
             continue
         require(re.fullmatch(r"(?:[0-9]+\.(?:argv|log|json)|firmware\.(?:bin|elf)|elf\.raw|"
-                             r"platformio\.ini|metadata\.h|board_def\.h|rgb_coords\.h|at32f405xc\.ld|workspace/.+)", name),
+                             r"guid\.json|platformio\.ini|metadata\.h|board_def\.h|rgb_coords\.h|at32f405xc\.ld|workspace/.+)", name),
                 "UNEXPECTED_ARTIFACT")
         dest = folder/name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -83,6 +97,7 @@ def reuse(source, folder, variant):
     manifest = json.loads(safe(source, "manifest.json").read_text())
     require(manifest.get("isolation") == 1 and manifest["compiled"]["version"] == 2,
             "REBUILD_REQUIRED")
+    require("guid.json" in manifest["files"] and "guid_mode" in manifest, "REBUILD_REQUIRED")
     require(manifest["variant"] == variant and manifest["compiled"]["env"] == build.target(variant),
             "VARIANT")
     require(CHECKS == manifest["checks"].keys() and all(type(v) is int and v == 0
@@ -96,6 +111,9 @@ def reuse(source, folder, variant):
             continue
         plan = json.loads(safe(source.parent, item.name).read_text())
         if (identifier(plan) == item.stem and plan.get("manifest") == identifier(manifest)
+                and plan.get("variant") == variant and plan.get("blocked") == []
+                and plan.get("guid_mode") == manifest["guid_mode"]
+                and plan.get("ms_os_20_guid") == manifest["ms_os_20_guid"]
                 and plan["trial_id"] == int(source.name[-4:]) and plan["settings"] == session
                 and plan["sha256"] == manifest["sha256"] and plan["body_sha256"] == manifest["body_sha256"]):
             trusted = True
@@ -103,10 +121,10 @@ def reuse(source, folder, variant):
     require(trusted, "NO_VERIFIED_PLAN")
     audit = Path(tempfile.mkdtemp(dir=folder, prefix="reuse-"))
     run = Runner(audit)
-    verify(source, manifest, run)
+    provenance = verify(source, manifest, run)
     for name in ("firmware.elf", "firmware.bin", "platformio.ini"):
         shutil.copyfile(source/name, audit/name)
-    info = build.inspect(audit, variant, run)
+    info = build.inspect(audit, variant, run) | provenance
     require(all(manifest[k] == v for k,v in info.items()), "ARTIFACT_CHANGED")
     copy_artifacts(source, folder, manifest)
     verify(folder, manifest, run)

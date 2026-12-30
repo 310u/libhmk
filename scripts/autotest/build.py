@@ -7,6 +7,7 @@ import struct
 import sys
 import zlib
 
+from . import guid
 from .common import ROOT, Runner, Stop, digest, require, save
 
 BASE = 0x08000000
@@ -199,7 +200,7 @@ def target(variant):
     return ENV + ("_post_a2" if variant == "on" else "")
 
 
-def build(folder, variant):
+def build(folder, variant, requested=None):
     from .reuse import isolate, shared
     audit = Runner(folder, 4)
     before = source(audit)
@@ -209,7 +210,32 @@ def build(folder, variant):
     run = Runner(folder, 4, cwd=work)
     env = target(variant)
     output = work / ".pio/build" / env
+    with guid.generation(work, KB, requested):
+        request = compile_firmware(work, env, output, requested, audit, before, run)
+        actual, checks = collect(folder, variant, work, output, request, run)
+    setup_inputs = request["generated"]
+    info = inspect(folder, variant, run)
+    app = body((folder/"firmware.bin").read_bytes())
+    info.update(guid.provenance(app, folder/"metadata.h", request))
+    require(input_digest(folder/"metadata.h") == actual["generated"]["include/metadata.h"],
+            "GUID_ARTIFACT_CHANGED", 4)
+    require(actual == compiled(variant, work), "SOURCE_CHANGED")
+    require(before == source(audit), "SOURCE_CHANGED")
+    require(original == shared(), "SOURCE_CHANGED")
+    files = [p for p in folder.iterdir() if p.is_file()]
+    files += [work/name for name in set(actual["dependencies"]) | set(_GENERATED) | {_LINKER}]
+    files += [p for p in (output/"src").rglob("*") if p.suffix in (".i", ".ii", ".o")]
+    hashes = {p.relative_to(folder).as_posix(): input_digest(p) for p in files}
+    save(folder/"manifest.json", dict(variant=variant, isolation=1, shared=original, source=before, checks=checks,
+                                      compiled=actual, setup_generated=setup_inputs,
+                                      files=hashes, **info))
+    return info, checks
+
+
+def compile_firmware(work, env, output, requested, audit, before, run):
     run(sys.executable, "setup.py", "-k", KB, env=dict(os.environ, LIBHMK_STACK_USAGE="1"))
+    setup = guid.header(work/"include/metadata.h")
+    require(requested is None or setup == requested, "GUID_SETUP_MISMATCH", 4)
     setup_inputs = generated(work)
     require(before == source(audit), "SOURCE_CHANGED")
     run("pio", "--version")
@@ -217,6 +243,14 @@ def build(folder, variant):
     run("pio", "run", "-e", env, "-t", "clean", timeout=180)
     require(not (output / "firmware.bin").exists(), "STALE", 4)
     run("pio", "run", "-e", env, "-v", timeout=600)
+    final = guid.header(work/"include/metadata.h")
+    require(requested is None or final == requested, "GUID_FINAL_MISMATCH", 4)
+    return dict(requested=requested, setup=setup, generated=setup_inputs)
+
+
+def collect(folder, variant, work, output, request, run):
+    save(folder/"guid.json", request)
+    setup_inputs = request["generated"]
     actual = compiled(variant, work)
     # The PlatformIO pre-scripts regenerate metadata (including its GUID) and RGB.
     for name in ("platformio.ini", _GENERATED[-1]):
@@ -233,15 +267,4 @@ def build(folder, variant):
                                ("summarize_stack_usage", "--build-dir", output)):
         checks[script] = run(sys.executable, f"scripts/{script}.py", "--keyboard", KB,
                              flag, path, check=False)[0]
-    info = inspect(folder, variant, run)
-    require(actual == compiled(variant, work), "SOURCE_CHANGED")
-    require(before == source(audit), "SOURCE_CHANGED")
-    require(original == shared(), "SOURCE_CHANGED")
-    files = [p for p in folder.iterdir() if p.is_file()]
-    files += [work/name for name in set(actual["dependencies"]) | set(_GENERATED) | {_LINKER}]
-    files += [p for p in (output/"src").rglob("*") if p.suffix in (".i", ".ii", ".o")]
-    hashes = {p.relative_to(folder).as_posix(): input_digest(p) for p in files}
-    save(folder/"manifest.json", dict(variant=variant, isolation=1, shared=original, source=before, checks=checks,
-                                      compiled=actual, setup_generated=setup_inputs,
-                                      files=hashes, **info))
-    return info, checks
+    return actual, checks

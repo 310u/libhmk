@@ -30,6 +30,11 @@ import utils
 from keyboard_metadata import build_keyboard_metadata
 from uuid import uuid4
 
+if __package__:
+    from . import ms_os_20
+else:  # PlatformIO loads the extra script with scripts/ on sys.path.
+    import ms_os_20
+
 METADATA_TEMPLATE = """#pragma once
 
 #include "common.h"
@@ -45,9 +50,8 @@ METADATA_TEMPLATE = """#pragma once
 """
 
 
-def ms_os_20_guid_def():
-    uuid = uuid4().hex.upper()
-    guid = f"{{{uuid[:8]}-{uuid[8:12]}-{uuid[12:16]}-{uuid[16:20]}-{uuid[20:]}}}"
+def ms_os_20_guid_def(guid=None):
+    guid = ms_os_20.normalize(str(uuid4()) if guid is None else guid)
     guid_array = [f"U16_TO_U8S_LE('{x}')" for x in guid] + ["U16_TO_U8S_LE('\\0')"] * 2
 
     return utils.to_slice_def("MS_OS_20_GUID", guid_array)
@@ -65,9 +69,9 @@ def keyboard_metadata_def(kb_json, driver, diagnostic_capabilities=None):
     return utils.to_slice_def("KEYBOARD_METADATA", compressed)
 
 
-def render_metadata(kb_json, driver, diagnostic_capabilities=None):
+def render_metadata(kb_json, driver, diagnostic_capabilities=None, *, guid=None):
     return METADATA_TEMPLATE.format(
-        ms_os_20_guid=ms_os_20_guid_def(),
+        ms_os_20_guid=ms_os_20_guid_def(guid),
         keyboard_metadata=keyboard_metadata_def(
             kb_json, driver, diagnostic_capabilities=diagnostic_capabilities
         ),
@@ -88,9 +92,10 @@ def write_metadata(keyboard, diag_channel_identity=False, diag_runtime=False):
             "supportsWalkingKeyTest": True,
         }
 
+    guid = ms_os_20.workspace_guid(keyboard)
     with open(os.path.join("include", "metadata.h"), "w") as f:
         f.write(
             render_metadata(
-                kb_json, driver, diagnostic_capabilities=diagnostic_capabilities
+                kb_json, driver, diagnostic_capabilities=diagnostic_capabilities, guid=guid
             )
         )

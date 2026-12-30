@@ -132,7 +132,6 @@ class Isolated(a1.CommandCase):
         import shutil
         work = self.trial/"workspace"
         shutil.copytree(self.repo, work)
-        (work/"include/metadata.h").write_text("off")
         (self.repo/"include/metadata.h").write_text("on")
         with patch.object(reuse, "ROOT", self.repo):
             self.manifest.update(isolation=1, shared=reuse.shared(), compiled=build.compiled("off", work))

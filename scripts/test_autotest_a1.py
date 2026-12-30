@@ -14,8 +14,16 @@ ROW = ('Found DFU: [2e3c:df11] ver=0200, devnum=9, cfg=1, path="1-4", '
 WARNING = 'Upload done.\nSubmitting leave request...\ndfu-util: Error during download get_status\n'
 
 
-def firmware(size=131172, fill=b'x'):
-    prefix = struct.pack("<II", 0x200197fc, build.BASE+9).ljust(size, fill)
+GUID = "{12345678-ABCD-0000-0000-ABCDEF012345}"
+
+
+def descriptor(guid=GUID):
+    return (struct.pack("<4H", 132, 4, 7, 42) + "DeviceInterfaceGUIDs\0".encode("utf-16le")
+            + struct.pack("<H", 80) + (guid+"\0\0").encode("utf-16le"))
+
+
+def firmware(size=131172, fill=b'x', guid=GUID):
+    prefix = (struct.pack("<II", 0x200197fc, build.BASE+9) + descriptor(guid)).ljust(size, fill)
     raw = prefix + bytes.fromhex("ffff11df3c2e000155464410")
     return raw + struct.pack("<I", ~zlib.crc32(raw) & 0xffffffff)
 

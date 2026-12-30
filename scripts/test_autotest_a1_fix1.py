@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import test_autotest_a1 as base
+from scripts.generate_metadata import ms_os_20_guid_def
 from scripts.autotest import __main__ as cli, build, common, device, dfu, measure
 
 FIX = Path(__file__).parent / "fixtures/autotest_a1"
@@ -295,6 +296,11 @@ class CommandCase(RepoCase):
             file = self.repo/name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text("generated")
+        header = ms_os_20_guid_def(base.GUID)
+        (self.repo/"include/metadata.h").write_text(header)
+        (self.trial/"metadata.h").write_text(header)
+        setup = build.generated(self.repo)
+        common.save(self.trial/"guid.json", dict(requested=base.GUID, setup=base.GUID, generated=setup))
         obj = self.repo/".pio/build"/build.ENV/"src/new.o"
         obj.parent.mkdir(parents=True)
         obj.touch()
@@ -302,7 +308,9 @@ class CommandCase(RepoCase):
         self.stream.write_text(''.join(f'# 1 "{name}"\n' for name in
                                        ("src/new.c", *build._GENERATED[1:])))
         self.manifest = dict(variant="off", compiled=build.compiled("off"), source=build.source(self.runner), checks={"test": 0},
-                             files={}, sha256=common.digest(self.hw.data),
+                             guid_mode="explicit", ms_os_20_guid=base.GUID, guid_offset=60, setup_generated=setup,
+                             files={name:build.input_digest(self.trial/name) for name in
+                                    ("guid.json", "metadata.h", "firmware.bin")}, sha256=common.digest(self.hw.data),
                              body_sha256=common.digest(self.hw.data[:-16]))
         self.write_manifest()
 

@@ -182,3 +182,23 @@ ON・OFFともに通常4経路と障害2経路で、件数、周期超過件数�
 Retryは保存された元カウンタから、実行数 / 要求数、回復数 / 実行数を比率で、
 比較前後それぞれの old_only 件数 / 総比較数を ppm で再計算する。
 分母0や欠測では null、分母が正で分子0なら 0.0。旧ZIPの再取得は不要。
+
+### Microsoft OS 2.0 GUID を指定して再現する
+
+新規 build の off / on だけで使用できる。以下は新規セッションを使う fish の例。
+
+```fish
+set root (mktemp -d)/session
+python -m scripts.autotest init --session "$root" --port 1-4 --max-trials 3 --max-writes 0
+and python -m scripts.autotest build --session "$root" --variant off --ms-os-20-guid '{12345678-ABCD-0000-0000-ABCDEF012345}'
+and python -m scripts.autotest plan --session "$root" --variant off --no-write --repeat 3
+```
+
+ASCII 十六進 8-4-4-4-12 桁。大小文字を受け付け、外側の波括弧は対で省略可能。
+空白、改行、短縮オプション、重複、--reuse-build との併用は試行確保前に終了 2。
+通常の setup / PIO と指定省略時は従来通り生成ごとに uuid4() を呼ぶ。
+指定時だけ隔離 workspace に .autotest-ms-os-20.json を一時作成する。
+setup.py と PlatformIO pre-script が共通の write_metadata で作業場所、絶対パス、
+キーボードを照合する。環境変数は使わず、例外終了時も finally で設定を取り除く。
+指定値の消失・改変や生成結果の不一致では終了 4 となり成功 manifest を作らない。
+再利用条件と照合方法は [JSON](JSON.md) と [HANDOFF](HANDOFF.md) を参照。

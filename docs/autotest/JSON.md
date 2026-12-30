@@ -97,3 +97,16 @@ r は phase.retry.record、total は phase.record.total_comparisons。
 Retryの取得状態が ok でなければ全項目 null。必要なカウンタが欠測・uint32外・型不正、
 または分母0なら該当項目だけ null。分子0かつ分母正なら 0.0。
 保存された派生値は使用せず、共有用 phase.json にも転記しない。
+
+### GUID の来歴
+
+build 出力と manifest の guid_mode は explicit または random。ms_os_20_guid は
+最終本体の DeviceInterfaceGUIDs から読んだ大文字・波括弧付き38文字。
+guid_offset は本体先頭から数えた UTF-16LE 文字列のバイト位置。
+guid.json は requested（省略時 null）、setup（事前生成値）、generated（生成ファイルのハッシュ）を記録し、
+manifest.files の照合対象とする。random の setup と最終値は異なり得る。
+plan は方式・実効値と manifest 識別子を含み plan_id に結び付く。
+run、反復コピー、再利用でも本体、ヘッダ、来歴を再照合する。
+--reuse-build は元の検証済み plan、同一ソース・variant、全検査成功を要求し方式と実効値を引き継ぐ。
+旧ログは解析できる。来歴のない旧成果物は REBUILD_REQUIRED のため新規 build を行う。
+共有 ZIP の許可リストにはローカル設定や guid.json を追加しない。

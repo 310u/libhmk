@@ -9,6 +9,7 @@ import sys
 import tempfile
 import uuid
 
+from scripts.ms_os_20 import normalize as normalize_guid
 from .conditions import FIELDS, normalize
 from . import build, device, reuse, session
 from .common import ROOT, Runner, Stop, digest, require, save
@@ -50,7 +51,9 @@ def parse():
             for field in FIELDS:
                 sub.add_argument("--"+field, action="append")
         if name == "build":
-            sub.add_argument("--reuse-build", type=Path)
+            source = sub.add_mutually_exclusive_group()
+            source.add_argument("--reuse-build", type=Path)
+            source.add_argument("--ms-os-20-guid", type=normalize_guid, action="append")
         if name == "measure":
             sub.add_argument("--startup", choices=["already_running"], required=True)
             sub.add_argument("--execute", action="store_true")
@@ -66,6 +69,9 @@ def parse():
             sub.add_argument("--execute", action="store_true")
             sub.add_argument("--allow-flash", action="store_true")
     args = parser.parse_args()
+    if args.command == "build" and args.ms_os_20_guid:
+        require(len(args.ms_os_20_guid) == 1, "DUPLICATE_GUID", 2)
+        args.ms_os_20_guid = args.ms_os_20_guid[0]
     if args.command in ("plan", "measure"):
         values = {k: getattr(args, k) for k in FIELDS if getattr(args, k)}
         require(all(len(v) == 1 for v in values.values()), "DUPLICATE_CONDITION", 2)
@@ -171,7 +177,7 @@ def process(args, out):
                 if args.reuse_build:
                     info, checks = reuse.reuse(args.reuse_build, folder, args.variant)
                 else:
-                    info, checks = build.build(folder, args.variant)
+                    info, checks = build.build(folder, args.variant, args.ms_os_20_guid)
             out.update(info, checks=checks, next_actions=["PLAN"])
             require(not any(checks.values()), "BUILD_CHECK_FAILED", 4)
             return
@@ -235,6 +241,7 @@ def process(args, out):
         if remaining <= 0 and not args.no_write:
             blocks.append("WRITE_LIMIT")
         plan = dict(settings=settings, trial_id=out["trial_id"], variant=manifest["variant"],
+                    guid_mode=manifest["guid_mode"], ms_os_20_guid=manifest["ms_os_20_guid"],
                     manifest=identifier(manifest), sha256=manifest["sha256"],
                     body_sha256=manifest["body_sha256"], recovery=recovery,
                     recovery_sha256=digest(known) if recovery else None,
