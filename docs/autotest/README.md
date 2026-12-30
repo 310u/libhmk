@@ -238,3 +238,11 @@ python -m scripts.autotest loop replay $inputs --output "$work/report" --json
 ```
 
 [JSON契約](JSON.md) と [引継ぎ](HANDOFF.md) も参照。
+
+### A3 Fix1 の比較条件
+
+現行の時間指標7種はすべて unit=cycles、direction=lower。
+正の整数 minimum と非負整数の許容値を登録する。higher、未知の指標、真偽値の代用は
+propose で終了2。prepare、run、新規 evaluate でも保存済み仮説を照合する。
+改善は parent に対して要求し、性能違反と非退行は baseline と parent の両方で検査する。
+再生は参考評価のみ。通常再生は成功時0、測定が成立した性能FAILは --gate で7。

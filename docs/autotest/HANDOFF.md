@@ -84,3 +84,11 @@ run --session "$root" --plan-id "$pid" --no-write で DRY_RUN まで確認する
 python -m unittest scripts.test_autotest_a3.RoundTrip.test_complete -v
 python -m unittest discover -s scripts -p 'test_autotest_a3*.py' -v
 ```
+
+### A3 Fix1 の旧判定確認
+
+旧規則の decision.json は変更しない。旧結果の evaluate は historical に過去の結果を
+残し、今回の判断を LEGACY_RULE / HOLD とする。旧 ACCEPT を親にする操作は
+REASSESS_PARENT で停止する。新規採用には規則2での再評価が必要。
+引継ぎ時には performance_groups、violations、table の両群の測定IDと欠測、
+retry_by_boot を確認する。参考所見の IMPROVED で採用先は更新されない。

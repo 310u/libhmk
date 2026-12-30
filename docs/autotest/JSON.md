@@ -146,3 +146,26 @@ comparison は元の A2 比較。recorded_only、unknown、起動条件差は参
 decision.json は固定基準と採用版への差、試行ID、単位、許容値と根拠を保存。
 STOP、HOLD、REJECT を優先。中央値目標と非退行を満たしても性能FAIL残存時は
 IMPROVED にとどめ、全件PASSかつ根拠十分な ACCEPT だけ参照を更新する。
+
+### A3 Fix1 判定規則 2
+
+rule_version=2 は判定規則の版。CLI の schema_version は1を維持する。
+performance_groups は baseline、parent、candidate 別に全起動を分母として
+passed / failed、boots（IDごとの理由集合）、by_reason（件数・分母・率）を記録する。
+violations は各基準に対する NEW、INCREASED、CONTINUED、DECREASED、RESOLVED。
+同一起動の重複理由は1件。比較可能な場合、FAIL率上昇と理由の新規発生・増加は
+対象外経路でも REJECT。理由欠落や矛盾は HOLD。既知FAIL継続時の上限は IMPROVED。
+
+groups と table は経路・指標ごとに variant、条件の識別子、固有の seq、primary seq、
+起動全体の Retry 内訳で分ける。inclusive / capture / post A2 / entry to A3 は
+それぞれ max_seq / capture_seq / post_seq / a3_seq を使う。core、other_post、
+next_entry_interval は同じ最大 inclusive イベントの世代・adc_seq を照合する。
+未観測値と seq=0 を区別し、各必須層で両群3起動以上を要求する。
+table の before / after は count、missing、ids、median、max を含む。
+absolute と worst_delta は候補から基準を引いた中央値差と最大値差で、負が短縮を示す。
+
+retry_by_boot は A2 の元カウンタを保持する。requested、executed、attempts、
+recovered、unresolved、見送り6分類、未解決6分類、回復3分類を検算する。
+skipped_other が正なら skipped_other_detail も必須。起動単位の分類を個々の
+イベント原因と断定しない。欠測・矛盾や層の片側欠落は HOLD。
+Markdown の A3 evidence は同じ判定データから生成する。

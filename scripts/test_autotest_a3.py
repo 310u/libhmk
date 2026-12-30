@@ -179,16 +179,29 @@ class Execution(a2.RepeatHarness):
 from scripts.autotest import evaluation as ev
 
 
+def zero_retry():
+    keys = ("requested executed attempts recovered unresolved skipped_global skipped_not_reobservable "
+            "skipped_stable skipped_cap skipped_deadline_before_start skipped_other unresolved_global "
+            "unresolved_deadline_during unresolved_deadline_next_start unresolved_stable_reject "
+            "unresolved_cap unresolved_other recovered_normal recovered_one_step recovered_step0")
+    return dict.fromkeys(keys.split(), 0) | {"skipped_other_detail": None}
+
+
 def cohort(value=100, prefix="base"):
     result = []
     for i in range(3):
         routes = {k:dict(count=0) for k in ca.ROUTES}
-        routes["normal_detailed"] = dict(count=1,max_seq=2,max_inclusive=value,max_capture=0)
+        routes["normal_detailed"] = dict(count=1,max_seq=2,capture_seq=2,max_inclusive=value,max_capture=0,detail={})
         result.append(dict(measurement_id=prefix+str(i),delivery="PASS",measurement="VALID",
-                           performance="PASS",conditions=dict(startup="dfu_leave",rgb="static"),
+                           performance="PASS",conditions=dict(startup="dfu_leave",rgb="static",cable="usb01",
+                           idle="yes",hmkconf="closed",variant="off",port="1-4",version=6,wait=30,
+                           guid=example()[0]["guid"],toolchain="test",flags="test",build_kind="local",
+                           build_fingerprint="b"*64,period=15552,period_n=1944,compare_k=540,adc_hz=27000000,
+                           hclk_hz=216000000,tmr2_hz=216000000,requested_delay_us=1,delay=1),
                            verification="verified",publications=5,rejected=0,fallback=0,c1_active=True,
                            usb_unknown=0,deferred=dict(complete=True,dropped_count=0,pending_count=0,
-                           budget_exhausted_count=0),metrics=dict(primary_seq=None,overlap=0),retry={},
+                           budget_exhausted_count=0),metrics=dict(primary_seq=None,overlap=0),retry=zero_retry(),
+                           reason_codes={"performance":[]},variant="off",generation=[0,1],
                            paths=routes))
     return result
 
@@ -227,7 +240,9 @@ class Evaluation(unittest.TestCase):
     def test_hold(self):
         rows = cohort(80)
         rows[0]["performance"]="FAIL"
-        self.assertEqual(self.judge(rows)["decision"],"IMPROVED")
+        self.assertEqual(self.judge(rows)["decision"],"HOLD")
+        rows[0]["reason_codes"]["performance"]=["FIRST_FAULT"]
+        self.assertEqual(self.judge(rows)["decision"],"REJECT")
         rows[0]["conditions"]["rgb"]="unknown"
         self.assertEqual(self.judge(rows)["decision"],"HOLD")
         rows = cohort(80)
@@ -541,6 +556,7 @@ class Validation(unittest.TestCase):
         base=cohort()
         for r in base:
             r["performance"]="FAIL"
+            r["reason_codes"]["performance"]=["FIRST_FAULT"]
             r["metrics"]["primary_seq"]=3
             r["paths"]["primary_fault"]={"count":1}
         result=ev.decide(base,base,cohort(80,"new"),example()[1])

@@ -3,7 +3,7 @@ from contextvars import ContextVar
 import math
 import time
 
-from . import planning
+from . import candidate, planning
 from .campaign import load
 from .common import Stop, require
 from .records import identifier
@@ -70,6 +70,7 @@ def run(c,pid,execute=False,mode=None,broker=None):
     s = c.state
     require(s["state"] == "PLANNED" and pid == s["plan_id"],"STALE_PLAN",8)
     c.guard()
+    candidate.check_saved(c)
     plan = load(c.folder/"plan.json")
     require(identifier(plan) == pid and plan["remaining"] == s["remaining"] and
             plan["candidate_id"] == s["candidate_id"] and plan["config"] == c.config,"INVALID_PLAN",8)

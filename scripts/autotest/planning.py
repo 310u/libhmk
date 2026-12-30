@@ -53,6 +53,7 @@ def prepare(c, flash, proceed):
     c.guard()
     s,p = c.state,c.policy
     require(s["state"] == "PROPOSED", "NOT_PROPOSED",8)
+    candidate.check_saved(c)
     n = s["hypothesis"]["boots"]
     require(n <= s["remaining"]["boots"] and int(flash) <= s["remaining"]["writes"], "BUDGET",8)
     require(not flash or s["recovery_image"], "RECOVERY_REQUIRED")

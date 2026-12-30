@@ -1,15 +1,24 @@
 """Boot-level observations. Never subtract independent maxima."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+import json
+import re
 from pathlib import Path
 
 from . import compare, guid
 from .analyze import analyze
-from .candidate import ROUTES, METRICS
+from .candidate import ROUTES, METRICS, RULE_VERSION, validate_hypothesis, check_saved
+from .v6 import uint
 from .campaign import external, load
-from .common import digest, require, save
+from .common import Stop, digest, require, save
 from .records import identifier, read_trials
 
-RETRY = ("requested","executed","recovered","skipped_deadline_before_start","unresolved_deadline_during")
+SKIPPED = tuple("skipped_"+k for k in ("global", "not_reobservable", "stable", "cap",
+                                          "deadline_before_start", "other"))
+UNRESOLVED = tuple("unresolved_"+k for k in ("global", "deadline_during", "deadline_next_start",
+                                                "stable_reject", "cap", "other"))
+RECOVERED = ("recovered_normal", "recovered_one_step", "recovered_step0")
+RETRY = ("requested", "executed", "recovered", "attempts", "unresolved") + SKIPPED + UNRESOLVED + RECOVERED
+RETRY_FIELDS = RETRY + ("skipped_other_detail",)
 
 
 def difference(a,b):
@@ -41,7 +50,7 @@ def boot(s):
     prev = event(s["previous"],s["period_cycles"],{})
     primary = s["primary"]
     snap = s["snapshot"]
-    retry = {k:s["retry"].get(k) for k in RETRY}
+    retry = {k:s["retry"].get(k) for k in RETRY_FIELDS}
     routes = {}
     for name in ROUTES:
         path = s["paths"].get(name) or {}
@@ -75,7 +84,8 @@ def boot(s):
     return dict(**result,metrics=metrics,previous=prev,primary=primary,paths=routes,retry=retry,
                 publications=snap.get("published_generations"),rejected=snap.get("rejected_frames"),
                 fallback=snap.get("fallback_count"),conditions=conditions,
-                generation=[prev.get("reset_id"),prev.get("start_serial")])
+                retry_issues=retry_issues(retry),
+                generation=[s["c1_config"].get(k) for k in ("reset_id", "start_serial")])
 
 
 def provenance(path,s):
@@ -102,31 +112,198 @@ def provenance(path,s):
              toolchain=identifier(versions) if len(versions)>=2 else None)
 
 
-def groups(rows):
+def retry_issues(values):
+    errors = []
+    if not isinstance(values, dict) or any(not uint(values.get(k)) for k in RETRY):
+        return ["RETRY_COUNTER"]
+    if (values["skipped_other"] or values.get("skipped_other_detail") is not None) and not uint(
+            values.get("skipped_other_detail")):
+        errors.append("RETRY_DETAIL")
+    executed = values["executed"]
+    if values["requested"] != executed + sum(values[k] for k in SKIPPED):
+        errors.append("RETRY_REQUESTED")
+    if executed != values["recovered"] + values["unresolved"]:
+        errors.append("RETRY_EXECUTED")
+    for name, parts in (("unresolved", UNRESOLVED), ("recovered", RECOVERED)):
+        if values[name] != sum(values[k] for k in parts):
+            errors.append("RETRY_"+name.upper())
+    if not executed <= values["attempts"] <= 2*executed:
+        errors.append("RETRY_ATTEMPTS")
+    return errors
+
+
+def retry_key(row):
+    values = row["retry"]
+    return tuple(values[k] for k in RETRY) + (
+        values.get("skipped_other_detail") if values["skipped_other"] else None,)
+
+
+def sample(row, path, field):
+    spec = METRICS[field]
+    route = row["paths"][path]
+    if not uint(route.get("count")) or not route["count"]:
+        return None, None, "UNOBSERVED"
+    src = route
+    if spec.seq == "adc_seq":
+        src = route.get("detail") or {}
+        generation = [src.get("reset_id"), src.get("start_serial")]
+        if (not all(map(uint, generation)) or generation != row.get("generation")
+                or src.get("path") != path or not uint(route.get("max_seq"))
+                or src.get("adc_seq") != route["max_seq"]
+                or src.get("inclusive_cycles") != route.get("max_inclusive")):
+            return None, None, "DETAIL_GENERATION"
+        if field == "next_entry_interval" and src.get("next_state") != 1:
+            return None, src.get("adc_seq"), "NEXT_ENTRY"
+    if spec.seq in ("post_seq", "a3_seq") and row.get("variant") != "on":
+        return None, None, "OFF_UNMEASURED"
+    seq = src.get(spec.seq)
+    if not uint(seq):
+        return None, None, "MISSING_SEQ"
+    value = src.get(spec.value)
+    return (value, seq, None) if uint(value) else (None, seq, "MISSING_VALUE")
+
+
+def split(rows, path, field):
+    """Each metric owns its sequence. Firmware identity is separated by the caller."""
     strata = defaultdict(list)
-    for r in rows:
+    for r in sorted(rows, key=lambda x: x["measurement_id"]):
+        value, seq, issue = sample(r, path, field)
+        errors = retry_issues(r.get("retry"))
+        classification = None if errors else retry_key(r)
+        if issue:
+            errors.append(issue)
         if r["measurement"] != "VALID":
-            continue
-        for path,route in r["paths"].items():
-            if route["count"]:
-                key = (r["variant"],r["body_sha256"],identifier(r["conditions"]),path,route["max_seq"],
-                       r["metrics"]["primary_seq"],*[r["retry"].get(k) for k in RETRY])
-                strata[key].append(r)
+            errors.append("INVALID_MEASUREMENT")
+        key = (r["variant"], identifier(r["conditions"]), path, field, seq,
+               r["metrics"]["primary_seq"], classification)
+        strata[key].append((r["measurement_id"], None if errors else value, errors))
+    return strata
+
+
+def describe(key):
+    variant, conditions, path, field, seq, primary, retry = key
+    spec = METRICS[field]
+    return dict(variant=variant, path=path, field=field, seq=seq, unit=spec.unit,
+                source="phase.json", direction=spec.direction,
+                value_key=spec.value, seq_key=spec.seq,
+                stratum=dict(variant=variant, path=path, field=field, conditions=conditions,
+                             primary_seq=primary, seq=seq,
+                             retry=dict(zip(RETRY_FIELDS, retry)) if retry else None))
+
+
+def summarize(items):
+    return dict(**compare.stats([v for _,v,_ in items]), ids=[mid for mid,_,_ in items],
+                reasons=sorted({err for _,_,issues in items for err in issues}))
+
+
+def groups(rows):
+    images = defaultdict(list)
+    for r in rows:
+        if r["measurement"] == "VALID":
+            images[r["body_sha256"]].append(r)
     output = []
-    for key,items in sorted(strata.items(),key=lambda x:str(x[0])):
-        path = key[3]
-        output.append(dict(stratum=list(key),ids=[x["measurement_id"] for x in items],
-            stats={k:compare.stats([metric(x,path,k) for x in items]) for k in sorted(METRICS)}))
+    for image, boots in sorted(images.items(), key=lambda pair: str(pair[0])):
+        for path in ROUTES:
+            if not any(r["paths"][path]["count"] for r in boots):
+                continue
+            for field in sorted(METRICS):
+                for key, items in sorted(split(boots, path, field).items(), key=lambda x: str(x[0])):
+                    stats = summarize(items)
+                    output.append(dict(**describe(key), body_sha256=image, stats=stats,
+                                       ids=stats["ids"], reasons=stats["reasons"]))
     return output
 
 
-def metric(row,path,key):
-    item = row["paths"][path]
-    if key in ("post_a2_cycles","entry_to_a3_cycles"):
-        return item.get("max_post" if key=="post_a2_cycles" else "max_a3")
-    if key in ("inclusive_cycles","capture_cycles"):
-        return item["max_"+key[:-7]]
-    return item["detail"].get(key)
+def performance(rows):
+    boot_codes, counts, invalid = {}, Counter(), []
+    for row in rows:
+        mid = row["measurement_id"]
+        reasons = row.get("reason_codes")
+        codes = reasons.get("performance") if isinstance(reasons, dict) else None
+        if not isinstance(codes, list) or not all(
+                isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*", k)
+                for k in codes):
+            invalid.append(mid)
+            boot_codes[mid] = None
+            continue
+        if row["performance"] not in ("PASS","FAIL") or bool(codes) != (row["performance"] == "FAIL"):
+            invalid.append(mid)
+        boot_codes[mid] = sorted(set(codes))
+        counts.update(boot_codes[mid])
+    total = len(rows)
+
+    def rate(count):
+        return dict(count=count, denominator=total, rate=count/total if total else None)
+
+    return dict(total=total, passed=rate(sum(r["performance"] == "PASS" for r in rows)),
+                failed=rate(sum(r["performance"] == "FAIL" for r in rows)),
+                by_reason={k:rate(counts[k]) for k in sorted(counts)}, boots=boot_codes,
+                invalid=sorted(invalid))
+
+
+def performance_changes(before, after, bad):
+    changes = {}
+    if before["invalid"] or after["invalid"] or not before["total"] or not after["total"]:
+        return changes
+    n, m = before["total"], after["total"]
+    if before["failed"]["count"]*m < after["failed"]["count"]*n:
+        bad.add("FAIL_RATE")
+    for code in sorted(before["by_reason"].keys() | after["by_reason"].keys()):
+        a = before["by_reason"].get(code, {}).get("count", 0)
+        b = after["by_reason"].get(code, {}).get("count", 0)
+        if not a:
+            changes[code] = "NEW"
+            bad.add("NEW_VIOLATION")
+        elif not b:
+            changes[code] = "RESOLVED"
+        elif a*m < b*n:
+            changes[code] = "INCREASED"
+            bad.add("VIOLATION_RATE")
+        else:
+            changes[code] = "DECREASED" if a*m > b*n else "CONTINUED"
+    return changes
+
+
+def compare_layers(label, ref, new, h, hold, bad, hits, table):
+    for path in h["paths"]:
+        for field in sorted({h["metric"], *h["non_regression"]}):
+            a, b = split(ref, path, field), split(new, path, field)
+            if {k[-1] for k in a} != {k[-1] for k in b}:
+                hold.add("RETRY_STRATA")
+            for key in sorted(a.keys() | b.keys(), key=str):
+                x, y = summarize(a.get(key, [])), summarize(b.get(key, []))
+                reasons = set(x["reasons"] + y["reasons"])
+                if key not in a or key not in b:
+                    reasons.add("STRATA")
+                if min(x["count"], y["count"]) < 3 or x["missing"] or y["missing"]:
+                    reasons.add("MISSING")
+                delta = loss = None
+                tolerance = h["non_regression"].get(field, h["tolerance"])
+                if field == h["metric"]:
+                    tolerance = min(tolerance, h["tolerance"])
+                if reasons:
+                    hold.update(reasons)
+                else:
+                    delta = y["median"] - x["median"]
+                    loss = y["max"] - x["max"]
+                    if max(loss, delta) > tolerance:
+                        reasons.add("REGRESSION_"+field)
+                        bad.update(reasons)
+                    if field == h["metric"] and label == "parent":
+                        hit = -delta >= h["minimum"]
+                        hits.append(hit)
+                        reasons.add("TARGET_MET" if hit else "TARGET_MISSED")
+                table.append(dict(**describe(key), reference=label, before=x, after=y,
+                                  absolute=delta, worst_delta=loss, tolerance=tolerance,
+                                  relative=delta/x["median"] if delta is not None and x["median"] else None,
+                                  reasons=sorted(reasons) or ["NON_REGRESSION"]))
+
+
+def markdown_details(report):
+    keys = ("rule_version", "decision", "reasons", "performance_groups", "violations",
+            "retry_by_boot", "threshold", "table", "groups")
+    data = {k:report[k] for k in keys if k in report}
+    return "\n## A3 evidence\n\n```json\n" + json.dumps(data, indent=2, sort_keys=True) + "\n```\n"
 
 
 def collect(paths):
@@ -175,7 +352,10 @@ def collect(paths):
                 (x["metrics"]["primary_seq"] or 0)>seq and
                 (x["publications"] or 0)>(r["publications"] or 0) for x in valid):
             r["observations"].append("EARLY_FAULT_FEWER_PUBLICATIONS")
-    return dict(boots=rows,duplicates=duplicates,counts=counts,groups=groups(rows),
+    reasons.update(err for r in rows for err in r["retry_issues"])
+    return dict(rule_version=RULE_VERSION, performance_groups={"replay":performance(rows)},
+                retry_by_boot={r["measurement_id"]:r.get("retry") for r in rows},
+                boots=rows,duplicates=duplicates,counts=counts,groups=groups(rows),
                 off_equal=bool(off) and len({identifier(m) for m in off}) == 1,
                 occurrence={p:sum(bool(r["paths"][p]["count"]) for r in valid) for p in ROUTES},
                 comparison=compare.compare(summaries),
@@ -190,6 +370,7 @@ def replay(paths,output):
     with (output/"report.md").open("x") as f:
         f.write(compare.markdown(report["comparison"]))
         f.write(f"\n{report['decision']} — replay only. Trial maxima, cycles.\n")
+        f.write(markdown_details(report))
         for r in report["boots"]:
             f.write(f"\n- {r['measurement_id']} {r['metrics']} {r['retry']}\n")
     return report
@@ -207,12 +388,30 @@ def decide(base,parent,new,h):
     hold,bad,hits,table = set(),set(),[],[]
     all_rows = base+parent+new
     if any(r["delivery"] not in ("PASS","PASS_WITH_WARNING") for r in all_rows):
-        return dict(decision="STOP",reasons=["DELIVERY"],table=[])
+        return dict(decision="STOP",reasons=["DELIVERY"],table=[],rule_version=RULE_VERSION)
+    try:
+        validate_hypothesis(h)
+    except Stop:
+        return dict(decision="HOLD", reasons=["INVALID_HYPOTHESIS"], table=[], rule_version=RULE_VERSION)
+    if any(not isinstance(r.get("measurement_id"), str) or not r["measurement_id"].strip()
+           for r in all_rows):
+        return dict(decision="HOLD", reasons=["SAMPLE_COUNT"], table=[], rule_version=RULE_VERSION)
+    profiles = {name:performance(rows) for name,rows in
+                (("baseline",base),("parent",parent),("candidate",new))}
+    if any(profile["invalid"] for profile in profiles.values()):
+        hold.add("PERFORMANCE_EVIDENCE")
+    violations = {name:performance_changes(profiles[name], profiles["candidate"], bad)
+                  for name in ("baseline","parent")}
+    hold.update(issue for r in all_rows for issue in retry_issues(r.get("retry")))
     if any(len({r["measurement_id"] for r in rows}) != len(rows) or len(rows)<3
            for rows in (base,parent,new)) or len(new)!=h["boots"]:
         hold.add("SAMPLE_COUNT")
+    required = {"startup","rgb","cable","idle","hmkconf","variant","port","version","wait",
+                "guid","toolchain","flags","build_kind","build_fingerprint","period","period_n",
+                "compare_k","adc_hz","hclk_hz","tmr2_hz","requested_delay_us","delay"}
     if any(r["verification"]!="verified" or r["measurement"]!="VALID" or
-           r["performance"] not in ("PASS","FAIL") or r["conditions"]["startup"]!="dfu_leave"
+           r["performance"] not in ("PASS","FAIL") or not required <= r["conditions"].keys()
+           or r["conditions"]["startup"]!="dfu_leave" or r["conditions"]["variant"] != r["variant"]
            or any(v in (None,"unknown") for v in r["conditions"].values()) for r in all_rows):
         hold.add("REFERENCE_ONLY")
     if len({identifier(r["conditions"]) for r in all_rows}) != 1:
@@ -227,10 +426,11 @@ def decide(base,parent,new,h):
     if any(r["performance"]=="PASS" and (not r["c1_active"] or not r["publications"]
            or r["fallback"] or r["metrics"]["primary_seq"] is not None) for r in new):
         hold.add("C1")
+    sufficient = not hold
     for label,ref in (("baseline",base),("parent",parent)):
         if not ref or not new:
             continue
-        if not hold:
+        if sufficient:
             old,s = safety(ref),safety(new)
             bad.update(k for k in old if s[k]>old[k])
             if (min(r["publications"] for r in new)<min(r["publications"] for r in ref)
@@ -247,39 +447,8 @@ def decide(base,parent,new,h):
                         if r["metrics"]["primary_seq"] is not None),default=float("inf"))
         if first(new)<first(ref):
             bad.add("EARLY_FAULT")
-        for path in h["paths"]:
-            def split(rows):
-                result = defaultdict(list)
-                for r in rows:
-                    item = r["paths"][path]
-                    if item["count"]:
-                        seq_field = {"capture_cycles":"capture_seq", "post_a2_cycles":"post_seq",
-                                     "entry_to_a3_cycles":"a3_seq"}.get(h["metric"],"max_seq")
-                        key = (item.get(seq_field),r["metrics"]["primary_seq"],*[r["retry"].get(k) for k in RETRY])
-                        result[key].append(r)
-                return result
-            a,b = split(ref),split(new)
-            if not a or a.keys()!=b.keys() or any(key[0] is None for key in a):
-                hold.add("STRATA")
-            for key in sorted(a.keys() & b.keys(),key=str):
-                for field in sorted({h["metric"],*h["non_regression"]}):
-                    x,y = [compare.stats([metric(r,path,field) for r in group]) for group in (a[key],b[key])]
-                    if min(x["count"],y["count"])<3 or x["missing"] or y["missing"]:
-                        hold.add("MISSING")
-                        continue
-                    delta = y["median"]-x["median"]
-                    higher = field==h["metric"] and h["direction"]=="higher"
-                    gain = delta if higher else -delta
-                    loss = x["min"]-y["min"] if higher else y["max"]-x["max"]
-                    tolerance = h["non_regression"].get(field,h["tolerance"])
-                    if loss>tolerance or gain < -tolerance:
-                        bad.add("REGRESSION_"+field)
-                    if field==h["metric"] and label=="parent":
-                        hits.append(gain>=h["minimum"])
-                    table.append(dict(reference=label,path=path,stratum=list(key),field=field,unit="cycles",
-                                     before=x,after=y,absolute=delta,relative=delta/x["median"] if x["median"] else None,
-                                     tolerance=tolerance,ids=[sorted(r["measurement_id"] for r in g) for g in (a[key],b[key])]))
-    if any(hits) and not all(hits):
+        compare_layers(label, ref, new, h, hold, bad, hits, table)
+    if not bad and any(hits) and not all(hits):
         hold.add("MIXED")
     if hold:
         decision="HOLD"
@@ -290,15 +459,23 @@ def decide(base,parent,new,h):
     else:
         decision="IMPROVED"
     return dict(decision=decision,reasons=sorted(hold|bad) or [decision if all(hits) else "TARGET_MISSED"],
+                rule_version=RULE_VERSION, performance_groups=profiles, violations=violations,
+                retry_by_boot={name:{r["measurement_id"]:r.get("retry") for r in rows}
+                               for name,rows in (("baseline",base),("parent",parent),("candidate",new))},
                 table=table,threshold=h["minimum"],source="phase.json")
 
 
 def evaluate(c):
     s = c.state
     if s["state"]=="DECIDED":
-        return load(c.folder/"decision.json")
+        prior = load(c.folder/"decision.json")
+        if prior.get("rule_version") != RULE_VERSION:
+            return dict(decision="HOLD", reasons=["LEGACY_RULE"], historical=prior,
+                        counts=prior["counts"], rule_version=None)
+        return prior
     c.guard()
     require(s["state"]=="ANALYZED","NOT_ANALYZED",8)
+    check_saved(c)
     base = load(c.root/"baseline/boots.json")
     parent = base if s["accepted"]==c.config["base_sha"] else load(
         c.root/"candidates"/s["accepted"]/"boots.json")
@@ -316,13 +493,13 @@ def evaluate(c):
     save(c.folder/"decision.json",result)
     with (c.folder/"decision.md").open("x") as f:
         f.write(compare.markdown(report["comparison"])+f"\n{result['decision']} {result['reasons']}\n")
-        f.write(f"\nphase.json, target {result['threshold']} cycles\n")
-        for item in result["table"]:
-            f.write(f"\n- {item}\n")
+        f.write(markdown_details(result))
     promote = result["decision"]=="ACCEPT"
     changes = dict(accepted=s["candidate_id"],accepted_image=s["image"],accepted_hash=identifier(load(c.folder/"files.json"))) if promote else {}
     reason = "TARGET_REACHED" if promote else "LIMIT" if not min(s["remaining"][k] for k in ("trials","boots")) else None
+    if result["decision"] == "STOP":
+        reason = result["reasons"][0]
     c.record("MANUAL_REVIEW" if result["decision"]=="STOP" else "DECIDED",seal=[c.folder/k for k in ("boots.json","decision.json","decision.md")],
-             decision=result["decision"],observations=result["reasons"],active=False,
+             decision=result["decision"],rule_version=RULE_VERSION,observations=result["reasons"],active=False,
              stop_reason=reason,last_success="DECIDED",**changes)
     return result

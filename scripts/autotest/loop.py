@@ -116,6 +116,10 @@ def process(args,out):
             raise
         finally:
             out.update(c.view())
+            if op == "evaluate" and "report" in out:
+                out["decision"] = out["report"]["decision"]
+                if "historical" in out["report"]:
+                    out.update(rule_version=None, next_actions=["HUMAN_REVIEW"])
     return 0
 
 
