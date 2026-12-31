@@ -7,12 +7,19 @@ import subprocess
 import sys
 
 BRANCH = "feature/mochiko40he-autotest"
-DOCS = "1e82077e40d795198c8590cd0af86fabc7b9804f"
-MODES = {
-    "auto": "進捗と現物を照合し、未完了のA3 Fix1レビュー、broker B0〜B4の順で進める。完了済みなら残課題と次案を報告する。",
-    "review": "A3 Fix1のレビューと範囲内の修正・回帰試験だけを行う。brokerの実装に進まない。",
-    "broker": "A3 Fix1の状態を確認し、必要なレビューを経てbroker B0〜B4の未完了分を進める。",
-}
+FIX9_BLOB = "3061a28dba681acbdb7eb49b7545079c173165ee"
+MODES = ("auto", "fix9", "review")
+
+
+def task(mode):
+    if mode == "review":
+        return ("Mochiko40HE B1.3-Diag1 Fix9のオフラインレビュー限定。実装先のAGENTS.mdに従い、"
+                "git diff、ISRソース、既存の測定結果を読んで問題点と改善案を日本語で報告する。"
+                "ファイル編集・実機操作・broker開発・commit・pushは禁止。")
+    guide = git("cat-file", "blob", FIX9_BLOB)
+    return ("ユーザー依頼はFix9の調査・実装・実機測定。次の手順で直ちに着手する。"
+            "Flash書込み前には必ずCLIの対話で停止し、該当計画だけの新しいユーザー承認を待つ。"
+            "brokerは凍結。古い自律開発指示を再開しない。報告は日本語。\n" + guide)
 
 
 def git(*args):
@@ -43,9 +50,12 @@ def other_codex(root):
 
 def main(args):
     if args == ["--help"]:
-        print("hmkdev [auto|review|broker|status]")
+        print("hmkdev [auto|fix9|review|status]")
         return 0
     mode = args[0] if args else "auto"
+    if mode == "broker":
+        print("brokerは凍結中です。Fix9は hmkdev で開始します。", file=sys.stderr)
+        return 2
     if len(args) > 1 or mode not in (*MODES, "status"):
         return 2
     root = Path(git("rev-parse", "--show-toplevel")).resolve(strict=True)
@@ -66,17 +76,7 @@ def main(args):
             return 0
         if git("branch", "--show-current") != BRANCH:
             sys.exit(f"対象ブランチは {BRANCH} です。")
-        for path in ("AGENTS.md", "docs/autotest/BROKER.md", "docs/autotest/PROGRESS.md"):
-            git("cat-file", "-e", DOCS + ":" + path)
-        prompt = f"""Mochiko40HE AutoTest 自律開発。今回のモードは {mode}。
-{MODES[mode]}
-実装先のAGENTS.mdを守り、git show {DOCS}:<path> で同じ指示書版の次の文書を読む。
-AGENTS.md、docs/autotest/ の DEVELOPMENT.md、REVIEW.md、GOALS.md、PROGRESS.md、BROKER.md、
-docs/Mochiko40HE_Phase3-C1.2_AutoTest_A3.md と docs/Mochiko40HE_Phase3-C1.2_AutoTest_A3_Fix1.md。
-進捗は git rev-parse --git-path mochiko40he-autotest-progress.md の既存記録を保持して追記する。
-既存差分を保護し、通常の判断、オフライン修正、検証、再レビューを継続する。
-実機・USB列挙・doctor・sudo・配備・OS設定変更・Flash・Fix9・commit・pushは禁止。
-進捗にある承認を再利用しない。hmkdevや別Codexを起動しない。日本語で結果と未検証事項を報告する。"""
+        prompt = task(mode)
         print(f"hmkdev {mode}  {root}", flush=True)
         # Keep the lock in the supervisor and pass it across exec as well.
         with subprocess.Popen(["codex", prompt], pass_fds=(fd.fileno(),)) as child:

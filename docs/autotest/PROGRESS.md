@@ -1,5 +1,7 @@
 # 初回の現在地とローカル引継ぎ
 
+> 2026-12-31 更新。broker開発・B5配備は凍結。現在のhmkdevは[Fix9の手順](launcher/FIX9.md)を優先し、進捗をmochiko40he-fix9-progress.mdに分ける。A1/A2による読取り・再起動測定は許可済み。Flashは毎回、該当計画に対する本人の承認が必要。以下のbroker関連記述は再開時の資料として保存する。
+
 ## 2026-12-30 時点の開始点
 
 - 実装先は feature/mochiko40he-autotest。[A3本体](https://github.com/310u/libhmk/commit/ceeb0b0b3206a365581ee053c90ac2caad6322cf) に続き [A3 Fix1](https://github.com/310u/libhmk/commit/23cb66e59ffa1e24c06c9c1e8b3e23df13e6883e) のpushを確認した。ここではFix1の合格を認定していない。

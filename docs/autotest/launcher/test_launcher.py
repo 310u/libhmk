@@ -14,21 +14,20 @@ if __name__ == "__main__":
         root = base / "テスト repo"
         other = base / "other"
         root.mkdir()
+        (root/"docs").mkdir()
         def git(*args):
             return sp.check_output(["git", *args], cwd=root, text=True).strip()
         git("init", "-q", "-b", "feature/mochiko40he-autotest")
-        for name in ("AGENTS.md", "docs/autotest/BROKER.md", "docs/autotest/PROGRESS.md"):
-            (root / name).parent.mkdir(parents=True, exist_ok=True)
-            (root / name).touch()
+        shutil.copy(Path(__file__).with_name("FIX9.md"), root / "FIX9.md")
         git("add", ".")
         git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "mock")
         git("worktree", "add", "-q", "--detach", str(other))
         alias = base / "alias"
         alias.symlink_to(root)
         launcher = base / "launch.py"
-        launcher.write_text(source.replace('DOCS = "1e82077e40d795198c8590cd0af86fabc7b9804f"', 'DOCS = "HEAD"'))
+        launcher.write_text(source)
         fake = base / "codex"
-        fake.write_text("#!/bin/sh\necho called >> calls\nif test -f exitnow; then exit 17; fi\nexec sleep 15\n")
+        fake.write_text("#!/bin/sh\necho called >> calls\nprintf %s \"$1\" > prompt\nif test -f exitnow; then exit 17; fi\nexec sleep 15\n")
         fake.chmod(0o700)
         env = dict(os.environ, PATH=str(base)+":"+os.environ["PATH"])
         def launch(*args, cwd=root):
@@ -38,7 +37,9 @@ if __name__ == "__main__":
         check(0, "status")
         check(2, "invalid")
         check(1, "auto", cwd=other)
-        children = [launch("broker"), launch("review", cwd=alias)]
+        check(2, "broker")
+        assert not (root / "calls").exists()
+        children = [launch("fix9"), launch("review", cwd=alias)]
         try:
             for _ in range(100):
                 if (root/"calls").exists() and any(p.poll() == 75 for p in children):
@@ -47,7 +48,7 @@ if __name__ == "__main__":
             assert sorted(p.poll() if p.poll() is not None else -1 for p in children) == [-1,75]
             check(75, "status")
             check(75)
-            check(75, "broker", cwd=root/"docs")
+            check(75, "fix9", cwd=root/"docs")
             check(0, "status", cwd=other)
             assert (root/"calls").read_text().splitlines() == ["called"]
         finally:
@@ -68,7 +69,14 @@ if __name__ == "__main__":
             assert noisy.stdout.readline() == b"ready\n"
             assert Path(f"/proc/{noisy.pid}/comm").read_bytes() == b"x"*13 + bytes([0xe3,0x81,10])
             check(0, "status")
-            check(17, "broker")
+            for mode in ([], ["auto"], ["fix9"]):
+                check(17, *mode)
+                prompt = (root/"prompt").read_text()
+                assert (root/"FIX9.md").read_text().strip() in prompt
+                assert "書込承認" in prompt and "--no-write" in prompt and "brokerは凍結" in prompt
+            check(17, "review")
+            assert "オフラインレビュー限定" in (root/"prompt").read_text()
+            print("PASS: Fix9 defaults, approval instructions, frozen broker, offline review")
             fake.unlink()
             shutil.copy(shutil.which("sleep"), fake)
             legacy = sp.Popen([fake, "10"], cwd=root/"docs")
