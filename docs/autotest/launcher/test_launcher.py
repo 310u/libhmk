@@ -59,14 +59,29 @@ if __name__ == "__main__":
         (root / "exitnow").touch()
         check(17)
         check(0, "status")
-        fake.unlink()
-        shutil.copy(shutil.which("sleep"), fake)
-        legacy = sp.Popen([fake, "10"], cwd=root/"docs")
+        # Linux may truncate a 15-byte task name inside a UTF-8 character.
+        noisy = sp.Popen([sys.executable, "-c",
+            "import pathlib,time; pathlib.Path('/proc/self/comm').write_bytes("
+            "b'x'*13 + bytes([0xe3,0x81])); print('ready',flush=True); time.sleep(30)"],
+            cwd=root, stdout=sp.PIPE)
         try:
-            check(75, "status")
-            check(75, "review")
+            assert noisy.stdout.readline() == b"ready\n"
+            assert Path(f"/proc/{noisy.pid}/comm").read_bytes() == b"x"*13 + bytes([0xe3,0x81,10])
+            check(0, "status")
+            check(17, "broker")
+            fake.unlink()
+            shutil.copy(shutil.which("sleep"), fake)
+            legacy = sp.Popen([fake, "10"], cwd=root/"docs")
+            try:
+                check(75, "status")
+                check(75, "review")
+            finally:
+                legacy.kill()
+                legacy.wait()
+            check(0, "status")
         finally:
-            legacy.kill()
-            legacy.wait()
-        check(0, "status")
+            noisy.kill()
+            noisy.wait()
+            noisy.stdout.close()
+        print("PASS: non-UTF-8 process name during status, launch and legacy CLI detection")
         print("PASS: concurrent launch, aliases, subdirectories, linked worktree, SIGTERM, exit code, legacy CLI")

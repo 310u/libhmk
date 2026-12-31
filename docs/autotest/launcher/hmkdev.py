@@ -25,7 +25,7 @@ def other_codex(root):
         try:
             if proc.stat().st_uid != os.getuid():
                 continue
-            if (proc / "comm").read_text().strip() != "codex":
+            if (proc / "comm").read_bytes().rstrip(b"\n") != b"codex":
                 continue
             cwd = (proc / "cwd").resolve(strict=True)
             if cwd != root and (root not in cwd.parents or
