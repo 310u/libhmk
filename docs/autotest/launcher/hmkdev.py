@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 BRANCH = "feature/mochiko40he-autotest"
-FIX9_BLOB = "3061a28dba681acbdb7eb49b7545079c173165ee"
+FIX9_BLOB = "bb7c5cc7bd6fa538950639e85e75f1998df572b7"
 MODES = ("auto", "fix9", "review")
 
 
