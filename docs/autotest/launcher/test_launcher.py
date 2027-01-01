@@ -74,6 +74,9 @@ if __name__ == "__main__":
                 prompt = (root/"prompt").read_text()
                 assert (root/"FIX9.md").read_text().strip() in prompt
                 assert "書込承認" in prompt and "--no-write" in prompt and "brokerは凍結" in prompt
+                assert "F9i-11" in prompt and "mochiko40he_matrix_16k_hw_dma_mux" in prompt
+                assert "mux_phase_diag1_unsupported" in prompt and "max-writes=1" in prompt
+                assert "自動復旧禁止" in prompt and "先頭12桁" in prompt
             check(17, "review")
             assert "オフラインレビュー限定" in (root/"prompt").read_text()
             print("PASS: Fix9 defaults, approval instructions, frozen broker, offline review")
